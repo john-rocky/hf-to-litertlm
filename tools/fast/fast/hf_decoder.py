@@ -1,18 +1,22 @@
 """Settings that can be written on a wrapper or its text decoder."""
 from . import fp8, hf_latent
-from .wholes import WHOLES, kind_of
+from .wholes import AUDIO_DECODERS, INTERN_TEXT, INTERNVL, LLAVA, QWEN2_VL, WHOLES, intern_decoder, kind_of, minicpm_defaults
 from .errors import Refused
 
 
 DECODERS = {
+    "internvl": INTERN_TEXT,
+    "internvl_chat": (*INTERN_TEXT, "internlm2"),
+    **dict.fromkeys(LLAVA, ("qwen2", "mistral", "llama")),
     **{kind: (whole.decoder,) for kind, whole in WHOLES.items() if whole.decoder},
+    **{kind: (kind, kind + "_text", "qwen2") for kind in QWEN2_VL},
     "mistral3": ("llama", "mistral", "ministral3", "mistral4"),
     "qwen3_5": ("qwen3_5_text",),
     "qwen3_5_moe": ("qwen3_5_moe_text",),
     "qwen3_vl": ("qwen3_vl_text",),
     "minicpmv4_7": ("qwen3_5_text", "qwen3_5_moe_text"),
     "minicpm_ocr": ("qwen3_5_text",),
-    "minicpmo": ("qwen3_5_text", "qwen3_5_moe_text"),
+    "minicpmo": AUDIO_DECODERS,
     "lfm2_vl": ("lfm2",),
     "lfm3_vl": ("lfm3",),
 }
@@ -53,6 +57,14 @@ def validate(outer, *, head_only=False):
 def unpack(outer, *, head_only=False):
     if isinstance(outer, dict) and outer.get("model_type") == "paddleocr_vl" and outer.get("text_config") is None:
         outer = {k: v for k, v in outer.items() if k != "text_config"}
+    if isinstance(outer, dict) and outer.get("model_type") in INTERNVL:
+        outer = intern_decoder(outer)
+    if isinstance(outer, dict) and outer.get("model_type") == "kimi_vl":
+        text = outer.get("text_config")
+        if not isinstance(text, dict):
+            raise Refused("Give Kimi-VL a decoder in text_config.")
+        outer = dict(outer, text_config={"model_type": "deepseek_v3"} | text)
+    outer = minicpm_defaults(outer)
     validate(outer, head_only=head_only)
     hf_latent.supported(outer)
     c = hf_latent.unwrapped(outer)
@@ -65,7 +77,8 @@ def unpack(outer, *, head_only=False):
 def ties(outer, inner):
     key = "tie_word_embeddings"
     if outer.get(key) is not None:
-        if inner.get(key) is not None and outer[key] != inner[key]:
+        # Qwen3-VL-MoE saves the text class default even when the wrapper has a separate head.
+        if outer.get("model_type") != "qwen3_vl_moe" and inner.get(key) is not None and outer[key] != inner[key]:
             raise Refused("config.json says both true and false for tie_word_embeddings.")
         inner[key] = outer[key]
     return inner

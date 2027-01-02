@@ -357,7 +357,8 @@ class Parts(Folder):
         path = self.folder / "config.json"
         inner = json.loads(path.read_text())
         inner = {**inner, "text_model_type": inner["model_type"]} if WHOLES[whole].flat else {"text_config": inner}
-        path.write_text(json.dumps(inner | {"model_type": whole, "architectures": [WHOLES[whole].name], "vision_config": {"depth": 2}} | outside))
+        vision = {"model_type": "muse_glimmer_vision"} if whole == "muse_glimmer" else {"depth": 2}
+        path.write_text(json.dumps(inner | {"model_type": whole, "architectures": [WHOLES[whole].name], "vision_config": vision} | outside))
         return self.folder
 
     def test_text_only_and_training_flags(self):
@@ -370,14 +371,24 @@ class Parts(Folder):
 
     def test_the_language_part_of_every_whole(self):
         inside = {"qwen3_5": "qwen3_5_text", "qwen3_5_moe": "qwen3_5_moe_text", "qwen3_vl": "qwen3_vl_text", "minicpmv4_7": "qwen3_5_text", "minicpm_ocr": "qwen3_5_text", "minicpmo": "qwen3_5_moe_text", "lfm2_vl": "lfm2", "lfm3_vl": "lfm3", "mistral3": "ministral3"}
+        inside.update(idefics3="llama", smolvlm="llama", internvl="qwen3", minicpmv4_6="qwen3_5_text")
+        inside.update(kimi_vl="deepseek_v3", muse_glimmer="muse_glimmer_text")
+        inside.update(qwen3_vl_moe="qwen3_vl_moe_text")
+        inside.update(llava_onevision="qwen2", llava_next="mistral", llava="llama")
         inside.update(granite_docling="granite_docling_text", paddleocr_vl="paddleocr_vl_text", llava_onevision2_5="qwen3_5_text", lighton_ocr="qwen3")
-        self.assertEqual(set(inside) | {"inkling2_loop"}, set(WHOLES))
+        separate = {"inkling2_loop", "qwen2_vl", "qwen2_5_vl", "internvl_chat", "got_ocr2", "dots_ocr", "phi3_v"}
+        self.assertEqual(set(inside) | separate, set(WHOLES))
         for whole, kind in inside.items():
             with self.subTest(whole=whole):
                 found = read_model(self.write(whole, kind))
                 self.assertIn("language part only", found.notes[0])
                 scores = next_scores(found, TOKENS, 1)
                 alone = read_model(write_original(self.folder, kind))
+                if whole == "kimi_vl":
+                    # Kimi adds an epsilon to the sum of the selected sigmoid scores.
+                    self.assertTrue(alone.config.mixture.direct)
+                    router = replace(alone.config.mixture, direct=False)
+                    alone = replace(alone, config=replace(alone.config, mixture=router))
                 self.assertEqual(found.config, alone.config)
                 np.testing.assert_array_equal(scores, next_scores(alone, TOKENS, 1))
                 self.assertRaisesRegex(Refused, "does not have", read_model, self.write(whole, kind, more=("another_part.",)))
@@ -461,7 +472,7 @@ class Scales(Folder):
 
     def test_which_models_can_be_spread(self):
         found = {kind for kind in TYPES if not spread.fits(read_settings(write_original(self.folder, kind))[2])}
-        self.assertEqual(set(TYPES) - found, {"dory2", "olmo2", "olmo3", "lfm3", "lfm2_moe", "qwen3_5_moe_text", "minicpm5_moe", "qwen3_next", "qwen3_moe", "mixtral", "olmoe", "qwen2_moe", "laguna", "glm4_moe_lite", "deepseek_v3", "mistral4", "flint", "bailing_hybrid", *CORRECTED})
+        self.assertEqual(set(TYPES) - found, {"dory2", "olmo2", "olmo3", "lfm3", "muse_glimmer_text", "olmicro", "lfm2_moe", "qwen3_5_moe_text", "minicpm5_moe", "qwen3_next", "qwen3_moe", "mixtral", "olmoe", "qwen2_moe", "laguna", "glm4_moe_lite", "deepseek_v2", "deepseek_v3", "mistral4", "flint", "bailing_hybrid", "ernie4_5_moe", "qwen3_vl_moe_text", *CORRECTED})
 
 
 class TheOutputMatrix(Folder):

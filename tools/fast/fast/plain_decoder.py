@@ -62,6 +62,11 @@ class Decoder:
             return
         self.weights = {name: Matrix(name, weight, pool, None) for name, weight in original.weights.items()}
         self.weights.update({name: np.frombuffer(weight.codes(0, 1), "<f4") for name, weight in original.vectors.items()})
+        for layer in self.c.expert_layers:
+            from .check_products import expert_answer
+
+            router = self.weights[f"{layer}.expert_router"]
+            self.weights[f"{layer}.moe"] = lambda x, i=layer, r=router: expert_answer(original, i, x, r.times(x), pool)[0]
 
     def replies(self, prompts, limits, stops):
         """Decode greedily from logits. Reaching the budget counts as cut even on a stop token."""
@@ -142,6 +147,8 @@ class Batch:
         if near:
             allowed &= past > places - c.window
         scores = (q @ keys.swapaxes(-1, -2)).reshape(len(q), c.kv_heads, share, tokens, end - left)
+        if c.alibi:
+            scores += reference.alibi(c, past).reshape(c.kv_heads, share, 1, end - left)
         scores = np.where(allowed, scores, -np.inf)
         if c.sinks:
             scores = sinks.probabilities(scores, self.decoder.weights[f"{layer}.sinks"].reshape(c.kv_heads, share, 1, 1))

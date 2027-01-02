@@ -210,6 +210,8 @@ def seen_by_a_gpu(a):
     """The first check opens the file on the GPU, unless the file is large. The comparison of the forms can have run it there all the same."""
     report = getattr(a, "report", {})
     choice = report.get("choice") or {}
+    if choice.get("selected") == "eight" and choice.get("eight", {}).get("ran_on_gpu"):
+        return True
     return opened_on_gpu(report.get("test", {}).get("checks", ())) or any(
         row.get("ran_on_gpu") and row["form"] == choice.get("selected") for row in choice.get("forms", ()))
 

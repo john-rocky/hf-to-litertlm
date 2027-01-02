@@ -9,13 +9,24 @@ from .check import NO_GPU, NO_SUMS
 from .loops import add_loops
 
 
+class ModelHelp(argparse.HelpFormatter):
+    def _split_lines(self, text, width):
+        wrap = super()._split_lines
+        return [part for line in text.splitlines() for part in wrap(line, width)]
+
+
 def add_model_command(parsers):
     from .model import __doc__ as description, run
 
-    p = parsers.add_parser("model", help="write a file from the original model", description=description.splitlines()[0])
+    p = parsers.add_parser("model", help="write a file from the original model", description=description.splitlines()[0],
+                           formatter_class=ModelHelp)
     add_model_options(p)
-    p.add_argument("--quick", action="store_true", help="with --bits 4 and no form named, write one careful file at once. Without it the command tries faster forms first and "
-                   "compares them with the careful file on your GPU")
+    p.add_argument("--one-question", action="store_true", help="take one question per conversation, for a guard or a translator")
+    p.add_argument("--example", type=Path, metavar="FILE", help="test the chat template with one user message from this UTF-8 text file")
+    p.add_argument("--kinds", default=argparse.SUPPRESS, help="with automatic 4-bit selection, kinds of text or question sets as for choose")
+    p.add_argument("--quick", action="store_true", help="with --bits 4 and no form named, skip selection for the main file and write the careful form. "
+                   "Drafts are still tried unless you give --no-draft-file. Selection compares answers if the 8-bit file can run on this GPU. "
+                   "You get that file only if the comparison shows a loss and no 4-bit form passes")
     p.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="auto",
                    help="read and round by text on this device. auto (default) takes a GPU that PyTorch can use, else the processor. "
                    "For a GPU add --with torch to uv run. After a stop the same command goes on from NEW.litertlm.layers")

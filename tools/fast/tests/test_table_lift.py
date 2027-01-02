@@ -17,7 +17,7 @@ from test_original import tensors, write_original
 from test_precision import changed, small
 from test_sixteen import cpu as cpu_logits
 from test_tied_table import packed_weights, tied
-from fast import check_drafts, check_logits, drafting, embedder, lift, media, metadata, pack, quantize, read_hf, sixteen, sixteen_graph, text_inputs, table_lift
+from fast import check_drafts, check_logits, drafting, embedder, lift, media, metadata, pack, prompt_lengths, quantize, read_hf, sixteen, sixteen_graph, text_inputs, table_lift
 from fast.check_file import File, tables
 from fast.check_rounding import compare_with_original
 from fast.check_weights import compare_weights
@@ -224,7 +224,8 @@ class TokenLift(unittest.TestCase):
             "blocks": "e0707295307c489bda777470406ddbc0070bcc6196ec053863e791a6a5af6dea",
         }
         for kind, digest in before.items():
-            with self.subTest(kind=kind), patch.dict("os.environ", SOURCE_DATE_EPOCH=""):
+            lengths = patch.dict(prompt_lengths.LENGTHS, {64: range(33, 65), 16: range(9, 33)})  # with the graph for 16 tokens that it had
+            with self.subTest(kind=kind), patch.dict("os.environ", SOURCE_DATE_EPOCH=""), lengths:
                 if kind == "empty":
                     small(self.old, 4, vectors=True, zero_only=True)
                 elif kind == "tied":

@@ -241,7 +241,7 @@ class Command(unittest.TestCase):
         command = runpy.run_path(str(HERE.parent / "fast.py"))
         rewrite = command["rewrite"]
         args = mock.Mock(old=str(self.old), new=str(self.new), form=[], change=None, no_test=False, gpu=False, original=None)
-        plan = mock.Mock()
+        plan = mock.Mock(spec=["report", "words", "gpu_only", "whole"], whole=None)
         plan.report.return_value = {"rewrite": "whole", "changed": True}
         plan.words.return_value = []
         for faults in (None, [], [{"part": "prompt"}]):

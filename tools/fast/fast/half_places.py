@@ -23,7 +23,7 @@ from .folded import Enter, Half, Leave
 from .graph import OP, filled
 from .regraph import read_tables
 
-FORM, ROOM = "products.fp16", 2.5
+FORM, ROOM = "products.fp16", 2.5  # the room covers this too: another number of threads moved 39 of 252 values of Gemma 3 270M, by 3.2 % at most
 LINE = precision.LARGEST / ROOM
 HEADER = {"products": "fp16", "product_casts": "in_place", "backend_constraint": "gpu"}
 FLOAT, HALF = tfl.TensorType.FLOAT32, tfl.TensorType.FLOAT16
@@ -119,7 +119,7 @@ def choose(container, section, skim, threads):
         raise Unusable(f"{FORM} runs the decoder to read its largest values, so the file has to lie on this machine.")
     if not masked(skim):
         raise Refused(f"{FORM} reads the largest values at places all over the context, and this decoder has no mask that says how long it is.")
-    peaks, tokens, hidden = largest.read(container.source.name, threads)
+    peaks, tokens, hidden = largest.read(container.source.name, threads, opened=container.source.stat)
     large = over_the_line(found, peaks)
     small = small_scales(container, section, found)
     chosen = frozenset(key for key in found if key not in hidden and max(peaks.get(key, (0., 0.))) > 0 and found[key].shape not in large and key not in small)

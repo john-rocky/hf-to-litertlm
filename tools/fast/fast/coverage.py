@@ -2,7 +2,7 @@
 from copy import deepcopy
 
 
-def ordered_answers(old, new):
+def ordered_answers(old, new, passed):
     before = {name: (text, right) for name, text, right in old[0]}
     tasks = []
     for name, text, right in new[0]:
@@ -10,7 +10,6 @@ def ordered_answers(old, new):
         if name in before:
             task["old"], task["old_right"] = before[name]
         tasks.append(task)
-    passed = old[:3] == new[:3]
     row = dict(name="answers", passed=passed, backend="cpu", old_backend="cpu", tasks=tasks,
                graphs_not_called=new[1], old_graphs_not_called=old[1], left_out=new[2], old_no_room=old[2],
                too_slow=sum(map(list, new[3]), []), old_too_slow=sum(map(list, old[3]), []))
@@ -85,6 +84,9 @@ def answer_words(run):
                    f"{run['old_same']} identical, {run['old_both_right']} right in both. NEW with {who}")
     elif run["check"] == "sums":
         who = "sum predictions on CPU"
+    elif run["check"] == "long":
+        errors = "error" if run["failed"] == 1 else "errors"
+        return f"NEW {run['new']} (long replies, {run['ungraded']} ungraded, {run['failed']} runtime {errors})"
     else:
         who = f"NEW {run['new']}"
         if "asked" in run:
@@ -141,6 +143,8 @@ def summarize(test, *, status, no_test=False, no_sums=False, scope=None, writer=
         ran.append("section bytes")
     elif "same_weights" in writer and not any(r["name"] == "weights" for r in rows):
         ran.append("weights")
+    if writer.get("thought_marks_checked"):
+        ran.append("thought marks")
     tokenizer = writer.get("tokenizer")
     if isinstance(tokenizer, dict) and (checked := tokenizer.get("checked")):
         ran.append("tokenizer")
@@ -150,15 +154,18 @@ def summarize(test, *, status, no_test=False, no_sums=False, scope=None, writer=
         if scope == "tune":
             skip("checks after weights (graphs, scores, replies and GPU open)", "--no-test")
         elif scope == "tokenizer":
-            skip("runtime tokenizer", "--no-test")
-        elif scope != "draft":
+            if tokenizer:
+                skip("runtime tokenizer", "--no-test")
+        elif scope not in ("draft", "metadata"):
             skip("runtime and answer checks", "--no-test")
         if writer.get("layers_from"):
             skip("copied layer comparison", "--no-test")
     if no_sums:
         skip("sums", "--no-sums")
     if scope == "tokenizer":
-        skip("model answers", "tokenizer change only")
+        skip("model answers", "thought marks" if writer.get("thought_marks_checked") else "tokenizer and stop list only" if "stop_list" in writer else "tokenizer change only")
+    if scope == "metadata":
+        skip("model answers", "stop list change only")
     if scope == "replace":
         skip("model answers", "download layout only")
     if scope == "order" and not no_test:
@@ -208,6 +215,8 @@ def summarize(test, *, status, no_test=False, no_sums=False, scope=None, writer=
             copies.append(dict(check=name, files=["new"], method=row["reader"] + " decoder"))
         if row.get("prompt_fallback") or row.get("score_fallback"):
             copies.append(dict(check=name, files=["old"], method="decode after a prompt error"))
+        if name == "media" and row.get("compared"):
+            notes.append(row["compared"])
         if row.get("cpu_reference"):
             notes.append(f"CPU reference ({row['cpu_reference']})")
         if "old" in row.get("from_the_old_file_on_a_cpu", {}):
@@ -249,7 +258,7 @@ def summarize(test, *, status, no_test=False, no_sums=False, scope=None, writer=
         if row.get("shared_mask"):
             faults.append(dict(kind="mask below 16-bit range", **row["shared_mask"]))
     attempted = any(row["name"] in ("answers", "runtime", "gpu", "replies") for row in rows)
-    if status != "passed" and (rows or "same_weights" in writer) and not attempted and not no_test and scope != "tokenizer":
+    if status != "passed" and (rows or "same_weights" in writer) and not attempted and not no_test and scope not in ("tokenizer", "metadata"):
         skip("answers", "checks stopped early")
     if test.get("needs_gpu") or status == "unfinished" and (test.get("passed") or no_test):
         skip("GPU verification", "needs a real GPU")
@@ -301,7 +310,7 @@ def render(result, scope):
     word = result["status"].capitalize()
     if word == "Passed" and any(r.get("new") == "CPU" and r["check"] != "sums" for r in result["answers"]) and scope != "tune":
         word += " on a CPU"
-    if scope in ("replace", "tokenizer", "order", "tune", "draft"):
+    if scope in ("replace", "tokenizer", "metadata", "order", "tune", "draft"):
         word += f" ({scope})"
     missing = [omission(entry) for entry in result["skipped"]]
     if result["status"] in ("failed", "unfinished", "passed"):
@@ -393,6 +402,7 @@ def saved_replies(found, old, new, pairs):
         result["skipped"].append(dict(check="comparison", reason=found["why"]))
         result["lines"] = render(result, None)
         return result
+    pairs = [(a, b) for a, b in pairs if a["set"] != "long"]
     answered = [(a, b) for a, b in pairs if not failed(a) and not failed(b)]
     if answered:
         result["ran"].append("replies")
@@ -413,16 +423,23 @@ def saved_replies(found, old, new, pairs):
 
 
 def asked(header, rows):
+    from .questions import effective_first
     from .reply_fields import failed
 
     result = summarize({}, status="asked")
+    long = [r for r in rows if r["set"] == "long"]
+    rows = [r for r in rows if r["set"] != "long"]
     replies = [row for row in rows if not failed(row)]
     if replies:
         result["answers"].append(dict(check="answers", new=saved_device(header), adapter=header.get("gpu"),
                                       asked=len(replies), right=sum(bool(r["right"]) for r in replies)))
     if len(replies) != len(rows):
         result["skipped"].append(dict(check="replies", reason=f"{len(rows) - len(replies)} runtime errors"))
-    if header.get("first"):
+    if long:
+        errors = sum(map(failed, long))
+        result["answers"].append(dict(check="long", new=saved_device(header), adapter=header.get("gpu"),
+                                      ungraded=len(long) - errors, failed=errors))
+    if effective_first(header):
         result["skipped"].append(dict(check="remaining questions", reason="--first"))
     result["lines"] = render(result, None)
     return result

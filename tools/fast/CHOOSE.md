@@ -1,6 +1,6 @@
 # Let the tool look for a smaller file
 
-`model` with `--bits 4` [does this by itself](README.md#from-the-original-model), for most models with the forms `row` and `down`, and it also takes a file that is only a little smaller (step 3 below). `choose` has more options: a file of your own as the yardstick, other forms, a CPU.
+`model` with `--bits 4` [does this by itself](README.md#from-the-original-model), for most models with the forms `row` and `down`, takes a file that is only a little smaller (step 3 below), and measures the answers against an 8-bit file. `choose` has more options: a file of your own as the yardstick, other forms, a CPU.
 
 `choose` writes a careful 4-bit file of a model, tries forms that are smaller or faster, and keeps the first that reads and answers about as well. It can take many hours. Run it on the machine where you will use the file, in the folder `tools/fast` of the [README](README.md):
 
@@ -18,7 +18,7 @@ It takes files for text alone. Of a model that also takes pictures or sound, it 
 
 1. It writes a careful 4-bit file and checks it. This file is the yardstick. When plain rounding loses answers, as with this model, it writes the file again with rounding by text, which takes longer.
 2. It writes another form. On a GPU the order is `row`, `down`, `fit`. `row` has [one scale for a whole row](SMALLER.md#one-scale-for-a-whole-row) of a matrix, `down` has the same but finer scales in one matrix of each layer, and [`fit`](SMALLER.md) chooses the scales matrix by matrix. With `--cpu` it tries `fit` first, using two products for attention where possible.
-3. It times both files in turn, three times each. The new one goes on if even its slowest reply beats the yardstick's fastest, or if it is at least 5% smaller. `model` has another rule: a form goes on if it replies faster, or if it is smaller and replies and reads at least 0.97 times as fast. Either way, a turn of 256 prompt and 64 reply tokens may take at most 3% longer.
+3. It times both files in turn, three times each. With `choose MODEL NEW`, the new one goes on if even its slowest reply beats the yardstick's fastest, or if it is at least 5% smaller. There is no limit on how much slower a full turn can be. With `model`, a form goes on if it replies faster, or if it is smaller and replies and reads at least 0.97 times as fast. In both cases `model` also checks that a turn of 256 prompt and 64 reply tokens takes at most 3% longer.
 4. Both files read text, then answer questions, at the same time if the GPU has room for both. Only `CLEAR` in both can win. A form that has lost for certain is not asked the rest. When a comparison asks for more, the command goes on with new texts or the next thousand calculations, as long as the tool has some. If the answer stays `OPEN`, the form is dropped.
 5. The first form that passes becomes `best.litertlm`. If none passes, you get the yardstick. The command ends with 0 either way. Its table gives the size, the speeds, the right, cut and broken replies, and the reason for each form that it tried. If the yardstick itself fails its checks, the command stops there with 1 and prints no table.
 
@@ -72,6 +72,23 @@ This needs a GPU and the same version of LiteRT-LM, but neither the original mod
 
 FOLDER has to be new or empty in the first command, and NEW and the report of `--json` need names that do not exist yet.
 
+**To time the files on an arm64 Android phone**, turn on USB debugging, connect by USB and authorize the computer.
+Use the serial number from `adb devices`. Leave the phone alone until the command finishes.
+
+Build LiteRT-LM 0.21.0 from a clone of the [LiteRT-LM repository](https://github.com/google-ai-edge/LiteRT-LM): `git checkout v0.21.0` first, because the main branch is another version.
+Follow its `docs/getting-started/build-and-run.md` with target `//runtime/engine:litert_lm_advanced_main` and `--config=android_arm64`.
+Put `bazel-bin/runtime/engine/litert_lm_advanced_main` and the .so files of `prebuilt/android_arm64` together in PROGRAM_FOLDER on this computer.
+
+```sh
+uv run fast.py choose --from-folder FOLDER NEW.litertlm --phone SERIAL --phone-program PROGRAM_FOLDER
+```
+
+Add `--adb FILE` to give the path to adb. The tool copies the program, libraries and up to two models at a time into `/data/local/tmp/fast-…` and removes that folder afterwards.
+It installs nothing and changes no settings. The phone needs room for the program, two models and 8 GiB more. We have tried this on one phone, a Pixel 8a. Allow at least three minutes per pair plus time for copies, cooling and one short question on the phone.
+After a stop, repeat the same command with the same phone to remove any leftover folder and resume. Keep `NEW.litertlm.work` until then: it holds the name of that folder.
+The other GPU still counts the answers. If the file identifies its model family (such as MiniCPM5), count answers for `row` and `down` on a GPU other than Apple's with `--for-another-gpu`.
+If unsure, use that GPU for both files because the phone can round their inputs differently.
+
 ## Reply attention on this GPU
 
 The same weights can compute the attention of a reply token in three ways, and which one is fastest depends on the GPU and the version of LiteRT-LM. This command writes the other ways, times them against your file and keeps the fastest:
@@ -81,6 +98,8 @@ uv run fast.py choose --same-weights OLD.litertlm NEW.litertlm
 ```
 
 It needs no original model and no download. OLD is a finished text file whose layers share keys among heads, without a draft model, pictures or sound. It does not take decoders with a sliding window, short convolutions, Mamba-2 layers, attention sinks, low-rank queries, or linear or latent attention. If OLD is the fastest already, the command says so and writes no model.
+
+Like `file`, this command can also mend line ends before an emoji and put the end tokens last in the stop list so that a reply keeps its last mark.
 
 **What counts as faster.** Each new file takes turns with OLD, three times each. All its replies have to be faster than all those of OLD, and a turn of 256 prompt and 64 reply tokens may take at most 3% longer. If the two fastest files overlap, they and OLD take turns once more, and one that no longer beats OLD is dropped. A tie goes to OLD, then to the smaller file.
 

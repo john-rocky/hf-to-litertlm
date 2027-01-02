@@ -53,7 +53,7 @@ In Cascade-3 it finds one, and the file grows by 5 MB. We read 260 texts with th
 
 ## Forms to ask for by name
 
-Give `--form` once for each. `file` keeps them, and it can add the first three to a file that `model` wrote before.
+Give `--form` once for each. `file` keeps them, and it can add the first three to a file that `model` wrote before. If that file asks for 32-bit floats and does not get `products.fp16`, add `--form activations.fp32`.
 
 | Form | What it does | When to use it |
 |---|---|---|

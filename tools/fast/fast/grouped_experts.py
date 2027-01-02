@@ -71,10 +71,26 @@ def softmax_choice(scores, mixture, order=None):
     return order, fractions(scores, order, mixture, stored=False, exact=False)
 
 
+def corrected(scores, bias, mixture, order=None):
+    if bias is None:
+        raise Refused("Give the router a correction for each expert.")
+    if scores.dtype == np.float16:
+        scores = scores.astype("f4")
+    p = np.exp(scores - scores.max(-1, keepdims=True))
+    p /= p.sum(-1, keepdims=True)
+    if order is None:
+        ranked = p + np.reshape(bias, -1)
+        order = np.argsort(-ranked, axis=-1, kind="stable")[:, :mixture.chosen]
+    selected = np.take_along_axis(p, order, axis=-1)
+    return order, selected / np.maximum(selected.sum(-1, keepdims=True), np.float32(mixture.minimum))
+
+
 def choice(scores, mixture, bias=None, stored=False, *, exact=False):
     """The experts of each token, the best first, and their shares, both [tokens, chosen]."""
     if mixture.experts != mixture.padded:
         return softmax_choice(scores, mixture)
+    if mixture.minimum:
+        return corrected(scores, bias, mixture)
     logits = raw = ranked = scores
     if mixture.shares == "sigmoid":
         if mixture.direct and scores.dtype == np.float16:
@@ -131,6 +147,8 @@ def fixed_shares(logits, order, mixture, bias, exact):
     """Use the same router arithmetic in both readings. Only the first reading decides the indices."""
     if mixture.experts != mixture.padded:
         return softmax_choice(logits, mixture, order)[1]
+    if mixture.minimum:
+        return corrected(logits, bias, mixture, order)[1]
     if exact:
         picked, shares = choice(logits, mixture, bias, stored=True, exact=True)
     else:
@@ -158,11 +176,13 @@ def fractions(scores, order, mixture, stored, exact):
             total = float(np.float32(mixture.total)) if stored else mixture.total
             shares = top / (top.sum(axis=-1, keepdims=True) + mixture.epsilon) * total
         else:
-            shares = top * mixture.share_scale
+            shares = top * (np.float32(mixture.share_scale) if stored else mixture.share_scale)
     else:
         whole = scores if mixture.shares == "all" else top
         largest = whole.max(axis=-1, keepdims=True)
         shares = np.exp(top - largest) / np.exp(whole - largest).sum(axis=-1, keepdims=True)
+        if mixture.share_scale != 1:
+            shares *= np.float32(mixture.share_scale) if stored else mixture.share_scale
     return shares
 
 

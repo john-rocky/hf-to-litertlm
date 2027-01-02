@@ -12,8 +12,10 @@ from litert_lm_builder import tflite_schema_py_generated as tfl
 from . import progress
 from .container import Source
 from .errors import Refused
-from .given import context_for, largest_room, opened
+from .given import by_itself, context_for, largest_room, opened
+from .kinds import OtherModel
 from .old_graph import Model
+from .oldest import notes_about_model
 
 OP, TYPE = tfl.BuiltinOperator, tfl.TensorType
 SHAPE_AT = {OP.FILL: 0, OP.RESHAPE: 1, OP.BROADCAST_TO: 1, OP.RANGE: 1, OP.SLICE: 2}  # the input whose numbers the runtime changes
@@ -27,16 +29,27 @@ def place_holders(longest):
     return [n for n in range(longest + 1, longest + 256) if opened(n) == longest]
 
 
+def default_room(container, cache, form):
+    slots = opened(cache)
+    if slots != cache:
+        asked = next((notes_about_model(s.number, container.data(s)).max_num_tokens for s in container.sections if s.kind == "LlmMetadataProto"), 0)
+        slots = asked if 0 < asked < cache else by_itself(cache, asked)
+    if slots % 4 and (slots == cache or any(parts.get("attention") != "two_products" for parts in form.values())):
+        refusal = Refused if slots == cache else OtherModel
+        raise refusal(f"The cache has {slots} slots, and a GPU runs the attention as one operator only for a multiple of 4.")
+    return slots
+
+
 def room(cache, lengths):
     shortest = min(map(opened, lengths))
     return (f"Choose at least {(shortest + 3) // 4 * 4:,} and up to {largest_room(cache):,} tokens in multiples of four. "
             f"The shortest prompt graph needs {shortest:,} slots including padding.")
 
 
-def real_graphs(config, write):
+def real_graphs(config, write, *, existing=False):
     """{length: graph} for two lengths that an app can ask for."""
     progress.step("comparing the graph with an open length with the graphs for real lengths")
-    longest = opened(config.cache)
+    longest = largest_room(config.cache) if existing else opened(config.cache)
     real = {longest: write(replace(config, cache=longest))}
     try:
         real[longest - 4] = write(replace(config, cache=longest - 4))
@@ -47,7 +60,7 @@ def real_graphs(config, write):
 
 def fault(config, graph, write, copied=()):
     """What the runtime would leave wrong in this graph with an open length, in words; None where it makes the right graphs of it."""
-    return next((why for length, other in real_graphs(config, write).items() if (why := difference(graph, other, config.cache, length, copied))), None)
+    return next((why for length, other in real_graphs(config, write, existing=True).items() if (why := difference(graph, other, config.cache, length, copied))), None)
 
 
 def written(config, write, instead=None, settings=None):
@@ -58,6 +71,8 @@ def written(config, write, instead=None, settings=None):
         return config, write(config)
     real = real_graphs(config, write)
     for prime in place_holders(longest)[:TRIES]:  # another one where a side of the model happens to be a multiple of the first
+        if config.learned_positions and largest_room(prime) > config.learned_positions:
+            raise Refused(f"{instead or f'Use --context {longest}'} because the runtime could exceed the learned position table.")
         try:
             other = _config(settings, prime, config)
         except Refused as error:  # this length is a side of the model, or close to one

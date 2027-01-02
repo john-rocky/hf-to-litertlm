@@ -53,7 +53,7 @@ class Restart(unittest.TestCase):
         self.assertEqual(right.verdict(right.load(reference), right.load(full))["word"], "CLEAR")
         with patch.dict(os.environ, FAST_ASK_DAY="2027-01-01"):
             rows = asking.ask(self.file, self.out, against=reference)
-        self.assertEqual(len(rows), 2357)
+        self.assertEqual(len(rows), 2397)
         self.assertEqual(right.verdict(right.load(reference), right.load(self.out))["word"], "CLEAR")
 
     def children(self):
@@ -159,10 +159,8 @@ class Restart(unittest.TestCase):
         with choose_steps.working(self.work, {"no_command": True}) as work:
             work.after = getattr(self, "after", lambda: None)
             choice = choosing.Choice.__new__(choosing.Choice)
-            choice.a = SimpleNamespace(cpu=False, first=len(self.rows), think=False)
+            choice.a = SimpleNamespace(cpu=False, first=len(self.rows), think=False, sets=["sums"])
             choice.work, choice.base, choice.runtime, choice.reference = work, self.base, ["--threads", 8], {}
-            ask = choice.asking
-            choice.asking = lambda n, role, file, sets, *args: ask(n, role, file, ["sums"], *args)
             choice.texts = lambda n: self.root / "pieces"
             choice.saving = saving
             choice.compare(name, self.file, {}, text)

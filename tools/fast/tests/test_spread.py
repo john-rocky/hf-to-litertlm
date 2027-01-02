@@ -29,8 +29,8 @@ from fast.quantize import LEAST_BLOCK_SCALE  # noqa: E402
 from fast.read_hf import read_model  # noqa: E402
 from fast.read_lm import read  # noqa: E402
 
-NOT = {kind: "reads or writes the hidden state" for kind in ("minicpm5_moe", "lfm2_moe", "qwen3_5_moe_text", "qwen3_next", "qwen3_moe", "mixtral", "olmoe", "qwen2_moe", "laguna", "glm4_moe_lite", "deepseek_v3", "mistral4", "flint", "bailing_hybrid", *CORRECTED)}
-NOT |= {kind: "a norm behind" for kind in ("olmo2", "olmo3", "lfm3")} | {"dory2": "pass"}
+NOT = {kind: "reads or writes the hidden state" for kind in ("minicpm5_moe", "lfm2_moe", "qwen3_5_moe_text", "qwen3_next", "qwen3_moe", "mixtral", "olmoe", "qwen2_moe", "laguna", "glm4_moe_lite", "deepseek_v2", "deepseek_v3", "mistral4", "flint", "bailing_hybrid", "ernie4_5_moe", "qwen3_vl_moe_text", *CORRECTED)}
+NOT |= {kind: "a norm behind" for kind in ("olmo2", "olmo3", "lfm3", "muse_glimmer_text", "olmicro")} | {"dory2": "pass"}
 
 
 def gain_of_a_prompt_graph(file, one_number, skip=0, ones=False):
@@ -102,7 +102,7 @@ class Model(unittest.TestCase):
         folder.mkdir(exist_ok=True)
         weights = tensors(kind)
         if tied:
-            del weights["lm_head.weight"]
+            del weights["output.weight" if kind == "internlm2" else "lm_head.weight"]
         return write_original(folder, kind, weights, tie_word_embeddings=tied)
 
     def write(self, kind, tied, *words):
@@ -117,6 +117,9 @@ class Model(unittest.TestCase):
         for kind in TYPES:
             for tied in (False, True)[:1 if kind in ("dory2", "laguna") else 2]:  # these two always have an output matrix of their own
                 with self.subTest(kind=kind, tied=tied):
+                    if kind == "muse_glimmer_text" and tied:
+                        self.assertRaisesRegex(Refused, "tie_word_embeddings", read_model, self.original(kind, tied), 256)
+                        continue
                     author = read_model(self.original(kind, tied), 256)
                     if kind in NOT:
                         self.assertRaisesRegex(Refused, f"--spread is not for this model: .*{NOT[kind]}", spread.turned, author)

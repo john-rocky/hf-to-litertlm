@@ -196,6 +196,27 @@ def help_of(add):
 
 
 class Words(unittest.TestCase):
+    def test_second_file_is_missing(self):
+        """A misspelt name must not turn a comparison into replies of the first file alone."""
+        parser = ArgumentParser()
+        asking.add_ask_command(parser.add_subparsers())
+        with tempfile.TemporaryDirectory() as folder:
+            model = Path(folder, "a.litertlm")
+            model.touch()
+            a = parser.parse_args(["ask", str(model), str(Path(folder, "b.litertlm"))])
+            with mock.patch.object(asking, "ask", side_effect=AssertionError("asked one file")), redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(Unusable, "two readable .litertlm files"):
+                    a.run(a)
+
+    def test_options_between_names(self):
+        parser = ArgumentParser()
+        asking.add_ask_command(parser.add_subparsers())
+        args = parser.parse_args(["ask", "A.litertlm", "--cpu", "out", "--first", "2"])
+        self.assertEqual((args.file, args.replies, args.cpu, args.first), ("A.litertlm", "out", True, 2))
+        self.assertIsNone(parser.parse_args(["ask", "A.litertlm", "--against", "ref"]).replies)
+        args = parser.parse_args(["ask", "--", "A.litertlm", "--cpu"])
+        self.assertEqual((args.replies, args.cpu), ("--cpu", False))
+
     def test_interruption_uses_the_original_name(self):
         from fast import interrupted
         with mock.patch.object(os.path, "exists", return_value=True):
@@ -207,7 +228,8 @@ class Words(unittest.TestCase):
         parser = ArgumentParser()
         asking.add_ask_command(parser.add_subparsers())
         args = ["ask", "model", "replies"]
-        self.assertEqual(parser.parse_args(args).sets, "sums,only,copies,problems")
+        self.assertIsNone(parser.parse_args(args).sets)
+        self.assertEqual(asking.names_of(None), ["sums", "only", "copies", "problems", "long"])
         self.assertEqual(asking.names_of(parser.parse_args(args + ["--sets", "sums2,only2"]).sets), ["sums2", "only2"])
 
     def test_ask_help(self):

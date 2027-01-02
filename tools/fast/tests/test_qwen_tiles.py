@@ -116,7 +116,7 @@ class Tiles(Folder):
         self.assertEqual(check_picture_numbers.fit(c, path), c)
         rows = check_picture_numbers.verify(c, weights, path)
         self.assertEqual(len(rows), 10)
-        self.assertTrue(all(np.isfinite(r["half_sums"]) for r in rows))
+        self.assertTrue(all("half_sums" not in r and np.isfinite(r["half"]) for r in rows))
         x = np.zeros((1, c.cells, c.pixels), "f4")
         position = np.array([[(i, 0) for i in range(c.cells)]], "i4")
         trace = Replay()

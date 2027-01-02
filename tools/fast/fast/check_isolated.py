@@ -87,7 +87,7 @@ def directions(numbers):
                 row = bank["gate"].floats(e, j, j + 1)[0] * gain
                 loud.append((strength, layer, row / (np.linalg.norm(row) or 1.)))
                 loud = nlargest(8, loud, key=lambda a: a[0])
-        total = (m.total or m.chosen * m.share_scale) if m.shares == "sigmoid" else 1.
+        total = (m.total or m.chosen * m.share_scale) if m.shares == "sigmoid" else m.share_scale
         # Leave room for summation error in the double precision bound itself.
         margin = 1 + 8 * np.finfo(float).eps * (c.hidden + m.width + m.inside)
         bounds[layer] = (max(total, float(np.float32(total))) * routed + dense) * margin

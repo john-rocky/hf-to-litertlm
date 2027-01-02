@@ -14,7 +14,7 @@ from litert_lm_builder import tflite_schema_py_generated as tfl
 
 from .arguments import KEEP_FULL
 from .errors import Refused, Unusable
-from .forms import VERSION, version
+from .forms import ALIBI_LIMIT, VERSION, version
 from .kinds import unrolled
 from .skim import MOE
 
@@ -143,7 +143,7 @@ def way_out(section, skim, forms=(), path=None, *, container=None, rewrite=False
     `products`: whether the tool can write this decoder with products.fp16. mamba.step asks for 32 bits itself, and its entry in forms.json says so."""
     from . import half_places
     from .inplace import slots_of
-    from .report import other_senses
+    from .pictures import text_only
 
     names = {name.rpartition(":")[2] for name in forms}
     if not fact(section) or not on_a_gpu(section, path) or "verify" in skim.signatures or "model_drafts" in section.items:
@@ -152,8 +152,11 @@ def way_out(section, skim, forms=(), path=None, *, container=None, rewrite=False
         return None
     best = for_slots(slots_of(skim) or 0) or FORM
     unseen = None if "mask" in dict(skim.signatures["decode"].inputs) else "`fast.py sixteen` can not check this decoder first, because it takes no mask."
-    if container and other_senses(container):
-        unseen = "This tool checks 16-bit activations only for files without pictures or sound."
+    if container:
+        try:
+            text_only(container, "sixteen")
+        except Refused as error:
+            unseen = str(error)
     reasons = {form: _too_early(form, runtime) or unseen or why_not(section, skim, form, rewrite=rewrite) for form in (FORM, ACCUM)}
     if can := [f"--form {form}" for form in (FORM, ACCUM) if not reasons[form]]:
         text = f"Run `fast.py sixteen OLD`. If it passes and names {' or '.join(can)}, use that form with --gpu. If it does not pass, or if answers go wrong later, do not use it."
@@ -229,6 +232,8 @@ def why_not(section, skim, form=FORM, *, rewrite=False):
     if section.items.get("products") == "fp16":
         return "products.fp16 needs 32-bit activations. Omit the activation form."
     if decode := skim.signatures.get("decode"):
+        if any(t.text(3) == "alibi" for t in decode.graph._tensors):
+            return ALIBI_LIMIT
         ports = dict(decode.inputs)
         if kind := unrolled(ports, (t.text(3) or "" for t in decode.graph._tensors)):
             return f"{kind} needs 32-bit activations for its recurrent state."

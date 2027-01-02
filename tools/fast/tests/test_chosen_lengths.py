@@ -266,7 +266,7 @@ class Chosen(Folder):
                     self.signatures(after, [48])
                 if "moe" not in kind:
                     look = json.loads(cli("look", old, "--json", "--form", prompt_lengths.FORM, *extra))
-                    self.assertEqual(look["new_prompt_lengths"], [128, 48, 16])
+                    self.assertEqual(look["new_prompt_lengths"], [128, 48])
 
     def test_a_file_with_a_draft_model(self):
         write_original(self.folder, "llama")
@@ -297,6 +297,7 @@ class Chosen(Folder):
             edit.assert_not_called()
 
     def test_already_fast_fallback_stays_check_only(self):
+        tiny_file.write_tiny_file(self.old)
         found = SimpleNamespace(signs_of_a_switch=[plans.COMPUTED], has_the_form=False, looks_like=lambda names: True)
         finished = SimpleNamespace(has_the_form=True, stays=True)
         with patch.object(plans, "Whole", side_effect=[Refused(plans.HAS_BLOCK), found, finished]) as whole, \
@@ -328,7 +329,7 @@ class Chosen(Folder):
         parser = argparse.ArgumentParser(exit_on_error=False)
         prompt_lengths.add_to(parser)
         help_text = " ".join(parser.format_help().split())
-        for words in ("short question", "many calls", "memory on a phone", "not timed"):
+        for words in ("short question", "many calls", "memory on a phone", "not measured"):
             self.assertIn(words, help_text)
         for word in ("0", "3,0", "4,04", "", "16,", ",32", "1,,2", "-2", "a", "2.0", "257", "2147483648", "9" * 5000):
             with self.subTest(word=word), self.assertRaises(argparse.ArgumentError):
@@ -372,18 +373,18 @@ class Chosen(Folder):
         config = SimpleNamespace(cache=65536, heads=64, conv_layers=(), layers=4, blocks=(), parts=(), parallel_attention=False)
         old = SimpleNamespace(lengths=[128], config=config, experts=(), front=())
         added = lambda: prompt_lengths.defaults(old, {"prompt": {"prompt": "lengths"}}, [], 2048)
-        self.assertEqual(added(), [128, 64, 16])
+        self.assertEqual(added(), [128])
         config.heads = 32
-        self.assertEqual(added(), [512, 128, 64, 16])
+        self.assertEqual(added(), [512, 128])
         config.heads, old.lengths = 64, [1024, 128, 64, 16]  # a graph that the file has already stays
         self.assertEqual(added(), old.lengths)
         config.blocks, config.cache, old.lengths = "M-M", 1 << 22, [128]  # no attention, but a mask
-        self.assertEqual(added(), [128, 64, 16])
+        self.assertEqual(added(), [128])
 
         write_original(self.folder, "llama", max_position_embeddings=524288)
         with patch.object(model, "write_graph", side_effect=model.Refused("Stopped here.")) as graph:
             cli("model", self.folder, self.new, "--bits", 8, "--threads", 1, "--context", 524288, "--path", "cpu", "--no-test", code=3)
-        self.assertIn([128, 64, 16], [*graph.call_args.args, *graph.call_args.kwargs.values()])
+        self.assertIn([128], [*graph.call_args.args, *graph.call_args.kwargs.values()])
 
     def test_bad_sizes(self):
         from types import SimpleNamespace

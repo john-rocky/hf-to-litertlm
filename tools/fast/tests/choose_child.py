@@ -11,7 +11,7 @@ from pathlib import Path
 kind, *words = sys.argv[1:]
 root = Path(os.environ["CHOOSE_TEST"])
 case = (root / "case").read_text()
-out = Path(words[words.index("--json") + 1] if "--json" in words else words[{"pieces": 0, "ask": 1, "read": 2, "benchmark": 1}[kind]])
+out = Path(words[words.index("--json") + 1] if "--json" in words else words[{"pieces": 0, "ask": 1, "read": 2, "benchmark": 1, "original": 2}[kind]])
 key = out.parent.name.rsplit("-", 1)[0]
 if os.environ.get("CHOOSE_STOP"):
     unfinished = Path(str(out) + ".part") if kind == "ask" else out
@@ -25,6 +25,9 @@ with (root / "log").open("a") as stream:
 if case.startswith("pair"):
     import atexit
 
+    if case == "pair timeout" and key == "ask-row-1" and "--against" in words:
+        time.sleep(60)
+
     def event(what):
         with (root / "events").open("a") as stream:
             print(what, key, file=stream)
@@ -34,7 +37,8 @@ if case.startswith("pair"):
     paired = os.environ.get("FAST_CHOICE_STEP")
     if paired:
         assert paired == key and kind in ("ask", "read")
-        other = key.replace("careful", "row") if "careful" in key else key.replace("row", "careful")
+        form = "down" if case == "pair lost" and key.endswith("-long") else "row"
+        other = key.replace("careful", form) if "careful" in key else key.replace(form, "careful")
         (root / key).touch()
         deadline = time.monotonic() + 5
         while not (root / other).exists():
@@ -55,7 +59,7 @@ if case.startswith("pair"):
             sys.exit(4)
         if case == "pair fail" and key == "ask-row-1":
             time.sleep(60)
-    if kind == "ask" and case == "pair resume":
+    if kind == "ask" and case == "pair resume" and key.endswith("-1"):
         part = Path(str(out) + ".part")
         assert json.loads(part.read_text()) == {"saved": key}
         part.unlink()
@@ -70,11 +74,18 @@ if case == "grandchild" and kind == "ask":
     (root / "grandchild").write_text(str(worker.pid))
     os._exit(4)
 code, report = 0, {"ok": True}
+if key == "ask-eight-1" and case == "eight ask" or key == "ask-eight-long" and case == "eight late":
+    sys.exit(4)
 if case == "missing " + kind:
     sys.exit(2)
 if case == "crash" or case == "once" and len((root / "log").read_text().splitlines()) == 1:
     sys.exit(4)
 if kind == "model":
+    if key == "eight":
+        if case == "eight write":
+            sys.exit(4)
+        if case == "eight gpu":
+            case = "no gpu"
     if case == "download" and key == "careful":
         (root / "model" / "model.safetensors").write_bytes((root / "fixture").read_bytes())
     path = Path(words[1])
@@ -116,6 +127,8 @@ if kind == "model":
         size = 100 if key.startswith("careful") or case in ("speed", "faster", "noise") and key == "row" else 99 if case == "a little smaller" else 95
         path.write_bytes(key.encode().ljust(size, b"."))
         report["output"] = {"path": str(path), "bytes": size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+elif kind == "original":
+    report = dict(word="BELOW", reference_repeated=6, new_repeated=16, questions=40, p=.004, template=words[5] if len(words) > 5 else None)
 elif kind == "benchmark":
     if case == "stop timing" and key == "time-row-1-row":
         sys.exit(130)
@@ -137,11 +150,15 @@ elif kind == "benchmark":
         report["reply"] = 100 if case == "noise" and "-3-" in key else 120
     if case in ("slow reply", "slow prompt") and key.endswith("-row"):
         report[case[5:]] *= 0.9
+elif key == "ask-careful-1" and case in ("early careful", "eight late") and "--against" in words:
+    assert Path(words[words.index("--against") + 1]).parent.name.startswith("ask-eight-1-")
+    out.write_text('{"ok": true}\n{"stopped": 40, "of": 2000, "why": "NEW lost 15 answers of the reference in the set problems, and won 4."}\n')
+    sys.exit(0)
 elif kind == "ask" and case == "joint":
     part = Path(str(out) + ".part")
     if key in ("ask-row-1", "ask-careful-1") and not part.exists():
         assert os.environ.get("FAST_ASK_PAIR")
-        out.write_text('{"ok": true}\n{"stopped": 40, "of": 80, "why": "problems lost 6 answers"}\n')
+        out.write_text('{"ok": true}\n{"stopped": 40, "of": 80, "why": "NEW lost 6 answers of the reference in the set problems"}\n')
         sys.exit(0)
     if key == "ask-careful-1":
         assert json.loads(part.read_text().splitlines()[-1])["stopped"] == 40
@@ -151,7 +168,7 @@ elif kind == "ask" and case == "pinned day":
     report = {"dated": True, "day": os.environ["FAST_ASK_DAY"]}
 elif kind == "ask" and case == "early" and key == "ask-row-1":
     assert Path(words[words.index("--against") + 1]).parent.name.startswith("ask-careful-1-")
-    out.write_text('{"ok": true}\n{"stopped": 40, "of": 2000, "why": "sums lost 6 answers"}\n')
+    out.write_text('{"ok": true}\n{"stopped": 40, "of": 2000, "why": "NEW lost 6 answers of the reference in the set sums"}\n')
     sys.exit(0)
 elif kind == "ask" and (root / "day").exists():
     day = (root / "day").read_text()
@@ -177,22 +194,48 @@ elif kind == "compare":
             report["next_sets"] = ["sums2", "only2"]
         if key == "questions-row-2" and case == "twice":
             word = "OPEN"
-        if key == "questions-row-1" and case in ("lost", "late") or case == "none":
+        if key == "questions-row-1" and case in ("lost", "late") or case == "none" and key in ("questions-row-1", "questions-down-1", "questions-fit-1"):
             word = "BELOW"
         report["sets"] = {"sums": {"questions": 1000, "new_right": 998, "reference_right": 997,
                                    "new_cut": 1, "reference_cut": 0, "new_broken": 0, "reference_broken": 1}}
         if key == "questions-row-1" and case == "pooled":
             report["sets"]["sums"].update(only_reference_right=5, only_new_right=0, new_right=992)
             report["sets"]["only"] = report["sets"]["sums"].copy()
+        if (root / "forms").is_dir():
+            report["sets"]["only"] = report["sets"]["sums"].copy()
         if key == "questions-row-1" and case.startswith("errors"):
             report["sets"]["sums"].update(errors={"NEW": int(case.split()[1]), "REFERENCE": 0})
+    if key.endswith("-long"):
+        lost = case == "long lost" and key == "questions-row-long"
+        word = "BELOW" if lost else "CLEAR"
+        report["sets"]["long"] = dict(questions=40, word=word, why="NEW repeated itself on more long replies." if lost else "",
+                                      reference_repeated=6, new_repeated=16 if lost else 5, reference_ended=32, new_ended=30,
+                                      reference_limit=8, new_limit=10, only_reference_repeated=1, only_new_repeated=11 if lost else 0, p=.004 if lost else 1.)
+    if (root / "scores").exists() and key.startswith("questions-"):
+        scores = json.loads((root / "scores").read_text())
+        if saved := scores.get(key):
+            report, word = saved, saved["word"]
+        if key == "questions-careful-long" and "questions-careful-1" in scores:
+            report["sets"].update(scores["questions-careful-1"]["sets"])
+        if key == "questions-careful-1" and "questions-careful-long" in scores:
+            report["sets"]["sums"].update(new_right=997, new_cut=0, new_broken=1)
     code = {"CLEAR": 0, "OPEN": 3, "BELOW": 1, "LOST": 1, "VOID": 2}[word]
     report["word"] = word
+if key == "ask-careful-2" and case == "none":
+    if os.environ.get("FAST_ASK_CANDIDATE") != "1":
+        sys.exit(2)
+    out.write_text('{"ok": true}\n{"stopped": 21, "of": 2000, "why": "The runtime failed on 21 of 21 replies"}\n')
+    sys.exit(0)
+if (root / "switch").exists() and key == (root / "switch").read_text():
+    if kind == "benchmark":
+        print("Selected adapter: Laptop, arch=test, adapterType=GPU", file=sys.stderr)
+    else:
+        report["gpu"] = {"name": "Laptop", "software": False}
 if case == "switch":
     if kind == "ask":
         card = "B" if "ask-down-1" in (root / "log").read_text() else "A"
         report.update(gpu={"name": card, "software": False}, dated=True, day=os.environ["FAST_ASK_DAY"])
-    if key == "questions-down-1":
+    if key in ("questions-down-1", "questions-down-long"):
         report["sets"]["sums"]["reference_right"] = 999
 if kind == "ask" and case in ("folder", "none", "faster", "a little smaller"):
     report["gpu"] = {"name": "Server GPU", "software": False}

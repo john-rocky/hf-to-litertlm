@@ -3,8 +3,8 @@
 A low score only counts when a token sees no better one, and the first tokens of a text see the least. So besides the text of the
 line "logits" a file reads
 - a conversation as its own template writes it, with a system message and without
-- every special token of its vocabulary alone, through all layers
-- every entry alone, up to the first attention. A bound on the two norms can cover the whole vocabulary at once.
+- up to 1,024 special tokens alone, through all layers
+- single entries up to the first attention. A bound can cover them all. After other layers, a sample can suffice.
 - more random tokens, through all layers, when the keys have a bias. A query that points against the bias gets a low score from every
   key, and then no other token helps, wherever it stands. Qwen2.5 1.5B does that to the marks of every conversation.
 
@@ -18,7 +18,7 @@ from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
 from .chat_template import TemplateError, parts, render
 from .check_experts import compute, is_moe, release
 from .check_half import range_check
-from .check_file import Line, Refused
+from .check_file import Line, Refused, tables
 from .check_limits import NEAR, Limits, attention_mask, compare_limits, prompt_kernels
 from .check_logits import DECODE_READ, Broken, Question, Text, _finish, _keep_rows, _multiply, _run, _vectors, ask, read_decode
 from .check_run import Program, attributes
@@ -259,13 +259,20 @@ def low_scores(comparison, alone=False, *, reply=False):
     vocabulary, old, new = Vocabulary(comparison.new), comparison.limits[comparison.old], comparison.limits[comparison.new]
     if alone:
         old = Limits(None, comparison.programs[comparison.new]["decode"])
+    sweep_decode = False
 
     def read(file, limits, decode=None):
+        nonlocal sweep_decode
+        if getattr(file, "kv_scales", None):
+            return ""
         programs = [comparison.programs[file][name] for name in sorted(comparison.counts[file], key=comparison.counts[file].get)]
-        programs = [program for program in programs if any(program.attentions.values()) and not getattr(file, "kv_scales", None)]
-        if reply and limits.decode and not getattr(file, "kv_scales", None):
-            # A prompt that ends at the cache can omit the last attention.
-            _all_layers(comparison.programs[file]["decode"], comparison.rows, limits, comparison.threads)
+        programs = [program for program in programs if any(program.attentions.values())]
+        single = comparison.programs[file]["decode"]
+        # If prompts omit a decode layer, check it in both files.
+        if limits.decode and not reply:
+            sweep_decode |= bool(prompt_kernels([single]).keys() - prompt_kernels(programs).keys())
+        if limits.decode and (sweep_decode or reply and (decode is None or not programs)):
+            _all_layers(single, comparison.rows, limits, comparison.threads)
             if not programs:
                 return f"all {comparison.rows:,} entries through every attention layer"
         return read_short_texts(programs, vocabulary, comparison.rows, limits, comparison.threads, decode, alone=alone, reply=reply) if programs else ""
@@ -324,17 +331,24 @@ def read_short_texts(programs, vocabulary, rows, limits, threads, decode=None, *
 
         limits.reads = reads
         ask([Question(fits, 0, fits.count)], text, threads, on_cache=lambda *_: None, on_attention=limits.look)
-    bound = None
+    bound = limits.vocabulary = None
     if reply and decode is None:
         _all_layers(program, rows, limits, threads)
     elif decode is None:
-        bound = _read_vocabulary(beginning, rows, limits, threads, alone=alone)
+        bound = _read_vocabulary(beginning, rows, limits, threads, alone=alone, vocabulary=vocabulary)
     elif any(decode.attentions.values()):
-        _read_vocabulary(Beginning(decode.graph, decode.signature, decode.slots), rows, limits, threads, prompt_kernels([program]))
+        kernels = prompt_kernels([program])
+        if reply:
+            _all_layers(decode, rows, limits, threads, kernels)
+        else:
+            _read_vocabulary(Beginning(decode.graph, decode.signature, decode.slots), rows, limits, threads, kernels)
     what = [f"{len(prompts)} conversations" if prompts else "no conversation (the file has no template that these checks can read)"]
     what += [f"{len(special):,} special tokens", f"all {rows:,} entries of the vocabulary alone"]
-    if bound is not None:
-        what[-1] += f" (scores bounded below by {np.floor(bound):,.0f})"
+    if scan := limits.vocabulary:
+        sample = "sample, " if scan["read"] < rows and bound is None else ""
+        what[-1] = f"{scan['read']:,} of {rows:,} entries of the vocabulary alone ({sample}lowest score {scan['lowest_score']:,.2f})"
+        if bound is not None:
+            what[-1] += f". A lower bound of {np.floor(bound):,.0f} covers the other {scan['bounded']:,} entries"
     if biased:
         what.append(f"{MORE * program.count:,} more random tokens, because the keys have a bias: it can sink all scores of a token at once")
     return ", ".join(what)
@@ -368,7 +382,7 @@ def _self_scores(question, op, values):
     return np.min(heads, 0).reshape(question.count, -1).min(1)
 
 
-def _all_layers(program, rows, limits, threads):
+def _all_layers(program, rows, limits, threads, prompt=None):
     """Run isolated tokens up to and including the last attention, without the output matrix."""
     from copy import copy
 
@@ -390,7 +404,9 @@ def _all_layers(program, rows, limits, threads):
         ask(group, None, threads, on_cache=lambda *_: None, on_attention=look)
     for group in run.attentions.values():
         for op, causal in group:
-            _record(limits, limits.kernels(run, (op, causal)), layers[op.inputs[1]], scores[op.inputs[1]])
+            layer = layers[op.inputs[1]]
+            kernels = limits.kernels(run, (op, causal)) + (prompt or {}).get(layer, [])
+            _record(limits, kernels, layer, scores[op.inputs[1]], sweep=True)
 
 
 def own_scores(program, tokens, threads):
@@ -541,28 +557,84 @@ def _safe_bound(program, rows, kernels, threads):
     return None
 
 
-def _read_vocabulary(program, rows, limits, threads, prompt=None, *, alone=False):
+def _sample(program, rows, vocabulary):
+    """Include both ends of the range of embedding lengths. Unpack only a few rows at once."""
+    from . import tiles
+
+    file = program.graph.file
+    table = tables(file)[0]
+    step = tiles.current.get().rows(table.columns)
+    squared = np.empty(rows)
+    for i in range(0, rows, step):
+        x = table.floats(i, min(i + step, rows))
+        squared[i:i + step] = np.einsum("ij,ij->i", x, x, dtype="f8")
+    order = np.argsort(squared, kind="stable")
+    take = np.zeros(rows, bool)
+    take[:program.count] = True
+    take[np.linspace(0, rows - 1, 8192, dtype=int)] = True
+    take[order[:1024]] = take[order[-1024:]] = True
+    special = (vocabulary or Vocabulary(file)).special
+    take[[i for i in special.values() if 0 <= i < rows]] = True
+    return take
+
+
+def _finite(scores, layer, tokens=None):
+    if not np.isfinite(scores).all():
+        i = np.flatnonzero(~np.isfinite(scores))[0]
+        token = i if tokens is None else tokens[i]
+        raise Broken(None, f"the score of token {token} in layer {layer} is not finite")
+
+
+def _read_vocabulary(program, rows, limits, threads, prompt=None, *, alone=False, vocabulary=None):
     kernels = limits.kernels(program, program.attentions[program.depths - 1][0]) + (prompt or {}).get(program.layer, [])
-    covered = _safe_bound(program, rows, kernels, threads) if alone and rows > program.count and kernels else None
-    # Keep one full batch to exercise the packed graph and record observed scores.
-    scores = own_scores(program, np.arange(program.count if covered is not None else rows), threads)
+    # Every token must pass the range check for 16-bit products.
+    shorten = alone and kernels and not getattr(program.sub, "half_products", None)
+    covered = _safe_bound(program, rows, kernels, threads) if shorten and rows > program.count else None
+    # Leave out the lookup and the projections of the attention itself.
+    if (shorten and covered is None and rows > 16384 and program.layer > 0
+            and any(not p.table for d in range(program.depths - 2) for p in program.products[d])):
+        take = _sample(program, rows, vocabulary)
+        tokens = np.flatnonzero(take)
+        scores = own_scores(program, tokens, threads)
+        _finite(scores, program.layer, tokens)
+        lowest = min([float(scores.min()), *limits.lowest.values()])
+        tail = scores.mean(dtype="f8") - 10 * scores.std(dtype="f8")
+        wide = all(lowest - limit > abs(limit) / 2 and tail > limit + NEAR for (_, limit, _), _ in kernels)
+        if not wide and len(scores) < rows:
+            # Restore token order for the worst entry, including ties.
+            full = np.empty(rows, scores.dtype)
+            full[take] = scores
+            full[~take] = own_scores(program, np.flatnonzero(~take), threads)
+            scores = full
+            _finite(scores, program.layer)
+        limits.vocabulary = dict(read=len(scores), total=rows, lowest_score=float(scores.min()))
+    else:
+        # Keep one full batch to exercise the packed graph and record observed scores.
+        scores = own_scores(program, np.arange(program.count if covered is not None else rows), threads)
     if covered is not None:
+        _finite(scores, program.layer)
         if not np.all(scores >= covered):
             scores = own_scores(program, np.arange(rows), threads)
             covered = None
         else:
             limits.vocabulary_bound = covered
-    _record(limits, kernels, program.layer, scores)
+            limits.vocabulary = dict(read=len(scores), bounded=rows - len(scores), total=rows, lowest_score=float(scores.min()))
+    _record(limits, kernels, program.layer, scores, alone=alone)
     return covered
 
 
-def _record(limits, kernels, layer, scores):
+def _record(limits, kernels, layer, scores, *, sweep=False, alone=False):
+    _finite(scores, layer)
     for (path, limit, cuts), part in kernels:
-        entries = int((scores < limit + (0 if cuts else NEAR)).sum())
-        limits.lowest[path, part] = min(limits.lowest.get((path, part), 0.0), float(scores.min()))
-        if entries:
-            fault = {"path": path, "part": part, "layer": layer, "lowest_score": float(scores.min()), "limit": limit}
-            limits.faults[path, part, "vocabulary"] = fault | {"entries": entries, "text": "vocabulary", "token": int(scores.argmin())}
+        off = scores < limit + (0 if cuts else NEAR)
+        limits.lowest[path, part] = min(limits.lowest.get((path, part), np.inf), float(scores.min()))
+        if off.any():
+            fault = {"path": path, "part": part, "layer": layer, "limit": limit, "text": "vocabulary"}
+            if not sweep:
+                fault["entries"] = int(off.sum())
+            tokens = [int(scores.argmin())] if alone else np.flatnonzero(off).tolist()
+            for token in tokens:
+                limits.faults[path, part, "vocabulary", layer, token] = fault | {"lowest_score": float(scores[token]), "token": token}
 
 
 def conversations(file, vocabulary):

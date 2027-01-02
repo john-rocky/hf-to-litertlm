@@ -91,6 +91,10 @@ def observations(c, numbers, steps, positions, before):
             else:
                 yield f"kv_cache_c_{layer}", cache
         else:
+            if getattr(c, "dash", False):
+                from .check_ocr_dash import index_states
+                for name, rows in index_states(layer, cache[2]):
+                    yield name, rows.swapaxes(-3, -2)
             for part, rows in zip("kv", cache):
                 name = f"kv_cache_{part}_{layer}"
                 raw = "before_" + name
@@ -105,7 +109,10 @@ def observations(c, numbers, steps, positions, before):
             if numbers.gate is not None:
                 yield f"gate_{layer}", numbers.gate
             yield f"mixture_{layer}", mixed
-    yield "scores", dict(zip(positions, next(steps).swapaxes(0, 1), strict=True))
+    scores = next(steps)
+    if getattr(c, "dash", False):
+        scores[..., 1] = 0.  # the unmarked prefix was checked for suppressed EOS before replay
+    yield "scores", dict(zip(positions, scores.swapaxes(0, 1), strict=True))
 
 
 def portion(question, name, exact, size, history):

@@ -51,14 +51,40 @@ def differences(a, b):
             yield key
 
 
-def rope_settings(c):
+def dynamic_ntk(c):
+    """Return the plain settings valid through max_position_embeddings for factor-based dynamic NTK."""
+    rope = c.get("rope_parameters") or c.get("rope_scaling")
+    if not isinstance(rope, dict) or rope.get("rope_type", rope.get("type")) != "dynamic":
+        return None
+    if (c.get("rope_parameters") is not None and c.get("rope_scaling") is not None) or rope.get("type", "dynamic") != "dynamic":
+        raise Refused("Give one dynamic rotation with matching type and rope_type.")
+    if extra := rope.keys() - {"type", "rope_type", "factor", "rope_theta"}:
+        raise Refused(f"Use dynamic rotation without {min(extra)}.")
+    factor = rope.get("factor")
+    if type(factor) not in (int, float) or not 1 <= factor < math.inf:
+        raise Refused("Give a finite dynamic rotation factor of at least one.")
+    if type(c.get("max_position_embeddings")) is not int or c["max_position_embeddings"] < 1:
+        raise Refused("Give a positive integer max_position_embeddings for dynamic rotation.")
+    plain = {k: v for k, v in c.items() if k not in ("rope_scaling", "rope_parameters")}
+    if "rope_theta" in rope:
+        check_number("rope_theta", rope["rope_theta"])
+        if plain.setdefault("rope_theta", rope["rope_theta"]) != rope["rope_theta"]:
+            raise Refused("Match both values of rope_theta for dynamic rotation.")
+    return plain
+
+
+def rope_settings(c, *, qwen2_vl=False):
     for key in ("rope_scaling", "rope_parameters"):
         if c.get(key) is not None and not isinstance(c[key], dict):
             raise Refused(f"Give an object or null for {key}.")
     old, new = c.get("rope_scaling"), c.get("rope_parameters")
+    if qwen2_vl:
+        old, new = (qwen2_sections(group) for group in (old, new))
     if c.get("model_type") == "qwen3":
         old, new = (qwen_yarn(group) for group in (old, new))
     if old is not None and new is not None:
+        if qwen2_vl and "rope_theta" not in old and c.get("rope_theta") is not None and new.get("rope_theta") == c["rope_theta"]:
+            old = dict(old, rope_theta=c["rope_theta"])
         keys = sorted(differences(one_spelling(old, interpret=False), one_spelling(new, interpret=False)))
         if keys:
             raise Refused(f"The rotation is given twice and rope_scaling and rope_parameters disagree on {', '.join(keys)}.")
@@ -77,6 +103,13 @@ def qwen_beta(c):
         group = {**(c.get("rope_scaling") or {}), **(c.get("rope_parameters") or {})}  # both together, because either can hold the rest
         if (group.get("rope_type") or group.get("type")) == "yarn" and group.get("llama_4_scaling_beta"):
             return group
+
+
+def qwen2_sections(group):
+    """Qwen2-VL calls the same consecutive sections mrope and default."""
+    if group and (group.get("type"), group.get("rope_type")) in (("mrope", "default"), ("default", "mrope")):
+        return dict(group, type="default", rope_type="default")
+    return group
 
 
 def qwen_yarn(group):
@@ -193,7 +226,7 @@ def llama3(s, base, width, longest):
     return Rotation(base, tuple(np.where(middle, between, scaled).tolist()))
 
 
-def yarn(s, base, width, longest):
+def yarn(s, base, width, longest, *, dtype=np.float64):
     if width % 2:
         raise Refused("YaRN needs an even number of rotary dimensions in each head.")
     before = s["original_max_position_embeddings"]
@@ -207,13 +240,15 @@ def yarn(s, base, width, longest):
     if s.get("truncate", True):
         low, high = math.floor(low), math.ceil(high)
     low, high = max(low, 0), min(high, width - 1)
-    ramp = np.clip((np.arange(width // 2, dtype=np.float64) - low) / (high - low + (0.001 if low == high else 0)), 0, 1)
-    steps = base ** (np.arange(0, width, 2, dtype=np.float64) / width)
+    ramp = np.clip((np.arange(width // 2, dtype=dtype) - low) / (high - low + (0.001 if low == high else 0)), 0, 1)
+    steps = base ** (np.arange(0, width, 2, dtype=dtype) / width)
     scaled = factor * steps
     check_number("rope_theta and factor", float(scaled.max()))
     check_number("rope_theta and factor", float(1 / scaled.min()))
     kept = 1 - ramp
     turns = 1.0 / scaled * (1 - kept) + 1.0 / steps * kept
+    if factor == 1 and dtype == np.float32:
+        turns = 1.0 / steps
     # Ministral 3 also multiplies the queries by 1 + beta * log(1 + floor(position / before)), which is 1 up to `before`.
     return Rotation(base, tuple(turns.tolist()), yarn_gain(s, factor), before if s.get("llama_4_scaling_beta") else None)
 
@@ -230,10 +265,18 @@ def yarn_gain(s, factor):
 
 def longrope(s, base, width, longest):
     """Two rows of divisors, one for short texts and one for long ones. A file can hold one of them, so it is made for short texts."""
-    before, divisors = s["original_max_position_embeddings"], np.array(s["short_factor"], np.float64)
-    if divisors.shape != (width // 2,):
-        raise Refused(f"config.json gives {divisors.size} values as short_factor; a head of this model turns {width // 2} pairs.")
+    before = s["original_max_position_embeddings"]
+    if type(before) is not int or before < 1:
+        raise Refused("Give a positive integer for original_max_position_embeddings.")
+    for key in ("short_factor", "long_factor"):
+        if not isinstance(s[key], list) or len(s[key]) != width // 2:
+            raise Refused(f"Give {width // 2} divisors for {key}, one for each rotary pair.")
+        for value in s[key]:
+            check_number(key, value)
+    divisors = np.array(s["short_factor"], np.float64)
     factor = s.get("factor", longest / before)
+    check_number("factor", factor)
+    check_number("attention_factor", s.get("attention_factor", 1.0))
     gain = s.get("attention_factor", 1.0 if factor <= 1 else math.sqrt(1 + math.log(factor) / math.log(before)))
     turns = 1.0 / (divisors * base ** (np.arange(0, width, 2, dtype=np.float64) / width))
     return Rotation(base, tuple(turns.tolist()), float(gain), before)
@@ -289,7 +332,11 @@ def decoder_rope(c):
     if "rope_theta" in rope or "rope_theta" in c:
         check_number("rope_theta", rope.get("rope_theta", c.get("rope_theta")))
     if rope.get("rope_type") == "yarn":
-        before = rope.setdefault(original, c.get(original, c[maximum]))
+        default = c[maximum]
+        if c.get("model_type") == "deepseek_v2":
+            check_number("factor", rope["factor"])
+            default = 4096
+        before = rope.setdefault(original, c.get(original, default))
         if type(before) is not int or before < 1:
             raise Refused(f"Give a positive integer for {original}.")
         if rope["factor"] is None:

@@ -45,7 +45,7 @@ def product_places(count, back=False, blocks=(), between=(), packed=(), joined=(
         yield from check_nemotron.places(blocks, back, packed)
         return
     for i in range(count):
-        first = "q", "k", "v", "channel_gate", "head_gate", "abc", "channels", "z", "b", "a"  # of these a layer has the ones that its kind needs
+        first = "q", "k", "v", "channel_gate", "head_gate", "abc", "mamba", "channels", "z", "b", "a"  # of these a layer has the ones that its kind needs
         at = first_product(i, between)
         if ling:
             yield i, ("qa", "kva", *first[:-2], "output_gate", "b", "forget"), at
@@ -54,7 +54,7 @@ def product_places(count, back=False, blocks=(), between=(), packed=(), joined=(
             yield i, ("qa", "kv"), at
             yield i, ("q",), (at[0], at[1] + 1)
         else:
-            yield i, (*first, "kv"), at
+            yield i, (*first, "kv", "idx_k", "idx_q"), at
         yield i, ("o",), (i + 1, 1)
         if i in packed:
             yield i, ("expert_router", "shared_gate"), (i + 1, 2)
@@ -91,9 +91,14 @@ def by_place(original, count, own, blocks, back, between):
         if i and n == 0:
             gains[len(gains)] = (i, 3), "the gain of the last norm", original[None, "last norm"]
         inner = [(part, (i + 1, 0)) for part in ("filter", "a_log", "a_bias", "norm in front of z")]
-        if (n, "rate") in original:
+        if (n, "mamba") in original:
+            # The time projection has not yet read the state. The convolution and its skip already have.
+            inner = [(part, first) for part in ("dt_bias", "rate")]
+            inner += [(part, (i + 1, 0)) for part in ("filter", "filter bias", "skip", "out_norm")]
+        elif (n, "rate") in original:
             inner = [("filter", (i + 1, 0)), ("a_bias", first), ("rate", first), ("norm in front of z", (i + 1, 0))]
-        places = (("first norm", (i, first[1] - 1)), ("qn", first), ("kn", first), ("sinks", (0, 0)), *inner,
+        places = (("first norm", (i, first[1] - 1)), ("qn", first), ("kn", first), ("idx_kn", first),
+                  ("idx_qn", first), ("head_cls", (i + 1, 0)), ("sinks", (0, 0)), *inner,
                   ("norm behind the first part", (i + 1, 1)), ("second norm", (i + 1, 1)), ("third norm", (i + 1, 3)))
         for part, place in places:
             if (n, part) in original:

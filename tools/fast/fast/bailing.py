@@ -187,18 +187,19 @@ def canonical(name):
     return name
 
 
-def filters(checkpoint, i, width):
+def filters(checkpoint, i, widths, attention="self_attn"):
+    """The three filters of q, k and v, which have so many channels, as one."""
     from .read_hf import Vector
     import numpy as np
 
     class Joined(Vector):
         def codes(self, start, count):
-            rows = [np.frombuffer(Vector(w).codes(0, 1), "<f4").reshape(4, width) for w in self.parts]
+            rows = [np.frombuffer(Vector(w).codes(0, 1), "<f4").reshape(4, -1) for w in self.parts]
             return np.concatenate(rows, axis=1).reshape(self.shape)[start:start + count].tobytes()
 
-    parts = [checkpoint.weight(f"model.layers.{i}.self_attn.{k}_conv1d.weight", 0, (width, 1, 4), 0, (width, 4)) for k in "qkv"]
+    parts = [checkpoint.weight(f"model.layers.{i}.{attention}.{k}_conv1d.weight", 0, (n, 1, 4), 0, (n, 4)) for k, n in zip("qkv", widths, strict=True)]
     joined = Joined(parts[0])
-    joined.parts, joined.shape = parts, (1, 12 * width)
+    joined.parts, joined.shape = parts, (1, 4 * sum(widths))
     return joined
 
 

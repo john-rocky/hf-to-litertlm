@@ -120,6 +120,19 @@ class FullFloats(unittest.TestCase):
         self.assertIsNone(self.advice(path="cpu"))
         self.assertIsNotNone(self.advice("decode:attention.one_operator", path="webgpu"))
 
+    def test_sixteen_advice_for_sound(self):
+        from fast.pack import write_sections
+
+        self.full(cache=512)
+        box = Container(self.old)
+        parts = [(s.number, s.items, lambda s=s: [box.data(s)]) for s in box.sections]
+        sections = {s.kind: s for s in box.sections}
+        parts.append(("TFLiteModel", {"model_type": "tf_lite_audio_encoder_hw"},
+                      lambda: [box.data(sections["TFLiteModel"])]))
+        write_sections(self.new, parts, box.system, box.version)
+        self.assertIn("16 bits  ok", cli("sixteen", self.new, "--threads", 1))
+        self.assertIn("Run `fast.py sixteen OLD`", fast("look", self.new)[1])
+
     def test_blocks_read_for_products(self):
         """A matrix lies inside the graph. Asking whether it is there needs only its length."""
         def small(model):

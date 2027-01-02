@@ -64,11 +64,13 @@ class ChoiceTest(unittest.TestCase):
         self.assertFalse(any(key.startswith("time-") for key in self.calls()))
         return json.loads((self.saved / "forms.json").read_text())
 
-    def time_forms(self, case="first", refused=None, *options):
+    def time_forms(self, case="first", refused=None, *options, repeats=None):
         from fast.check_opens import Probe
 
-        def probe(path, size, threads):
-            return Probe(None, "No answer.") if path.stem == refused else Probe(True, "Opened.", {"name": "Card", "software": False})
+        def probe(path, size, threads, on_cpu=False):
+            if path.stem == refused:
+                return Probe(None, "No answer.")
+            return Probe(True, "Opened.", {"name": "Card", "software": False}, chat="!!!!!!" if path.stem == repeats and not on_cpu else "Rome")
 
         (self.folder / "case").write_text(case)
         a = self.parser.parse_args(["choose", "--from-folder", str(self.saved), str(self.best), *options])
@@ -80,6 +82,27 @@ class ChoiceTest(unittest.TestCase):
 
 
 class Tests(ChoiceTest):
+    def test_loss_with_little_space(self):
+        with choose_steps.working(self.work, {}) as work:
+            path = self.folder / "result"
+            path.write_text('{"word":"BELOW","exit":1}')
+            entry = dict(words=["compare"], report=str(path), inputs={}, outputs={}, exit=1, done=False)
+            with patch("shutil.disk_usage", return_value=SimpleNamespace(free=63 << 20)):
+                work.record_exit(entry, {"OUTPUT": path, "MODEL": self.best})
+            self.assertTrue(entry["done"])
+            self.assertFalse(entry.get("interrupted"))
+
+    def test_from_folder_has_no_original(self):
+        a = self.parser.parse_args(["choose", "--from-folder", str(self.model), str(self.best), "--original-side"])
+        with self.assertRaisesRegex(Unusable, "--from-folder"):
+            a.run(a)
+
+    def test_arithmetic_needs_both_wordings(self):
+        for kinds in ("sums", "only", "en,sums,long"):
+            a = self.parser.parse_args([*self.options, "--kinds", kinds])
+            with self.assertRaisesRegex(Unusable, "sums,only"):
+                choosing.arguments(a)
+
     def test_folder(self):
         import hashlib
 
@@ -125,8 +148,8 @@ class Tests(ChoiceTest):
         before = self.calls()
         day.write_text("today")
         self.save_forms("down,row")
-        self.assertEqual(self.calls()[len(before):], ["ask-row-1", "questions-row-1"])
-        self.assertIn("resumed_from", self.journal()[-2])
+        self.assertEqual(self.calls()[len(before):], ["ask-row-1", "questions-row-1", "ask-row-long", "questions-row-long"])
+        self.assertIn("resumed_from", self.journal()[-4])
         calls = self.calls()
         self.save_forms("down,row")
         self.assertEqual(self.calls(), calls)
@@ -178,6 +201,39 @@ class Tests(ChoiceTest):
         self.assertNotIn("time-row-1-careful", self.calls())
         self.assertEqual(self.best.read_bytes(), (self.saved / "down.litertlm").read_bytes())
 
+    def test_folder_overflow(self):
+        self.save_forms()
+        said = self.time_forms(repeats="row")
+        self.assertIn("row.litertlm failed on the GPU: asked in a chat, the file answers '!!!!!!'", said)
+        self.assertNotIn("could not open", said)
+        self.assertNotIn("time-row-1-careful", self.calls())
+
+    def test_folder_unnamed_adapter(self):
+        from fast.check_opens import Probe
+
+        self.save_forms("down,row")
+        (self.folder / "case").write_text("faster")
+        a = self.parser.parse_args(["choose", "--from-folder", str(self.saved), str(self.best)])
+        with patch("fast.check_opens._probe", side_effect=lambda path, *_: Probe(
+                True, "Opened.", {"name": None if path.stem == "row" else "Card", "software": False})):
+            self.assertEqual(a.run(a), 0)
+        self.assertNotIn("time-row-1-careful", self.calls())
+        self.assertEqual(self.best.read_bytes(), (self.saved / "down.litertlm").read_bytes())
+
+    def test_folder_fileless_software_row(self):
+        from fast.form_folder import manifest
+
+        self.start("early")
+        report = self.save_forms()
+        row = next(r for r in report["files"] if "file" not in r)
+        row["gpu"] = {"name": "Software", "software": True}
+        (self.saved / "forms.json").write_text(json.dumps(report))
+        self.assertEqual(manifest(self.saved), report)
+        next(r for r in report["files"][1:] if "file" in r)["gpu"] = row["gpu"]
+        (self.saved / "forms.json").write_text(json.dumps(report))
+        with self.assertRaisesRegex(Unusable, "complete record"):
+            manifest(self.saved)
+
     def test_folder_no_clear(self):
         self.start("none")
         with redirect_stdout(StringIO()) as out:
@@ -199,6 +255,13 @@ class Tests(ChoiceTest):
         self.assertTrue((self.saved / "down.litertlm").is_file())
         self.assertTrue(self.journal()[1]["removed"])
 
+    def test_different_benchmark_gpus(self):
+        self.start("faster")
+        cards = [dict(name=name, software=False) for name in "AAAAAB"]
+        with patch("fast.check_answers._adapter", side_effect=cards), self.assertRaisesRegex(Unusable, "GPU"):
+            self.run_choice("--forms", "row")
+        self.assertFalse(self.best.exists())
+
     def test_pair_and_benchmarks(self):
         self.start("pair lost")
         with patch.object(choosing, "free_gpu", return_value=80 << 30), patch("fast.progress.say") as say:
@@ -217,7 +280,8 @@ class Tests(ChoiceTest):
         parts = result["seconds_by_part"]
         self.assertGreater(parts["ask-careful-1 and ask-row-1"], 0)
         self.assertAlmostEqual(sum(parts.values()), sum(step["seconds"] - step.get("overlap_seconds", 0) for step in self.journal()))
-        self.assertEqual(pairs, [{"read-careful-1", "read-row-1"}, {"ask-careful-1", "ask-row-1"}])
+        self.assertEqual(pairs, [{"read-careful-1", "read-row-1"}, {"ask-careful-1", "ask-row-1"},
+                                 {"ask-careful-long", "ask-down-long"}])
         self.assertEqual(result["selected"], "down")
         self.assertEqual(self.calls().count("ask-careful-1"), 1)
         before = self.calls()
@@ -257,7 +321,7 @@ class Tests(ChoiceTest):
             self.assertTrue(all(s["interrupted"] for s in old))
             (self.folder / "case").write_text("pair resume")
             self.assertEqual(self.run_choice()["selected"], "row")
-        new = self.journal()[-len(old)-1:-1]
+        new = [s for s in self.journal() if "resumed_from" in s]
         if stopped:
             self.assertEqual(self.calls().count("ask-row-1") + self.calls().count("ask-careful-1"), 3)
         for a, b in zip(old, new):
@@ -293,7 +357,7 @@ class Tests(ChoiceTest):
             self.assertEqual(self.run_choice()["selected"], "row")
         self.assertEqual(self.calls().count("ask-careful-1"), 1)
         self.assertEqual(self.calls().count("ask-row-1"), 2)
-        self.assertIn("--against", self.journal()[-2]["command"])
+        self.assertIn("--against", next(s["command"] for s in self.journal() if s["key"] == "ask-row-1" and s["done"]))
         self.start("pair fail")
         with patch.object(choosing, "free_gpu", return_value=80 << 30):
             for _ in range(2):
@@ -369,7 +433,7 @@ class Tests(ChoiceTest):
         result = self.run_choice()
         row = result["files"][1]
         self.assertEqual((result["selected"], row["questions"], row["stopped"]["stopped"]), ("down", "BELOW", 40))
-        self.assertIn("questions BELOW after 40 of 2000. sums lost 6 answers", row["reason"])
+        self.assertIn("questions BELOW after 40 of 2000. NEW lost 6 answers", row["reason"])
         calls = self.calls()
         self.assertEqual(calls[calls.index("down") - 1], "ask-row-1")
         self.assertNotIn("questions-row-1", calls)
@@ -474,8 +538,9 @@ class Tests(ChoiceTest):
             self.assertEqual(item[label + "_history"], ["OPEN", "CLEAR"])
             self.assertIn(label + "-row-2", self.calls())
             if case == "open":
-                self.assertIn("--sets sums2,only2", self.journal()[-2]["command"])
-                self.assertEqual(self.journal()[-1]["command"].count(".replies"), 4)
+                self.assertIn("--sets sums2,only2", self.journal()[-5]["command"])
+                self.assertEqual(self.journal()[-4]["command"].count(".replies"), 4)
+                self.assertEqual(self.journal()[-1]["command"].count(".replies"), 6)
 
     def test_none(self):
         self.start("none")
@@ -815,7 +880,7 @@ class Tests(ChoiceTest):
             self.assertNotIn("--spread", flags)
             self.assertNotIn("attention.rows", flags)
             say.assert_called_once()
-            self.assertRegex(say.call_args.args[0], "row.*--spread.*one operator.*rows")
+            self.assertRegex(say.call_args.args[0], r"row.*--spread.*without attention\.rows")
 
     def test_changed_trusted_file(self):
         old = self.folder / "trusted.litertlm"
@@ -874,7 +939,7 @@ class Tests(ChoiceTest):
                     self.run_choice()
                 day.write_text("today")
                 self.assertEqual(self.run_choice()["selected"], "row")
-                asks = [s for s in self.journal() if s["words"][0] == "ask"]
+                asks = [s for s in self.journal() if s["words"][0] == "ask" and not s["key"].endswith("-long")]
                 self.assertEqual("resumed_from" in asks[-1], case == "undated")
                 self.assertEqual(self.calls().count("ask-careful-1"), 1 if case == "undated" else 2)
                 calls = self.calls()
@@ -910,7 +975,7 @@ class Tests(ChoiceTest):
         with choose_steps.working(self.work, words) as work:
             cost = choosing.Choice(a, work).cost
             remaining, form = cost.estimate()
-            self.assertAlmostEqual(remaining, 16)
+            self.assertAlmostEqual(remaining, 16 + 4 * (100 / 500 + 1024 / 100))
             self.assertGreater(form, remaining)
         self.run_choice(*options)
         with choose_steps.working(self.work, words) as work:
@@ -929,3 +994,78 @@ class Memory(unittest.TestCase):
             self.assertIsNone(choosing.free_gpu())
             query.side_effect = OSError
             self.assertIsNone(choosing.free_gpu())
+
+
+class LongReplies(ChoiceTest):
+    def test_long_last_even_after_more_sums(self):
+        self.start("open")
+        self.run_choice()
+        self.assertEqual(self.calls()[-3:], ["ask-careful-long", "ask-row-long", "questions-row-long"])
+        self.assertIn("--sets long", self.journal()[-2]["command"])
+        self.assertIn("--against", self.journal()[-2]["command"])
+
+    def test_just_long(self):
+        self.start("long lost")
+        result = self.run_choice("--kinds", "long")
+        self.assertEqual(result["selected"], "down")
+        self.assertNotIn("ask-row-1", self.calls())
+        self.assertIn("repeat", result["files"][1]["reason"])
+        self.assertEqual(result["files"][1]["sets"]["long"]["repeated"], 16)
+
+    def test_no_long(self):
+        self.run_choice("--kinds", "en,sums,only")
+        self.assertIn("--sets sums,only", self.journal()[-2]["command"])
+        self.assertFalse(any(key.endswith("-long") for key in self.calls()))
+
+    def test_long_in_a_folder(self):
+        self.start("folder")
+        report = self.save_forms("row")
+        self.assertEqual(report["files"][1]["sets"]["long"]["ended"], 30)
+        self.assertIn("repeated", self.time_forms())
+
+    def test_original_skips_suppressed_tokens(self):
+        import numpy as np
+
+        (self.model / "generation_config.json").write_text('{"suppress_tokens": [1]}')
+        row = dict(set="long", id="long-1", prompt_sha256="hash", prompt_tokens=1, limit=3, tokens=1, said=None, cut=False, text="word")
+        model = SimpleNamespace(head=np.zeros((3, 1)), scores=lambda h: np.array([[1., 3., 2.]]))
+
+        def replies(model, prompts, limit, stops):
+            self.assertEqual(model.scores(None).argmax(), 2)
+            return [([0, 2], True)]
+
+        def worker(source, engine, chat, start, stops, settings, suppressed=None):
+            return SimpleNamespace(ready={"ready": [row]}, prompts=[[0]], original=None, stops=set(), suppressed=suppressed, reply=lambda *args: row)
+
+        with (patch("fast.right.load", return_value=({"first": 1}, [row])), patch("fast.read_hf.read_model"),
+              patch("fast.plain_replies.prompt_reader") as reader, patch("fast.plain_replies.Replies", worker),
+              patch("fast.tune_model.prepare"), patch("fast.tune_model.Original", return_value=model), patch("fast.tensor_writing.replies", replies)):
+            reader.return_value.__enter__.return_value = (None,) * 4
+            choosing.original(self.model, "replies", self.report, "cpu", 1)
+
+    def test_original_without_replies(self):
+        score = dict(word="VOID", errors={"REFERENCE": 40, "NEW": 0}, new_repeated=0, reference_repeated=0, questions=40, p=1.)
+        numbers = choosing.numbers
+
+        def result(step):
+            return score if step["key"] == "original-long" else numbers(step)
+
+        with (patch("fast.device_choice.usable", return_value="cuda"), patch("fast.progress.say") as say,
+              patch.object(choosing, "numbers", result)):
+            self.run_choice("--original-side")
+        self.assertTrue(any("VOID" in c.args[0] and "missing" in c.args[0] and "40" in c.args[0] for c in say.call_args_list))
+
+    def test_turn_limit_in_guide(self):
+        guide = (CHILD.parents[1] / "CHOOSE.md").read_text(encoding="utf-8")
+        step = guide.split("3. It times", 1)[1].split("\n")[0]
+        ordinary, automatic = step.split("With `model`")
+        self.assertIn("no limit on how much slower", ordinary)
+        self.assertIn("3% longer", automatic)
+
+    def test_original_warns_once(self):
+        self.start("lost")
+        with patch("fast.device_choice.usable", return_value="cuda"), patch("fast.progress.say") as say:
+            result = self.run_choice("--original-side")
+        self.assertEqual(result["selected"], "down")
+        self.assertEqual(self.calls().count("original-long"), 1)
+        self.assertTrue(any("careful" in c.args[0] and "repeat" in c.args[0] and "original" in c.args[0] for c in say.call_args_list))

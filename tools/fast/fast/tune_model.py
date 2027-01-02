@@ -53,6 +53,7 @@ def on_device(read, shape, dtype, device):
 class Same:
     """Stands for the output matrix, so that the decoder hands on its last hidden state."""
 
+    deferred = True
     times = staticmethod(lambda x: x)
 
 
@@ -95,7 +96,13 @@ class Decoder:
         return self.table[tokens].float()
 
     def scores(self, h):
-        return h.to(self.head.dtype) @ self.head.T
+        c = self.original.config
+        scores = h.to(self.head.dtype) @ self.head.T
+        if c.head_bias:
+            scores = scores + self.named["head_bias"]
+        if c.head_bias or c.logit_cap:
+            scores = scores.float() * c.logit_scale
+        return c.logit_cap * torch.tanh(scores / c.logit_cap) if c.logit_cap else scores
 
     def hidden(self, tokens, recompute=False):
         h, layers = self.look_up(tokens), self.original.config.layers
@@ -145,8 +152,9 @@ class Original(Decoder):
         return [h for x in parts for h in self.hidden(x).to(self.dtype).cpu()]
 
     def rest(self):
-        """Only the output matrix is needed behind the targets."""
-        self.named, self.table = {"head": Same}, None
+        """Only the output matrix and its bias are needed behind the targets."""
+        self.named = {k: v for k, v in self.named.items() if k in ("head", "head_bias")}
+        self.table = None
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
 
@@ -162,7 +170,7 @@ class Student(Decoder):
 
     def __init__(self, old, teacher):
         super().__init__(tune_file.settings(old, teacher.original), old.matrices, teacher.device, torch.float32)
-        self.old, self.products, self.aim, self.recompute = old, teacher.dtype, teacher.head, False
+        self.old, self.products, self.aim, self.recompute = old, teacher.dtype, teacher.scores, False
         self.parts, self.norms, self.banks, names = {}, {}, {}, {}
         for name, m in old.matrices.items():
             if name in ("embed", "head") or ".expert_" in name and not name.endswith("_router"):
@@ -299,12 +307,22 @@ class Student(Decoder):
             loss, target, count = 0., torch.cat(targets).to(self.device), len(h)
             for i in range(0, count, SLICE):
                 j = slice(i, i + SLICE)
-                a = (target[j] @ self.aim.T).float().log_softmax(-1)
-                b = self.scores(h[j]).float().log_softmax(-1)
+                a = self.aim(target[j]).float().log_softmax(-1)
+                scores = self.scores(h[j]).float()
+                b = scores.log_softmax(-1)
                 chance = a.exp()
                 loss += (chance * (a - b)).sum()
+                del a
                 if move:
-                    back[j] = ((b.exp() - chance).to(self.head.dtype) @ self.head).float() / count
+                    delta = b.exp() - chance
+                    c = self.original.config
+                    if c.logit_cap:
+                        delta *= 1 - (scores / c.logit_cap).square()
+                    if c.head_bias or c.logit_cap:
+                        delta *= c.logit_scale
+                    back[j] = (delta.to(self.head.dtype) @ self.head).float() / count
+                    del delta
+                del scores, b, chance
         if move:
             h.backward(back)
             self.bend(*move)

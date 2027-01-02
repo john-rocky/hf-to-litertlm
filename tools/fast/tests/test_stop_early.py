@@ -37,13 +37,20 @@ class Early(unittest.TestCase):
             rows = asking.ask(self.file, self.out.with_name(name), ["sums"], first=COUNT, cpu=True, **options)
         return self.out.with_name(name), rows
 
+    def test_full_long_reference(self):
+        for saved, first in ((40, None), (None, 40), (41, 40)):
+            about = dict(sets=["long"], first=saved)
+            stop_early.Against(None, ["long"], first, (about, []))
+            with self.assertRaises(Unusable):
+                stop_early.Against(None, ["long"], 39, (about, []))
+
     def test_a_lost_file_stops(self):
         reference, _ = self.ask("reference")
         self.wrong, self.calls, report = set(range(100, 112)), [], {}
         path, rows = self.ask("new", against=reference, report=report)
         self.assertEqual(self.calls, list(range(100, 106)))  # six losses and no win give p 0.03
         self.assertEqual((len(rows), report["stopped"], report["of"]), (6, 6, COUNT))
-        self.assertIn("sums lost 6 answers", json.loads(path.read_text().splitlines()[-1])["why"])
+        self.assertIn("NEW lost 6 answers of the reference in the set sums", json.loads(path.read_text().splitlines()[-1])["why"])
         with self.assertRaisesRegex(Unusable, "ends after 6 questions"):
             right.load(path)
 
@@ -179,7 +186,7 @@ class Rule(unittest.TestCase):
             self.assertIsNone(watch.sees(row | {"right": not row["right"]}))
 
     def test_loss_before_the_first_problem_is_checked_again(self):
-        names = questions.DEFAULTS
+        names = questions.SHORT
         rows = [questions.question(name, i, name, answer) for name in names
                 for i, answer in enumerate(questions.answers(name, 10), 1)]
         plan = [asking.for_replies(row) | test_asking.ask_prompt.record(row["question"], 20) for row in rows]
@@ -190,7 +197,7 @@ class Rule(unittest.TestCase):
         watch.check(header, plan)
         for row in old[:30]:
             self.assertIsNone(watch.sees(row | {"right": row["set"] != "sums"}))
-        self.assertIn("sums lost 10", watch.sees(old[30]))
+        self.assertIn("NEW lost 10 answers", watch.sees(old[30]))
 
     def test_problems_use_the_same_best_possible_rest(self):
         sets = ["problems"]
@@ -199,7 +206,7 @@ class Rule(unittest.TestCase):
         watch = stop_early.Against(None, sets, 20, (header, old))
         for row in old[:14]:
             self.assertIsNone(watch.sees(row | {"right": False}))
-        self.assertIn("problems lost 15", watch.sees(old[14] | {"right": False}))
+        self.assertIn("NEW lost 15 answers", watch.sees(old[14] | {"right": False}))
         self.assertLess(by_signs([-1] * 15 + [1] * 5), right.CHANCE)
         self.assertGreaterEqual(by_signs([-1] * 14 + [1] * 5), right.CHANCE)
 

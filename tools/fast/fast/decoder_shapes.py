@@ -28,6 +28,8 @@ def known(config, lengths, decode, front=None):
     places.known(config)
     if (config.input_width or config.given_rotation or config.vectors_between and not config.places) and front is None:
         raise ValueError("the layers of this model take what operators in front of them make, and those have to come from an old graph")
+    if len(set(config.unrotated)) == config.layers:
+        return
     turn = {turned_width(config), turned_width(config, stretched=True)}
     if any(n % 8 for n in (config.head_dim, *turn)):
         raise ValueError(f"a GPU turns the numbers of a head in groups of eight, and a head of this model has {config.head_dim}, "

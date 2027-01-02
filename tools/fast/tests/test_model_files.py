@@ -38,6 +38,19 @@ class Files(unittest.TestCase):
         self.addCleanup(saved.lock.close)
         return saved
 
+    def test_retry_after_a_full_disk_writing_source(self):
+        other = Path.open
+
+        def full(path, *args, **kwargs):
+            if path.name == "source":
+                raise OSError("No space left")
+            return other(path, *args, **kwargs)
+
+        with patch.object(Path, "open", full), self.assertRaisesRegex(OSError, "No space"):
+            self.layers()
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.assertEqual(self.layers().start, 0)
+
     def test_layer_ownership(self):
         saved = self.layers()
         saved.write("x.codes", [1])

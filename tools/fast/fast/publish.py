@@ -2,7 +2,8 @@
 import errno
 import os
 from contextlib import contextmanager
-from tempfile import TemporaryDirectory
+from pathlib import Path
+from tempfile import TemporaryDirectory, mkdtemp
 
 from .errors import Unusable
 
@@ -125,6 +126,19 @@ def give_name(old, new, marker=None):
 @contextmanager
 def staging_directory(target, prefix=None):
     """Report cleanup errors separately once the finished file has its name."""
+    if os.environ.get("FAST_TUNE_ROUND") == str(Path(target).parent):
+        from .tune_round import made
+
+        stage = Path(mkdtemp(dir=Path(target).parent, prefix=prefix))
+        made(stage)
+
+        def finish(source, marker=None):
+            made(source, target, finished=True)
+            give_name(source, target, marker)
+
+        yield str(stage), finish
+        return
+
     folder = TemporaryDirectory(dir=os.path.dirname(target) or ".", prefix=prefix)
     published = False
 

@@ -2,6 +2,7 @@
 from . import precision
 from .check_file import Line
 from .inplace import find_decoder
+from .kinds import unrolled
 
 LIMITS = dict(mean_kl=0.001, worst_kl=0.05, changed_share=0.05)
 MODES = ("fp32", "fp16", "fp16_fp32_accum")
@@ -56,6 +57,9 @@ def judge(walk, logs, kl, changed, wanted=None):
     lines = {MODES[i]: column(walk, logs, kl, changed, i) for i in (1, 2)}
     allowed = allowed_modes(walk)
     best = next((name for name in allowed if lines[name].passed), "fp32")
+    # A sample can miss small decays and the norm epsilon that rounds to zero.
+    if unrolled(walk.call.inputs, (t.name for t in walk.call.graph.tensors)) == "Olmicro":
+        best = "fp32"
     key = wanted or (best if best != "fp32" else allowed[0])
     line = lines[key]
     details = line.details | dict(recommended=best, columns={k: v._asdict() for k, v in lines.items()}, product_seconds=walk.elapsed)

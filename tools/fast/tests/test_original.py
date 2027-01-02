@@ -28,7 +28,7 @@ from fast.read_hf import read_model, read_settings, weight_files  # noqa: E402
 from fast.record import Config  # noqa: E402
 from fast.reference import rotations  # noqa: E402
 
-from tests import bailing_fixture, corrected_model, latent_model
+from tests import bailing_fixture, corrected_model, latent_model, olmicro_plain
 from tests.original_settings import BASE, EXAMPLE, EXPERTS, FFN, HEADS, HIDDEN, KEYS, LAYERS, OWN, VOCAB, WIDTH, YARN
 
 Q, K = (HEADS * WIDTH, HIDDEN), (KEYS * WIDTH, HIDDEN)
@@ -95,6 +95,9 @@ NEXT_EXPERTS = {
        for e in range(EXPERTS) for part in ("gate", "up", "down")},
 }
 OTHER_LAYERS = {  # the tensors of a layer, or of each layer, as the author of the type calls them, where they differ from Llama's
+    "internlm2": {**{k: v for k, v in LFM.items() if not k.startswith("operator_norm")},
+                  "attention_norm.weight": (HIDDEN,), "attention.wo.weight": Q[::-1],
+                  "attention.wqkv.weight": (Q[0] + 2 * K[0], HIDDEN)},
     "flint": [FLINT | FEED] * 2 + [FLINT | FLINT_EXPERTS] * 2,
     "bailing_hybrid": bailing_fixture.layers(FRONT, FEED),
     "minicpm5_moe": [MINICPM_ATTENTION | FEED] + [MINICPM_ATTENTION | MINICPM_EXPERTS] * (LAYERS - 1),
@@ -103,7 +106,8 @@ OTHER_LAYERS = {  # the tensors of a layer, or of each layer, as the author of t
     "mixtral": FRONT | ATTENTION | ROUTED,
     "qwen3_moe": [FRONT | ATTENTION | HEAD_NORMS | part for part in (FEED, ROUTED) * 2],
     "qwen2": FRONT | ATTENTION | FEED | {"self_attn.q_proj.bias": Q[:1], "self_attn.k_proj.bias": K[:1], "self_attn.v_proj.bias": K[:1]},
-    "qwen3": FRONT | ATTENTION | FEED | {"self_attn.q_norm.weight": (WIDTH,), "self_attn.k_norm.weight": (WIDTH,)},
+    "qwen3": FRONT | ATTENTION | FEED | HEAD_NORMS,
+    "aion_instruct": FRONT | ATTENTION | FEED | HEAD_NORMS,
     "hunyuan_v1_dense": FRONT | ATTENTION | FEED | {"self_attn.query_layernorm.weight": (WIDTH,), "self_attn.key_layernorm.weight": (WIDTH,)},
     "olmo2": BEHIND | ATTENTION | FEED | WHOLE_NORMS,
     "olmo3": BEHIND | ATTENTION | FEED | WHOLE_NORMS,
@@ -113,6 +117,13 @@ OTHER_LAYERS = {  # the tensors of a layer, or of each layer, as the author of t
     "phi3": FRONT
     | {"self_attn.qkv_proj.weight": (Q[0] + 2 * K[0], HIDDEN), "self_attn.o_proj.weight": Q[::-1]}
     | {"mlp.gate_up_proj.weight": (2 * FFN, HIDDEN), "mlp.down_proj.weight": (HIDDEN, FFN)},
+    "muse_glimmer_text": FRONT | BEHIND | ATTENTION | FEED | {
+        "pre_feedforward_layernorm.weight": (HIDDEN,), "self_attn.gate_proj.weight": Q,
+    },
+    "qwen3_vl_moe_text": FRONT | ATTENTION | HEAD_NORMS | ROUTED,
+    "ernie4_5_moe": [FRONT | ATTENTION | FEED] + [FRONT | ATTENTION | {
+        ("mlp.moe_statics.e_score_correction_bias" if k.endswith("bias") else k): (1, EXPERTS) if k.endswith("bias") else v
+        for k, v in MINICPM_EXPERTS.items()}] * (LAYERS - 1),
     "qwen3_vl_text": FRONT | ATTENTION | FEED | HEAD_NORMS,
     "relic": FRONT | ATTENTION | FEED | HEAD_NORMS,
     "qwen3_5_text": [FRONT | FEED | LINEAR] * 3 + [FRONT | FEED | ATTENTION | HEAD_NORMS | {"self_attn.q_proj.weight": (2 * Q[0], HIDDEN)}],
@@ -122,6 +133,7 @@ OTHER_LAYERS = {  # the tensors of a layer, or of each layer, as the author of t
     "lfm2": [LFM | short(3), LFM | LFM2_ATTENTION, LFM | short(3), LFM | short(3)],
     "lfm3": [LFM3 | short(7), LFM3 | LFM3_ATTENTION, LFM3 | LFM3_ATTENTION, LFM3 | short(7)],
 }
+OTHER_LAYERS["seed_oss"] = OTHER_LAYERS["qwen2"]
 TEMPLATE = (
     "{% for m in messages %}{{ '<|start|>' + m.role + '\n' }}{% if m.role == 'assistant' and loop.last %}{{ '<think>\n\n</think>\n\n' }}{% endif %}"
     "{{ m.content + '<|end|>\n' }}{% endfor %}{% if add_generation_prompt %}{{ '<|start|>assistant\n' }}{% endif %}"
@@ -135,14 +147,19 @@ def shapes(kind):
         return checkpoint(to_config(BASE | OWN[kind] | dict(model_type=kind, architectures=[TYPES[kind].name])))
     if kind in corrected_model.CLASSES:
         return dict(corrected_model.shapes(OWN[kind]))
-    if kind in latent_model.CLASSES:
+    if kind in latent_model.CLASSES or kind == "deepseek_v2":
         return dict(latent_model.shapes(OWN[kind]))
     if kind == "laguna":
         return {k: x.shape for k, x in EXAMPLE.items()}
+    if kind == "olmicro":
+        return olmicro_plain.shapes(BASE | OWN[kind])
     layers = OTHER_LAYERS.get(kind, FRONT | ATTENTION | FEED)
     last = "model.embedding_norm.weight" if kind in ("lfm2", "lfm2_moe", "lfm3") else "model.norm.weight"
     table = "model.embedding.weight" if kind == "spark2_5" else "model.embed_tokens.weight"
-    found = {table: (VOCAB, HIDDEN), last: (HIDDEN,), "lm_head.weight": (VOCAB, HIDDEN)}
+    head = "lm_head.weight"
+    if kind == "internlm2":
+        table, head = "model.tok_embeddings.weight", "output.weight"
+    found = {table: (VOCAB, HIDDEN), last: (HIDDEN,), head: (VOCAB, HIDDEN)}
     return found | {f"model.layers.{i}.{name}": shape for i in range(LAYERS) for name, shape in (layers[i] if isinstance(layers, list) else layers).items()}
 
 
@@ -151,6 +168,8 @@ def tensors(kind):
     if kind == "dory2":
         return {name: numbers.normal(1.0 if name.endswith(("norm.weight", "norm_f.weight")) else 0., 0.06, shape).astype("<f4")
                 for name, shape in shapes(kind).items()}
+    if kind == "olmicro":  # a read near zero passes two norms here, and layers that add less than the table gives keep its last digits out of the scores
+        return olmicro_plain.checkpoint(BASE | OWN[kind], branches=.2)
     return {name: numbers.normal(1.0 if len(shape) == 1 else 0.0, 0.1, shape).astype("<f4") for name, shape in shapes(kind).items()}
 
 
@@ -229,6 +248,74 @@ class MissingTokens(Folder):
             text = lambda section: json.loads(zlib.decompress(section[8:]))
             self.assertEqual(text(metadata.with_line_ends(older)), text(metadata.Tokenizer(self.folder, VOCAB).section()))
 
+    def test_unused_word_and_processor(self):
+        write_original(self.folder, "llama", eos_token_id=2)
+        path = self.folder / "tokenizer.json"
+        doc = json.loads(path.read_text())
+        word = "<spare>"
+        doc["added_tokens"].append(dict(id=VOCAB, content=word, special=True))
+        doc["added_tokens"].append(dict(id=VOCAB + 1, content="<other>", special=True))
+        path.write_text(json.dumps(doc))
+        config = read_settings(self.folder)[2]
+        sections, notes, _ = metadata.describe(self.folder, config)
+        note = next(note for note in notes if "behind the last row" in note)
+        for value in (word, "<other>", str(VOCAB), str(VOCAB + 1), "text"):
+            self.assertIn(value, note)
+        self.assertNotIn(word.encode(), zlib.decompress(sections[-1][2][8:]))
+        doc["post_processor"] = dict(type="TemplateProcessing", special_tokens={word: dict(id=word, ids=[2], tokens=[word])})
+        path.write_text(json.dumps(doc))
+        with self.assertRaisesRegex(Refused, word):
+            metadata.describe(self.folder, config)
+
+    def test_unused_processor_alias(self):
+        path = self.folder / "tokenizer.json"
+        alias = dict(id="X", ids=[1, 2], tokens=["b", "X"])
+        seq = [dict(Sequence=dict(id="A", type_id=0))]
+        step = dict(type="TemplateProcessing", single=seq, pair=seq, special_tokens={"X": alias})
+        doc = dict(model=dict(vocab={"a": 0, "b": 1}), post_processor=dict(type="Sequence", processors=[step]))
+        path.write_text(json.dumps(doc))
+        self.assertEqual(metadata.Tokenizer(self.folder, 2).ids, {"a": 0, "b": 1})
+        for key in ("single", "pair"):
+            step[key] = [dict(SpecialToken=dict(id="X", type_id=0)), *seq]
+            path.write_text(json.dumps(doc))
+            with self.subTest(key=key), self.assertRaisesRegex(Refused, "token 2"):
+                metadata.Tokenizer(self.folder, 2)
+            step[key] = seq
+
+    def test_processor_numbers(self):
+        path = self.folder / "tokenizer.json"
+        doc = dict(model=dict(vocab={"a": 0, "b": 1}), added_tokens=[dict(id=2, content="<spare>", special=True)])
+        alias = dict(type="TemplateProcessing", special_tokens={"X": dict(id="X", ids=[1, 2], tokens=["b", "X"])})
+        for step in (alias, dict(type="BertProcessing", cls=["X", 2], sep=["b", 1]),
+                     dict(type="RobertaProcessing", cls=["b", 1], sep=["X", 2])):
+            path.write_text(json.dumps(doc | dict(post_processor=dict(type="Sequence", processors=[step]))))
+            with self.subTest(step=step), self.assertRaisesRegex(Refused, "2"):
+                metadata.Tokenizer(self.folder, 2)
+        path.write_text(json.dumps(doc | dict(post_processor=dict(type="TemplateProcessing", single=[dict(Sequence=dict(id="A", type_id=2))]))))
+        self.assertEqual(metadata.Tokenizer(self.folder, 2).ids, {"a": 0, "b": 1})
+
+    def test_ordinary_word_outside_the_table(self):
+        doc = dict(model=dict(vocab={"a": 0, "b": 1}), added_tokens=[dict(id=2, content="ab", special=False)])
+        (self.folder / "tokenizer.json").write_text(json.dumps(doc))
+        with self.assertRaisesRegex(Refused, "ab"):
+            metadata.Tokenizer(self.folder, 2)
+        token = doc.pop("added_tokens")[0]
+        (self.folder / "tokenizer.json").write_text(json.dumps(doc))
+        (self.folder / "tokenizer_config.json").write_text(json.dumps(dict(added_tokens_decoder={"2": token})))
+        with self.assertRaisesRegex(Refused, "ab"):
+            metadata.Tokenizer(self.folder, 2)
+
+    def test_a_name_behind_the_last_row(self):
+        """Granite Docling 258M: added_tokens.json names a token with the number of the vocabulary's size, which no row stands for."""
+        self.tokenizer()
+        for number, fits in ((VOCAB, True), (VOCAB - 1, False)):
+            (self.folder / "added_tokens.json").write_text(json.dumps({"<end_of_utterance>": number}))
+            with self.subTest(number=number):
+                if fits:
+                    self.assertEqual(metadata.Tokenizer(self.folder, VOCAB).new, [])
+                else:
+                    self.assertRaisesRegex(Refused, "end_of_utterance", metadata.Tokenizer, self.folder, VOCAB)
+
     def test_a_gap_is_refused(self):
         for ids in ((101,), (100, 102), range(100, VOCAB + 1)):
             with self.subTest(ids=ids):
@@ -274,6 +361,19 @@ class ChatSettings(Folder):
         config.write_text("{}")
         self.assertEqual(stops("word0<|end|>"), [2])
         self.assertEqual(stops("plain text<|end|><|start|>"), [2])
+
+    def test_thought_end_is_not_a_fallback(self):
+        from types import SimpleNamespace
+
+        (self.folder / "config.json").write_text("{}")
+        tokenizer = metadata.Tokenizer(self.folder, VOCAB)
+        tokenizer.special["eos_token"] = "<|end|>"
+        chat = SimpleNamespace(text_content=("<think>", "<|end|>"), answer_end="")
+        for generation in ({}, dict(eos_token_id=2)):
+            with self.subTest(generation=generation), self.assertRaisesRegex(Refused, "answer ends"):
+                metadata.stop_tokens(self.folder, generation, tokenizer, chat, [])
+        chat.answer_end = "<|end|>"
+        self.assertEqual(metadata.stop_tokens(self.folder, {}, tokenizer, chat, []), [2])
 
     def test_token_numbers_before_and_after_adding_tokens(self):
         words = self.doc["model"]["vocab"]
@@ -353,7 +453,7 @@ class EveryType(Folder):
                 last = list(whole)[-1]
                 write_original(self.folder, kind, {k: v for k, v in whole.items() if k != last})
                 self.assertRaisesRegex(Refused, "has no", read_model, self.folder)
-                write_original(self.folder, kind, whole | {"model.layers.0.self_attn.other.weight": whole["lm_head.weight"]})
+                write_original(self.folder, kind, whole | {"model.layers.0.self_attn.other.weight": whole[last]})
                 self.assertRaisesRegex(Refused, "does not have", read_model, self.folder)
                 write_original(self.folder, kind, whole | {last: whole[last][:-1]})
                 self.assertRaisesRegex(Refused, "has the shape", read_model, self.folder)
@@ -386,7 +486,7 @@ class Settings(Folder):
 
     WRONG = (
         ("llama", dict(hidden_act="gelu"), "hidden_act"),
-        ("llama", dict(attention_bias=True), "attention_bias"),
+        ("llama", dict(attention_bias=True), "q_proj.bias"),
         ("llama", dict(another_switch=1), "another_switch"),
         ("llama", dict(another_list=[]), "another_list"),
         ("llama", dict(another_switch=True), "another_switch"),
@@ -508,8 +608,13 @@ class Settings(Folder):
         for other in ("model.safetensors", "model-00001-of-00002.safetensors"):  # the second one is not there
             index.write_text(json.dumps({"weight_map": {"lm_head.weight": other}}))
             self.assertEqual(weight_files(self.folder), ["model.safetensors"])
-        (self.folder / other).write_bytes(b"")
-        self.assertRaisesRegex(Refused, "two sets of weights", read_model, self.folder)
+        self.assertIsNone(find_model.find_model(str(self.folder)).left_out() or None)
+        (self.folder / other).write_bytes(b"")  # a second set: the library reads model.safetensors, and so does the tool
+        self.assertEqual(weight_files(self.folder), ["model.safetensors"])
+        self.assertIn("two sets of weights", find_model.find_model(str(self.folder)).left_out())
+        self.assertIn("head", read_model(self.folder).weights)
+        names = [p.name for p in self.folder.iterdir() if not p.name.startswith("adapter")]
+        self.assertEqual(weight_files(self.folder, names), ["model.safetensors"])
         index.write_text("[]")
         self.assertRaisesRegex(Unusable, "which file holds which tensor", read_model, self.folder)
 

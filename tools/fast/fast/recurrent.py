@@ -45,6 +45,8 @@ def groups(layers, matrices):
 
 def softplus(flow, steps):
     """The two branches of max(x, 0) + log(1 + exp(-abs(x))) must start at the very same sum."""
+    from .mamba import small_step
+
     def source(x, kind):
         s = flow.maker.get(x)
         return s if s and s.kind == kind else None
@@ -64,6 +66,9 @@ def softplus(flow, steps):
         x = s.inputs[0]
         for join in flow.readers[s.outputs[0]]:
             if join.kind != "ADD":
+                continue
+            if series := small_step(flow, join.outputs[0]):
+                yield s, next(flow.steps[i] for i in series[1] if flow.steps[i].kind == "ABS")
                 continue
             log = source(join.inputs[1 - join.inputs.index(s.outputs[0])], "LOG")
             add = log and source(log.inputs[0], "ADD")
@@ -324,8 +329,10 @@ def token_flag(signature, step, block):
 
 def ports(signature, c):
     """Check both ends of the states, including the pairing that a GPU takes from the operator."""
-    from . import convolutions, short_conv
+    from . import convolutions, olmicro, short_conv
 
+    if c.channels_apart:
+        return olmicro.ports(signature, c)
     t = signature.inputs["input_pos"].shape[0]
     h, k, v = c.linear_heads, c.key_width, c.linear_value
     history = (1, c.conv_length - 1, c.channels)

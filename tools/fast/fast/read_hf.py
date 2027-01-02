@@ -7,18 +7,19 @@ hf_config.py reads the settings. Here we check for missing weights, wrong shapes
 import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
 
-from . import bailing, expert_bias, fp8, hf_corrected, hf_decoder, nemotron, ocr, qwen_next
+from . import bailing, classic, granite, expert_bias, fp8, hf_corrected, hf_decoder, nemotron, ocr, olmicro, qwen_next
 from .errors import Refused, Unusable
 from .expert_weights import Bank
 from .hf_config import DECODERS, ENDS, LAYER, factors, language_part, notes, passes, qwen_norms, to_config
 from .pack import JOINED
 from .record import Config, Matrix
 from .refetch import damaged
+from .wholes import FLAT_MINICPM, llava_ties, minicpm_text
 
 NUMBERS = {"BF16": "<u2", "F16": "<f2", "F32": "<f4"}
 # A shard can also hold numbers the decoder does not use.
@@ -27,6 +28,7 @@ ELEMENT_BYTES.update({f"{kind}{bits}": bits // 8 for kind in ("I", "U") for bits
 ONE, INDEX = "model.safetensors", "model.safetensors.index.json"
 ADAPTER = "adapter_config.json", "adapter_model.safetensors"
 BANKS = "expert_gate", "expert_up", "expert_down"
+DOCLING_VOCAB = 100352  # of Granite Docling 258M; SmolVLM has another
 
 
 @dataclass(frozen=True)
@@ -77,6 +79,8 @@ def from_bfloat16(x):
 class Weight:
     """Read checkpoint rows on demand. A run alternates with the same number of rows of another matrix."""
 
+    zero_rows = ()
+
     def __init__(self, path, name, kind, shape, offset, factor=1.0, run=0):
         self.path, self.name, self.kind, self.shape, self.offset = path, name, fp8.dtype(kind, NUMBERS), tuple(shape), offset
         self.scales = kind if isinstance(kind, fp8.Scales) else None
@@ -84,7 +88,13 @@ class Weight:
 
     def rows(self, start, count):
         if not self.run or not count:
-            return self.read(start, count)
+            rows = self.read(start, count)
+            for token in self.zero_rows:
+                if start <= token < start + count:
+                    if not np.isfinite(rows[token - start]).all():
+                        raise Unusable(f"{self.name} holds values that are not finite numbers.")
+                    rows[token - start] = self.read(0, 1)[0]
+            return rows
         if isinstance(self.run, tuple):
             return qwen_next.rows(self, start, count)
         at = np.arange(start, start + count)
@@ -112,6 +122,72 @@ class Weight:
         else:
             x = without_dust(x.astype("<f4", copy=False))
         return (x if self.factor == 1 else x * self.factor).reshape(count, columns)
+
+
+class Paired(Weight):
+    """Put even q and k channels before odd ones in each head for the graph's half rotation."""
+
+    def rows(self, start, count):
+        d = self.run
+        at = np.arange(start, start + count)
+        indices = at // d * d + 2 * (at % (d // 2)) + (at % d >= d // 2)
+        first = start // d * d
+        return self.read(first, -(-(start + count) // d) * d - first)[indices - first]
+
+
+class Columns(Weight):
+    """A published vision expert stores output channels along the last axis."""
+
+    def rows(self, start, count):
+        stride, first = self.run
+        data = np.memmap(self.path, self.kind, "r", offset=self.offset, shape=(self.shape[1], stride))
+        rows = data[:, first + start:first + start + count].T.copy()
+        return from_bfloat16(rows) if self.brain else without_dust(rows.astype("<f4", copy=False))
+
+
+def vision_bank(checkpoint, layer, role, shape):
+    n, rows, width = shape
+    base = f"model.layers.{layer}.mlp.experts."
+    part = role.removeprefix("expert_")
+    joined = part != "down" and base + "gate_up_proj" in checkpoint.tensors
+    key = base + ("gate_up_proj" if joined else part + "_proj")
+    stride = rows * (2 if joined else 1)
+    first = rows if joined and part == "up" else 0
+    # In a square gate/up pair the down projection tells which layout this layer uses.
+    down = checkpoint.tensors.get(base + "down_proj")
+    hidden = rows if part == "down" else width
+    gate_up = checkpoint.tensors.get(base + "gate_up_proj")
+    transposed = down is not None and len(down[2]) == 3 and down[2][-1] == hidden
+    if down and tuple(down[2][1:]) == (hidden, hidden) and gate_up:
+        transposed = tuple(gate_up[2][1:]) == (hidden, 2 * hidden)
+    if not transposed:
+        return Bank(checkpoint.weight(key, i * stride + first, (n, stride, width), 0, (rows, width)) for i in range(n))
+    w = checkpoint.weight(key, 0, (n, width, stride), 0, (rows, width))
+    if w.scales:
+        raise Refused("Use floating point weights for transposed experts.")
+    size = stride * width * np.dtype(w.kind).itemsize
+    dtype = checkpoint.tensors[key][1]
+    return Bank(Columns(w.path, w.name, dtype, w.shape, w.offset + i * size, run=(stride, first)) for i in range(n))
+
+
+class Projection(Weight):
+    """Select output rows before widening Conv1D columns or interleaved groups of heads."""
+
+    def __init__(self, path, name, kind, shape, offset, stored, first, head, share=1):
+        super().__init__(path, name, kind, shape, offset)
+        self.stored, self.first, self.head, self.share = stored, first, head, share
+
+    def rows(self, start, count):
+        data = np.memmap(self.path, self.kind, "r", offset=self.offset, shape=self.stored)
+        if self.head:
+            # Each key head follows the queries that use it, then comes its value.
+            rows = np.arange(start, start + count) if data.ndim == 2 else np.arange(self.shape[0])
+            group, within = divmod(rows, self.head if self.first else self.head * self.share)
+            part = self.first // self.shape[0]
+            x = data[((self.share + 2) * group + part) * self.head + within].reshape(count, -1)
+        else:
+            x = data.T[self.first + start:self.first + start + count]
+        return from_bfloat16(x) if self.brain else without_dust(np.array(x, dtype="<f4", order="C"))
 
 
 class Vector(Matrix):
@@ -197,8 +273,8 @@ def tensor_header(file, size, read, remote=False, source=None):
 
 
 def weight_files(folder, names=None):
-    """The files that hold the weights. `names` are the files of the whole repository, when the weights are not in the folder yet. Two models in
-    one place are refused: which one was meant?"""
+    """The files that hold the weights. `names` are the files of the whole repository, when the weights are not in the folder yet. An adapter beside
+    whole weights is refused: which model was meant?"""
     names = {f.name for f in folder.iterdir()} if names is None else names
     if any(name in names for name in ADAPTER):
         if ONE not in names and INDEX not in names:
@@ -207,7 +283,7 @@ def weight_files(folder, names=None):
             f"{folder} holds whole weights and an adapter, and does not say whether the adapter is merged into them. "
             "If it is, take the files adapter_* out of a copy of the folder; if not, merge it first."
         )
-    listed = sorted(set(read_index(folder).values())) if INDEX in names else []
+    listed = sorted(set(weights_index(folder, names).values()))
     if ONE not in names and not listed:
         raise Unusable(
             f"{folder} holds no weights: neither {ONE} nor {INDEX}. A folder needs these files as they lie on Hugging Face: config.json, tokenizer.json or tokenizer.model, "
@@ -218,8 +294,6 @@ def weight_files(folder, names=None):
     if ONE not in names:
         return listed
     others = [name for name in listed if name != ONE and name in names]
-    if others and ONE not in listed:
-        raise Refused(f"{folder} holds two sets of weights: {ONE}, and the files that {INDEX} names, such as {others[0]}. Name a folder that holds only one of them.")
     return [ONE, *others]  # an index beside it often names nothing else; it can add files, such as model_mtp.safetensors with the draft layer
 
 
@@ -232,6 +306,14 @@ def read_index(folder):
     return listed
 
 
+def weights_index(folder, names=None):
+    """{tensor: file}, or {} where no index counts. Beside a model.safetensors that it does not name, it lists a second set of weights. The
+    Transformers library reads model.safetensors then, and so does this tool. `names` as in weight_files."""
+    names = {f.name for f in folder.iterdir()} if names is None else names
+    listed = read_index(folder) if INDEX in names else {}
+    return {} if ONE in names and ONE not in listed.values() else listed
+
+
 def check_index(file, header, listed):
     """An index can name more than a shard holds, for example an output matrix that is the token table. What the work misses is refused where it is read."""
     if listed and (wrong := next((k for k in header if listed.get(k) != file), None)):
@@ -242,7 +324,7 @@ def read_tensors(folder, files=None, listed=None, *, keep_rotary=False):
     """{tensor: (path, type, shape, place)} over all files of the checkpoint."""
     files, tensors = files or weight_files(folder), {}
     if listed is None and (files != [ONE] or (folder / INDEX).is_file()):
-        listed = read_index(folder)
+        listed = weights_index(folder)
     if files == [ONE] and listed:
         if missing := set(listed.values()) - {ONE}:
             raise Unusable(f"{INDEX} names a missing file, {min(missing)}.")
@@ -262,6 +344,9 @@ def read_tensors(folder, files=None, listed=None, *, keep_rotary=False):
 
 def shapes(c):
     """{name: shape} of every weight that a decoder with these sizes has."""
+    if getattr(c, "sage", False):
+        from .sage_weights import shapes as sage_shapes
+        return sage_shapes(c)
     if getattr(c, "inkling", False):
         from .inkling_weights import shapes as inkling_shapes
         return inkling_shapes(c)
@@ -274,6 +359,8 @@ def shapes(c):
     if c.latent:
         from .latent_weights import sources
         layer = {k: v for k, v in layer.items() if k not in ("q", "k", "v", "o")} | sources(c)
+    if getattr(c, "dash", False):
+        layer.update({key: (c.head_dim, c.hidden) if key in ("idx_k", "idx_q") else (c.head_dim,) for key in ocr.ROUTER})
     if c.sinks:
         layer["sinks"] = (c.heads,)
     if c.head_gates:
@@ -281,21 +368,38 @@ def shapes(c):
     norms = ("attn_post_norm", "ffn_post_norm") if c.norms_behind else ("in_norm",) if c.side_by_side else ("in_norm", "post_norm")
     norms = dict.fromkeys(norms + (("attn_post_norm", "ffn_post_norm") if c.extra_norms else ()), (c.hidden,))
     layer |= norms
-    if c.qk_norm != "none":
+    if c.qk_norm != "none" and not c.unit_qk:
         layer |= dict(qn=(q,), kn=(k,)) if c.qk_norm == "whole" else dict(qn=(c.head_dim,), kn=(c.head_dim,))
     if c.qkv_bias:
         layer |= dict(q_bias=(q,), k_bias=(k,), v_bias=(k,))
     if c.channel_gates:
         layer["channel_gate"] = q, c.hidden
     ends = dict(embed=(c.vocab, c.hidden), norm=(c.hidden,), head=(c.vocab, c.hidden))
+    if c.layer_norm_bias:
+        layer.update({key + "_bias": shape for key, shape in norms.items()})
+        ends["norm_bias"] = c.hidden,
+    if c.table_norm:
+        ends.update(table_norm=(c.hidden,), table_norm_bias=(c.hidden,))
+    if c.o_bias:
+        layer["o_bias"] = c.hidden,
+    if c.ungated:
+        del layer["gate"]
+    if c.mlp_bias:
+        layer.update({key + "_bias": layer[key][:1] for key in ("gate", "up", "down") if key in layer})
+    if c.head_bias:
+        ends["head_bias"] = c.vocab,
+    if c.learned_positions:
+        ends["position"] = (c.learned_positions, c.hidden)
     if c.back:
         ends["back"] = c.hidden, c.hidden
     if c.blocks:
         from . import nemotron
 
         return ends | nemotron.shapes(c)
-    shared = norms | {role: layer[role] for role in ("gate", "up", "down")}  # the norms and the feed-forward part are the same in all layers
+    shared = norms | {role: layer[role] for role in ("gate", "up", "down") if role in layer}  # the norms and the feed-forward part are the same in all layers
     other = shared | (linear_shapes(c) if c.linear_heads else {"abc": (3 * c.hidden, c.hidden), "filter": (c.hidden, c.conv_length), "o": (c.hidden, c.hidden)})
+    if c.mamba_heads:
+        other = shared | granite.shapes(c)
     if c.query_rank:
         linear, latent = bailing.attention_shapes(c)
         other, layer = shared | linear, shared | latent
@@ -330,6 +434,8 @@ def shapes(c):
 
 def linear_shapes(c):
     """{role: shape} of what only a layer with linear attention has."""
+    if c.channels_apart:
+        return olmicro.linear_shapes(c)
     heads, wide = c.linear_heads, c.linear_heads * c.linear_value
     own = dict(channels=(c.channels, c.hidden), z=(wide, c.hidden), b=(heads, c.hidden), a=(heads, c.hidden), o=(c.hidden, wide))
     return own | dict(filter=(c.channels, 4), a_bias=(heads,), a_log=(heads,), out_norm=(c.linear_value,))
@@ -344,6 +450,8 @@ def place(name, sizes, kind, expert=0, fused=None, head_dim=None):
     i, _, role = name.rpartition(".")
     if not i:
         return {**ENDS, **kind.tensors}[name], 0, sizes[name], 0
+    if kind is DECODERS.get("ernie4_5_moe") and role == "expert_bias":
+        return f"model.layers.{i}." + kind.tensors[role], 0, (1, *sizes[name]), 0
     if role in BANKS:
         n, rows, width = sizes[name]
         part = role.removeprefix("expert_")
@@ -351,6 +459,9 @@ def place(name, sizes, kind, expert=0, fused=None, head_dim=None):
             matrix = {"gate": "w1", "down": "w2", "up": "w3"}[part]
             return f"model.layers.{i}.feed_forward.experts.{expert}.{matrix}.weight", 0, (rows, width), 0
         base = f"model.layers.{i}.mlp.experts."
+        packed = kind.tensors.get("expert_router") == granite.ROUTER
+        if packed:
+            base, fused = f"model.layers.{i}.block_sparse_moe.", True
         if fused is None:
             fused = kind is not DECODERS.get("minicpm5_moe") and kind is not DECODERS.get(qwen_next.KIND)
         if isinstance(fused, set):
@@ -358,13 +469,15 @@ def place(name, sizes, kind, expert=0, fused=None, head_dim=None):
         if not fused:
             return f"{base}{expert}.{part}_proj.weight", 0, (rows, width), 0
         if part == "down" or f"{i}.expert_gate" not in sizes:
-            return base + part + "_proj", expert * rows, (n, rows, width), 0
-        return base + "gate_up_proj", (2 * expert + (part == "up")) * rows, (n, 2 * rows, width), 0
-    if role in ("gate", "up", "down") and f"{i}.expert_router" in sizes and role not in kind.tensors:
-        many = kind is DECODERS.get(ocr.TEXT) or kind is DECODERS.get(bailing.KIND) or "kv" in kind.tensors or kind is DECODERS.get("minicpm5_moe") or kind.name in hf_corrected.CLASSES.values()
+            tensor = "output_linear.weight" if packed else part + "_proj"
+            return base + tensor, expert * rows, (n, rows, width), 0
+        tensor = "input_linear.weight" if packed else "gate_up_proj"
+        return base + tensor, (2 * expert + (part == "up")) * rows, (n, 2 * rows, width), 0
+    if role in ("gate", "up", "down") and f"{i}.expert_router" in sizes and role not in kind.tensors and "gu" not in kind.joined:
+        many = kind is DECODERS.get("ernie4_5_moe") or kind is DECODERS.get(ocr.TEXT) or kind is DECODERS.get(bailing.KIND) or "kv" in kind.tensors or kind is DECODERS.get("minicpm5_moe") or kind.name in hf_corrected.CLASSES.values()
         branch = "shared_experts" if many else "shared_expert"
         return f"model.layers.{i}.mlp.{branch}.{role}_proj.weight", 0, sizes[name], 0
-    if f"{i}.filter" in sizes:  # a layer without an ordinary attention
+    if f"{i}.filter" in sizes and (f"{i}.mamba" not in sizes or role in kind.other):
         if kind is DECODERS.get(qwen_next.KIND) and role in ("channels", "z", "a", "b"):
             return qwen_next.projection(i, role, sizes)
         rows, *more = sizes[name]
@@ -412,14 +525,22 @@ class Checkpoint:
         self.tensors, self.names, self.used = {}, {}, set()
         layouts = {}
         decoder = {}
-        for name, entry in (read_tensors(folder) if tensors is None else tensors).items():
+        if tensors is None:
+            tensors = read_tensors(folder)
+        if outer and outer.get("model_type") in FLAT_MINICPM:
+            minicpm_text(outer, tensors)
+        for name, entry in tensors.items():
             plain = self.plain(name)
+            if kind.loader is classic.config and classic.canonical(kind.name, plain) is None:
+                continue
             if plain.startswith("model.layers."):
                 number, dot, _ = plain.removeprefix("model.layers.").partition(".")
                 if not dot or not re.fullmatch(r"0|[1-9][0-9]*", number):
                     raise Refused(f"Give a decimal layer number without leading zeros in {name}.")
                 if skip and int(number) in skip:
                     continue
+            if kind is DECODERS.get("ernie4_5_moe") and any(part.startswith("mtp_") for part in plain.split(".")):
+                continue
             if any(x.startswith(others) or x.removeprefix("model.").startswith(others) for x in (name, plain)):
                 continue
             if skip is not None and plain.startswith(("mtp.", "model.mtp.", "model.mtp_layers.", "mtp_layers.")):
@@ -427,10 +548,14 @@ class Checkpoint:
             decoder[name] = entry
         for name, entry in fp8.paired(decoder, outer).items():
             tensor = self.plain(name)
+            if kind.loader is classic.config:
+                tensor = classic.canonical(kind.name, tensor)
             if kind is DECODERS.get("nemotron_h") and tensor in nemotron.TABLES:
                 tensor = kind.tensors["embed"]
             if kind is DECODERS.get(bailing.KIND):
                 tensor = bailing.canonical(tensor)
+            if kind.tensors.get("expert_router") == granite.ROUTER:
+                tensor = granite.canonical(tensor)
             if kind is DECODERS.get("lfm3"):
                 tensor = tensor.replace(".self_attn.g_proj.", ".self_attn.gate_proj.")
             if kind is DECODERS.get("minimax_m2") or kind is DECODERS.get("mixtral"):
@@ -456,10 +581,10 @@ class Checkpoint:
         self.used.add(tensor)
         return weight_at(self.name(tensor), self.tensors[tensor], first, whole, shape, factor, run)
 
-    def tie(self, shape, table=ENDS["embed"]):
+    def tie(self, shape, table=ENDS["embed"], head=ENDS["head"]):
         """The last matrix is the token table. Some checkpoints hold it a second time, and then the two have to be the same."""
-        if ENDS["head"] in self.tensors:
-            if not same_numbers(*(self.weight(name, 0, shape, 0, shape) for name in (table, ENDS["head"]))):
+        if head in self.tensors:
+            if not same_numbers(*(self.weight(name, 0, shape, 0, shape) for name in (table, head))):
                 raise Refused("config.json says that the token table is also the last matrix, but the checkpoint holds two different ones.")
 
     def check_all_used(self):
@@ -470,7 +595,7 @@ class Checkpoint:
         fused, separate = set(), set()
         for name in self.tensors:
             layer, _, part = name.removeprefix("model.layers.").partition(".mlp.experts.")
-            if part in ("gate_up_proj", "up_proj", "down_proj"):
+            if part in ("gate_up_proj", "gate_proj", "up_proj", "down_proj"):
                 fused.add(layer)
             elif part.partition(".")[0].isdecimal():
                 separate.add(layer)
@@ -479,15 +604,29 @@ class Checkpoint:
         return fused
 
 
+def checkpoint_notes(c, whole):
+    # These loaders validate all keys, including the ones that only affect training.
+    return [] if granite.applies(c) or c["model_type"] in classic.DEFAULTS else notes(c, whole)
+
+
 def read_settings(folder, context=None, count=None):
     """(config.json of the decoder, the model that it is a part of or None, its Config). Needs no weights and no tensor headers."""
     c, whole = language_part(read_json(Path(folder), "config.json"))
-    return c, whole, to_config(c, context, count)
+    if granite.applies(c):
+        c = granite.defaults(c)
+    config = to_config(c, context, count, whole=whole)
+    if whole and whole.name == "Idefics3ForConditionalGeneration" and config.vocab == DOCLING_VOCAB:
+        # The numbers of Granite Docling 258M do not fit 16 bits on a GPU. SmolVLM, with another vocabulary, needs no more than 16.
+        config = replace(config, activation_note="fp32")
+    return c, whole, config
 
 
 def read_model(folder, context=None, count=None):
     outer = read_json(Path(folder), "config.json")
     c, whole, config = read_settings(folder, context, count)
+    if c["model_type"] == "sage_ncp":
+        from .sage_weights import read
+        return read(Path(folder), config)
     if c["model_type"] == "inkling2_loop_text":
         from .inkling_weights import read
         return read(Path(folder), config, whole, outer)
@@ -495,8 +634,10 @@ def read_model(folder, context=None, count=None):
     if getattr(config, "latent", None) or c["model_type"] in hf_corrected.TYPES or c["model_type"] == "laguna":
         ahead = hf_corrected.prediction_count(c) if c["model_type"] in hf_corrected.TYPES else c.get("num_nextn_predict_layers")
         skip = range(config.layers, config.layers + (ahead or 0))
-    tensors = read_tensors(Path(folder), keep_rotary=True) if getattr(config, "hybrid", None) or config.blocks and config.mixture else None
+    tensors = read_tensors(Path(folder), keep_rotary=True) if getattr(config, "hybrid", None) or config.blocks and config.mixture or granite.applies(c) else None
     declared = c["model_type"] != "nemotron_h" or nemotron.look_ahead(c)
+    if c["model_type"] == "falcon" and config.parallel_mlp:
+        kind = replace(kind, tensors=kind.tensors | classic.pairs(in_norm="ln_attn", post_norm="ln_mlp"))
     factor, checkpoint = factors(c), Checkpoint(Path(folder), kind, whole, tensors, outer=outer, skip=skip, declared=declared)
     if getattr(config, "hybrid", None):
         from .small_hybrids import read
@@ -508,12 +649,15 @@ def read_model(folder, context=None, count=None):
         hf_corrected.check_queries(config, checkpoint.tensors)
     config, warnings = qwen_norms(c, config, checkpoint.tensors, whole)
     sizes, tied, found = shapes(config), c.get("tie_word_embeddings", kind.tied), {}
+    # Earlier Falcon files include their own head. Newer tied files can leave out both the flag and the copy.
+    if c["model_type"] == "falcon" and "tie_word_embeddings" not in c:
+        tied = ENDS["head"] not in checkpoint.tensors
     # Docling keeps a separate head despite the tying flag.
     if c["model_type"] == "granite_docling_text" and ENDS["head"] in checkpoint.tensors:
         tied = False
     fused = checkpoint.fused_experts() if config.mixture else False
     if tied:
-        checkpoint.tie(sizes["embed"], kind.tensors.get("embed", ENDS["embed"]))
+        checkpoint.tie(sizes["embed"], kind.tensors.get("embed", ENDS["embed"]), kind.tensors.get("head", ENDS["head"]))
     own = config.layers // passes(c)  # the layers that the checkpoint holds; the weights of a further pass are the same ones
     split_filters = {}
     for name, shape in sizes.items():
@@ -522,13 +666,36 @@ def read_model(folder, context=None, count=None):
             found[name] = found[f"{int(layer) % own}.{role}"]
             continue
         if config.query_rank and role == "filter" and f"model.layers.{layer}.self_attn.q_conv1d.weight" in checkpoint.tensors:
-            split_filters[name] = bailing.filters(checkpoint, layer, config.channels // 3)
+            split_filters[name] = bailing.filters(checkpoint, layer, [config.channels // 3] * 3)
+            continue
+        if config.channels_apart and role == "filter":
+            split_filters[name] = olmicro.filters(checkpoint, layer, config)
             continue
         if role in BANKS:
-            found[name] = Bank(checkpoint.weight(*place(name, sizes, kind, e, fused), shape[1:]) for e in range(shape[0]))
+            if c["model_type"] == "qwen3_vl_moe_text" and layer in fused:
+                found[name] = vision_bank(checkpoint, layer, role, shape)
+                continue
+            # Granite scales both branches of the feed-forward sum.
+            gain = factor.get("down", 1.) if role == "expert_down" else 1.
+            found[name] = Bank(checkpoint.weight(*place(name, sizes, kind, e, fused), shape[1:], gain) for e in range(shape[0]))
             continue
         where = "embed" if name == "head" and tied else name
-        found[name] = checkpoint.weight(*place(where, sizes, kind, head_dim=config.head_dim), shape, factor.get(role, 1.0))
+        tensor, first, whole_shape, run = place(where, sizes, kind, head_dim=config.head_dim)
+        conv = c["model_type"] == "gpt2" and layer and len(shape) == 2
+        interleaved = (c["model_type"] in ("gpt_neox", "gpt_bigcode", "falcon", "bloom", "internlm2") and config.kv_heads > 1
+                       and role in ("q", "k", "v", "q_bias", "k_bias", "v_bias"))
+        if conv or interleaved:
+            stored = whole_shape[::-1] if conv else whole_shape
+            w = checkpoint.weight(tensor, 0, stored, 0, stored)
+            found[name] = Projection(w.path, w.name, checkpoint.tensors[tensor][1], shape, w.offset, stored, first,
+                                     config.head_dim if interleaved else 0, config.heads // config.kv_heads)
+        elif c["model_type"] == "ernie4_5_moe" and role in ("q", "k"):
+            w = checkpoint.weight(tensor, first, whole_shape, run, shape, factor.get(role, 1.0))
+            found[name] = Paired(w.path, w.name, checkpoint.tensors[w.name][1], shape, w.offset, run=config.head_dim)
+        else:
+            # A bias has one number per output, a matrix one row per output.
+            flat = (math.prod(shape),) if role == "position" else shape
+            found[name] = checkpoint.weight(tensor, first, whole_shape, run, flat, factor.get(role, 1.0))
         if role == "expert_bias" and c["model_type"] in ("minicpm5_moe", "nemotron_h") and found[name].kind != NUMBERS["F32"]:
             raise Refused(f"Store {found[name].name} in F32.")
     if config.latent:
@@ -536,17 +703,35 @@ def read_model(folder, context=None, count=None):
         fold(config, found)
     if config.query_rank:
         bailing.fold(config, found)
+    if getattr(config, "dash", False):
+        # The inference indexer supplies coordinates and masks only. Its learned
+        # projections belong to the training path, but must still fit each layer.
+        for i in range(config.layers):
+            for role, suffix in ocr.ROUTER.items():
+                if role != "head_cls":
+                    shape = sizes[f"{i}.{role}"]
+                    checkpoint.weight(f"model.layers.{i}." + suffix.replace("dash_router", "indexer"), 0, shape, 0, shape)
+    if config.channels_apart:
+        olmicro.first_norm(c, checkpoint, found)
+        tied = False  # Only the input rows pass through the embedding norm.
     checkpoint.check_all_used()
+    if getattr(config, "dash", False):
+        from .ocr_dash import check_scores
+        bound = check_scores(config, found)
+        warnings = [*warnings, f"DASH block scores have absolute value at most {math.ceil(bound*1000)/1000} before masking at -10000."]
+    if outer["model_type"] == "muse_glimmer":
+        # The wrapper looks up token zero for media placeholders. Only the input table changes.
+        found["embed"].zero_rows = (outer.get("image_token_id", 200092), outer.get("video_token_id", 200091))
     if tied and found["head"].factor == found["embed"].factor:
         found["head"] = found["embed"]
     rows = {k for k, w in found.items() if len(w.shape) == 1 or k.endswith(".filter")}
     weights = {k: w for k, w in found.items() if k not in rows}
     vectors = {k: Vector(w, float(k.rpartition(".")[2] in kind.less_one)) for k, w in found.items() if k in rows}
-    if config.blocks or config.query_rank:
+    if config.mamba_heads or config.query_rank or config.channels_apart:
         for i in config.conv_layers:
             name = f"{i}.rate"
             vectors[name] = Rate(found[name])
-    return Original(c["model_type"], config, weights, vectors | split_filters, notes(c, whole) + warnings, Path(folder))
+    return Original(c["model_type"], config, weights, vectors | split_filters, checkpoint_notes(c, whole) + warnings, Path(folder))
 
 
 def weight_at(name, entry, first, whole, shape, factor, run=0):
@@ -555,7 +740,7 @@ def weight_at(name, entry, first, whole, shape, factor, run=0):
         raise Refused(f"{name} has the shape {there}; config.json asks for {list(whole)}.")
     if kind not in NUMBERS and not isinstance(kind, fp8.Scales):
         raise Refused(f"{name} is stored as {kind}; this tool reads {', '.join(NUMBERS)}.")
-    return Weight(path, name, kind, shape, offset + first * whole[-1] * np.dtype(fp8.dtype(kind, NUMBERS)).itemsize, factor, run)
+    return Weight(path, name, kind, shape, offset + first * (whole[-1] if len(whole) > 1 else 1) * np.dtype(fp8.dtype(kind, NUMBERS)).itemsize, factor, run)
 
 
 def read_head(source, shape):
@@ -566,10 +751,12 @@ def read_head(source, shape):
     if isinstance(text, dict) and "model_type" not in text:
         outer = hf_decoder.unpack(outer, head_only=True)
         c = outer.get("text_config", outer)
+        said = llava_ties(outer), c
     else:
         c, _ = language_part(outer)
+        said = (c,)  # it has settled what the two places say
     kind = DECODERS.get(c.get("model_type"))
-    ties = {v for d in (outer, c) if (v := d.get("tie_word_embeddings")) is not None}
+    ties = {v for d in said if (v := d.get("tie_word_embeddings")) is not None}
     if len(ties) > 1:
         raise Refused("The outer and text model settings disagree on whether the output weights share the token table. "
                       "Use a checkpoint with consistent tie_word_embeddings settings.")
@@ -579,11 +766,22 @@ def read_head(source, shape):
         names = read_header(folder / source.read[0])
     heads = (ENDS["head"], "language_model.lm_head.weight", "model.language_model.lm_head.weight", "llm.lm_head.weight")
     tables = {ENDS["embed"], "backbone.embeddings.weight", "language_model.model.embed_tokens.weight", "model.language_model.embed_tokens.weight", "llm.model.embed_tokens.weight"}
+    if kind and kind.tensors.get("embed") in ("wte.weight", "word_embeddings.weight"):
+        tables.add("transformer." + kind.tensors["embed"])
+    if kind is DECODERS["internlm2"]:
+        heads = ("output.weight", "language_model.output.weight")
+        tables = {"model.tok_embeddings.weight", "language_model.model.tok_embeddings.weight"}
+    if kind is DECODERS["gpt_neox"]:
+        heads += ("embed_out.weight",)
     if kind and "embed" in kind.tensors:
         tables.add(kind.tensors["embed"])
     if kind is DECODERS.get("nemotron_h"):
         tables.update(nemotron.TABLES)
     tied = next(iter(ties), kind.tied if kind else not set(heads).intersection(names))
+    if kind is DECODERS["falcon"] and not ties:
+        tied = ENDS["head"] not in names
+    if outer.get("model_type") in ("idefics3", "smolvlm"):
+        tables.add("model.text_model.embed_tokens.weight")
     if kind is DECODERS.get("granite_docling_text"):
         tables.add("model.text_model.embed_tokens.weight")
         tied = tied and ENDS["head"] not in names

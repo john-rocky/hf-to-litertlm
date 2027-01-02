@@ -43,7 +43,7 @@ ORIGIN = "made_by", "made_from", "made_with"
 GRAPH = "graph_made_with"
 MADE = *ORIGIN, GRAPH
 FIRST_ID = 1 << 31  # outside weights are numbered from here
-JOINED = {"qkv": ("q", "k", "v"), "gu": ("gate", "up"), "qkv_bias": ("q_bias", "k_bias", "v_bias"),
+JOINED = {"qkv": ("q", "k", "v"), "gu": ("gate", "up"), "gu_bias": ("gate_bias", "up_bias"), "qkv_bias": ("q_bias", "k_bias", "v_bias"),
           "zba": ("z", "b", "a"), "ba": ("b", "a"), "in_proj": ("z", "channels", "dt")}
 JOINED.update({name + "_control": (name + "_forget", name + "_gain") for name in ("q", "k", "v", "mlp")})
 JOINED.update(query_parts=("q", "rel", "sink", "gate_attn"), attention_parts=("q", "rel", "sink", "gate_attn", "k", "v"))
@@ -184,6 +184,17 @@ class Binder:
         self.matrices, self.elsewhere = matrices, elsewhere or {}
         self.groups, self.outside, self.outside_of, self.weights = [OUTSIDE], [], {}, Pile()
         self.stored, self.buffers, self.behind, self.tail = {}, {}, [], Pile()
+        self.views = {}
+        if "layer_projection" in matrices:
+            decode = next(s for s in m.signatureDefs if s.signatureKey == b"decode")
+            for t in m.subgraphs[decode.subgraphIndex].tensors:
+                if t.name.startswith(WEIGHT.encode()) and t.name.endswith(b".qkv"):
+                    joined = t.name[len(WEIGHT):].decode()
+                    layer = joined.rpartition(".")[0]
+                    before = self.weight(layer + ".q").size
+                    for part in ("k", "v"):
+                        self.views[layer + "." + part] = joined, before
+                        before += self.weight(layer + "." + part).size
         for g in m.subgraphs:
             for t in g.tensors:
                 if t.shape is None:  # reading drops the empty shape of a scalar, and some runtimes refuse a scalar without it
@@ -284,7 +295,7 @@ class Binder:
         if filter_shape:
             filter_shape = (len(shape) == 3 or 1 in shape[1:-1]) and math.prod(shape) == w.shape[1]
         # A row of numbers stays in its order, whichever axis it lies on. The gains of a draft model's heads lie on two: one row for each head of each layer.
-        one_axis = w.is_row and math.prod(shape) == w.shape[1] and (max(shape) == w.shape[1] or name == "draft.kn" or getattr(w.parts[0], "inkling", False))
+        one_axis = w.is_row and math.prod(shape) == w.shape[1] and (max(shape) == w.shape[1] or name in ("draft.kn", "position") or getattr(w.parts[0], "inkling", False))
         column = (name.endswith(".sinks") and w.is_row and len(shape) == 4 and shape[0] == shape[3] == 1
                   and shape[1] * shape[2] == w.shape[1] and w.bits == 32)
         if shape != w.shape and not filter_shape and not one_axis and not column:
@@ -298,8 +309,9 @@ class Binder:
             self.scale(graph, tensor, w)
         if w.is_row:
             tensor.buffer = self.buffer((w.identity, "codes"), lambda: b"".join(map(bytes, w.codes())))
-        elif self.inline or router or w.bits == 16 or w.bits == 32 and (name == "embed" or w.identity in self.buffers):
-            tensor.buffer = self.behind_the_graph(w)  # a GPU looks tokens up in a table of 32-bit floats only where it lies in the section of the graph
+        elif self.inline or router or w.bits == 16 or w.bits == 32 and (name == "embed" or name.startswith("book_") or w.identity in self.buffers):
+            # A GPU reads a table of 32-bit floats, for tokens or as a factor of a product, only where it lies in the section of the graph.
+            tensor.buffer = self.behind_the_graph(w)
         else:
             tensor.externalBuffer = self.place(w)
 
@@ -362,6 +374,11 @@ class Binder:
                 if group not in self.groups:
                     self.groups.append(group)
                 x.group = self.groups.index(group)
+            elif w.name in self.views:
+                joined, offset = self.views[w.name]
+                index = self.place(self.weight(joined)) - FIRST_ID
+                x.id = FIRST_ID + len(self.outside)
+                x.group, x.offset = 0, self.outside[index].offset + offset
             else:
                 x.group, x.offset = 0, self.weights.add(w)
             self.outside.append(x)
@@ -507,6 +524,10 @@ def write_sections(path, parts, system=None, container_version=VERSION, *, keep_
     mine = os.fstat(f.fileno())
     try:
         with f:
+            if "FAST_TUNE_ROUND" in os.environ:
+                from .tune_round import made
+
+                made(part, path)
             table, begin = [], PAGE
             for kind, notes, pieces in parts:
                 f.seek(begin)

@@ -113,7 +113,7 @@ def check_rows(old, new, runtime):
     return {"rows": len(samples), "prefixes": len(prefixes), "runtime": runtime}
 
 
-def check(lines, path, runtime):
+def check(lines, path, runtime, tokenizer=None):
     """Check every new section's place and sum, then read the tokenizer by its new offsets."""
     try:
         new = Container(path)
@@ -127,7 +127,7 @@ def check(lines, path, runtime):
         checked = new.check_hashes()
         found = [s for s in new.sections if s.kind == KIND]
         old = lines.container.data(lines.section)
-        if len(found) != 1 or new.data(found[0]) != lines.packed or not only_line_ends(old, new.data(found[0])):
+        if len(found) != 1 or new.data(found[0]) != (tokenizer or lines.packed) or not only_line_ends(old, lines.packed):
             raise Refused("The new tokenizer differs from the old one with the line end step.")
         return {"sections_checked": checked} | check_rows(old, new.data(found[0]), runtime)
     except NotFinished:

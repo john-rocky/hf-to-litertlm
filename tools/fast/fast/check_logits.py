@@ -49,7 +49,8 @@ class Question:
     """One run of a graph: it reads `count` tokens of the text from `start` on."""
 
     def __init__(self, program, start, count=1, writes=False, wrong=False, filled=None, text=None, keep_answers=True):
-        self.program, self.start, self.count, self.writes, self.wrong = program, start, count, writes, wrong
+        self.program, self.start, self.count, self.writes = program, start, count, writes
+        self.wrong = WRONG if wrong is True else wrong  # the factor of the planted fault
         self.filled = count if filled is None else filled
         self.values, self.answers, self.rows, self.gaps, self.router_gaps = {}, {}, {}, {}, {}
         self.text, self.keep_answers = text, keep_answers
@@ -149,8 +150,9 @@ def ask(questions, text, threads, on_cache=None, wrong_matrix=None, on_attention
     With `branches`, the old text supplies the router inputs and the expected results of moe."""
     with ThreadPoolExecutor(threads) as pool:
         for question in questions:
-            if "embeddings" in question.program.inputs:
-                question.values[question.program.inputs["embeddings"]] = _vectors(question, question.text or text, threads)
+            for port in ("embeddings", "per_layer_embeddings"):
+                if port in question.program.inputs:
+                    question.values[question.program.inputs[port]] = _vectors(question, question.text or text, threads, port)
         for d in range(max(q.program.depths for q in questions)):
             here = [q for q in questions if d < q.program.depths]
             for question in here:
@@ -215,6 +217,10 @@ def _run(question, d, text, threads, on_cache, on_attention, branches):
             after = values[i]
             if program.last_use.get(i, -1) <= d and all(p.source != i for p in program.products[d]):
                 del values[i]
+            if "kv_cache_c_pool" in program.inputs:
+                # The predictor advances by chunks. Hand the whole state to the next call.
+                on_cache(question, name, before[name], after)
+                continue
             if name.startswith(RUNNING):
                 on_cache(question, name, matrix(question, name, before[name]), matrix(question, name, after))
                 continue
@@ -269,7 +275,7 @@ def _multiply(jobs, pool, wrong_matrix, branches):
             if product.relu:
                 np.maximum(result, 0, out=result)
             if question.wrong and key == wrong_matrix:
-                result[:, ::2] *= np.float32(WRONG)
+                result[:, ::2] *= np.float32(question.wrong)
             question.values[product.target] = result.reshape(product.shape)
 
 
@@ -282,11 +288,13 @@ def _finish(question, d, keep=()):
         del values[i]
 
 
-def _vectors(question, text, threads):
+def _vectors(question, text, threads, port="embeddings"):
     """The vectors of the tokens, for a graph that does not look them up itself. The file has small graphs for that, one for a single
     token and one or more for many at once. If none has the right size, a smaller one runs several times."""
     file, count, graphs = question.program.graph.file, question.count, {}
     for graph in file.helpers:
+        if (graph.model_type == "tf_lite_per_layer_embedder") != (port == "per_layer_embeddings"):
+            continue
         for signature in graph.signatures:
             inputs, outputs = graph.ports(signature)
             if len(inputs) == 1 and "embeddings" in outputs:
@@ -298,7 +306,7 @@ def _vectors(question, text, threads):
     program = Program(*graphs[max(sizes)])
     parts = [Question(program, question.start + at, max(sizes)) for at in range(0, count, max(sizes))]
     ask(parts, text, threads)
-    _, shape = question.program.port("embeddings")
+    _, shape = question.program.port(port)
     return np.concatenate([part.answers["embeddings"] for part in parts]).reshape(shape)
 
 
@@ -307,6 +315,13 @@ class Comparison:
 
     def __init__(self, old, new, threads):
         self.old, self.new, self.threads = old, new, threads
+        self.add_cap = False
+        if getattr(new, "added_cap", False) and "per_layer_embeddings" in new.decoder.ports("decode")[0]:
+            def capped(graph):
+                return [graph.name(o) for o in graph.subgraph("decode").operators[-3:]] == ["MUL", "TANH", "MUL"]
+            if not capped(new.decoder):
+                raise Refused("The new decoder is missing the requested soft cap.")
+            self.add_cap = not capped(old.decoder)
         prompts = {file: _prompt_graphs(file) for file in (old, new)}
         slots = {file: largest_room(file.decoder.slots()) for file in (old, new)}
         shortest, longest = min(prompts[old].values()), max(prompts[new].values())
@@ -391,6 +406,9 @@ class Comparison:
         if self.reach[self.new] < self.slots[self.new]:
             text = f"the new file has a table of {self.reach[self.new]:,} positions for a cache of {self.slots[self.new]:,} slots"
             return Line(False, f"{text}: behind them it gives an error on a CPU, and wrong answers on a GPU"), Line(False, "not run")
+        if "kv_cache_c_pool" in self.programs[self.new]["decode"].inputs:
+            from .sage_reference import trials
+            return trials(self.programs[self.new], self.threads, self.text.tokens[:16], self.limits[self.new], old=self.programs[self.old])
         with self._branches() as self.branches:
             try:
                 self._read()
@@ -434,8 +452,8 @@ class Comparison:
             line = Line(False, f"{fault}; the limit is {limit:.1g}{lowered}; the largest difference is {worst:.1e} ({where})", details)
         if self.prompt_fallback:
             line = line._replace(sentence=f"{line.sentence}. {DECODE_READ}")
-        what = f"the test must notice a wrong copy: with every second row of one matrix 1 % too large (layer {self.layer}, behind the attention) the largest difference is {bent:.1e}"
-        details = {"factor": WRONG, "layer": self.layer, "largest_difference": bent, "limit": limit}
+        what = f"the test must notice a wrong copy: with every second row of one matrix {100 * (self.wrong.wrong - 1):.0f} % too large (layer {self.layer}, behind the attention) the largest difference is {bent:.1e}"
+        details = {"factor": self.wrong.wrong, "layer": self.layer, "largest_difference": bent, "limit": limit}
         if decision and decision.fault and not decision.control:
             control = Line(False, "not run")
         elif bent > limit and (not decision or decision.control):
@@ -453,14 +471,19 @@ class Comparison:
     def _lowest_score(self):
         return min(min(limits.lowest.values(), default=0.) for limits in self.limits.values())
 
+    def _digits(self):
+        return -self._lowest_score() * 2**-24
+
     def _limit(self):
         """(the limit, why it is lower than usual).
 
         A model with very low scores loses digits: in 32 bits a score of -11,000 is only known to 0.0007, and the weight that a slot gets
-        from it no better. Two right graphs differ by as much then, so the limit is never lowered to that."""
-        digits = -self._lowest_score() * 2**-24
+        from it no better. Two right graphs can differ by as much then. The limit is lowered below that only where the planted
+        fault stays under it and the two graphs agree far better than these digits promise."""
+        digits = self._digits()
         limit, bent = max(LIMIT, digits), max(self.wrong.gaps.values())
-        if bent <= limit and bent / 2 > max(digits, ROUNDING):
+        worst = max((gap for question in self.questions for gap in question.gaps.values()), default=digits)
+        if bent <= limit and bent / 2 > max(min(digits, worst), ROUNDING):
             return bent / 2, ", lower than usual because one wrong matrix does so little in this model"
         return limit, ""
 
@@ -531,13 +554,23 @@ class Comparison:
         self.wrong = Question(programs["decode"], self.size - 1, wrong=True)
         self.layer, self.matrix = matrix_in_the_middle(self.new)
         self._ask([*self.questions, self.wrong])
+        if max(self.wrong.gaps.values()) <= self._limit()[0]:
+            # The large scores of this model round by about as much as this fault changes, so take one ten times as large.
+            self.wrong = Question(programs["decode"], self.size - 1, wrong=1 + 10 * (WRONG - 1))
+            self._ask([self.wrong])
 
     def _ask(self, questions):
         ask(questions, self.text, self.threads, self._measure, self.matrix, self.limits[self.new].look, self.branches)
         for question in questions:
             if "logits" in question.answers:
                 measure = self.measure[question.start + question.count - 1]
-                question.compare("scores", measure.answers["logits"], question.answers["logits"])
+                plain, graph = measure.answers["logits"], question.answers["logits"]
+                if self.add_cap:
+                    plain = 30 * np.tanh(plain * np.float32(1 / 30))
+                if getattr(self, "dash", False):
+                    from .check_ocr_dash import checked_scores
+                    graph, plain = checked_scores(graph, plain)
+                question.compare("scores", plain, graph)
 
     def _measure(self, question, name, before, after):
         """The new rows of a cache must be those of the old file, and the graph must leave all other rows alone."""

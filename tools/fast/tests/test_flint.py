@@ -118,7 +118,7 @@ class Flint(Folder):
         for bits, expected in EXPECTED.items():
             with self.subTest(bits=bits):
                 path = self.folder / f"b{bits}.litertlm"
-                code, log = run_model(self.folder, path, "--bits", str(bits), "--context", "256", "--threads", "1")
+                code, log = run_model(self.folder, path, "--bits", str(bits), "--context", "256", "--threads", "1", "--prompt-lengths", "128,64,16")
                 self.assertEqual(code, 0, log)
                 self.assertTrue(read_lm.read(path).config.sinks)
                 file = File(path)

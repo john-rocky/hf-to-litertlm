@@ -185,7 +185,8 @@ def _batch(original, rows, look_up, texts, pool, tell, products, ranges, answers
         # Callers with an in-memory matrix supply only a whole-row accessor.
         head = rows("head")
         read_head, vocab = lambda start, n: head[start:start+n], len(head)
-    results = score(readers, read_head, vocab, getattr(c, "logit_scale", 1.), pool)
+    results = score(readers, read_head, vocab, getattr(c, "logit_scale", 1.), pool,
+                    bias=weight("head_bias") if getattr(c, "head_bias", False) else None, cap=getattr(c, "logit_cap", 0.))
     if share:
         picks = np.concatenate(results[ordinary:])
         results[ordinary:] = np.split(picks, np.cumsum([b - a for a, b in answers])[:-1])
@@ -254,8 +255,12 @@ def _readings(path, original, products, threads, by_text, sums, tell, ranges, tu
     if error:
         yield name, Line(False, f"the released runtime does not cut {len(inputs)} texts into tokens: {error}")
         return
-    if original and (room := opened(original.config.cache)) != original.config.cache:
-        cut[:len(samples)] = [tokens[:room] for tokens in cut[:len(samples)]]
+    if original:
+        c = original.config
+        room = opened(c.cache)
+        limit = room if room != c.cache else c.learned_positions
+        if limit:
+            cut[:len(samples)] = [tokens[:limit] for tokens in cut[:len(samples)]]
     long = [(kind, text, tokens) for (kind, text), tokens in zip(samples, cut) if len(tokens) >= GIVEN + LEAST]
     if by_text and not long:
         yield "texts", Line(True, "not read: the tokenizer of the file makes too few tokens of these texts", {"shown": False})

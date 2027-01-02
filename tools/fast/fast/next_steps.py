@@ -51,8 +51,21 @@ def try_it(new, old=None):
     gpu = any(precision.gpu_only(s.items.get("backend_constraint")) for s in parts)
     pictures = any(s.model_type == "tf_lite_vision_encoder" for s in parts)
     backend = " --backend gpu" if gpu else ""
-    yield f'talk to it  {runtime()} run {quoted(new)}{backend} --prompt "Hello"'
-    if pictures:
+    task = next((s.items["picture_prompt"] for s in parts if s.model_type == "tf_lite_vision_encoder"
+                 and s.items.get("picture_prompt") in ("<doclang>", "Convert this page to docling.", "OCR: ", "Multi page parsing.")), None)
+    if task == "Multi page parsing.":
+        yield 'prepare     uv run --no-project --python 3.12 --with-requirements requirements.txt --with pillow python -c \'from PIL import Image; import numpy as np; from fast.ocr_eye import prepare_page; Image.fromarray(prepare_page(np.asarray(Image.open("page.png").convert("RGB")), 256)).save("prepared.png")\''
+        yield f'a page      {runtime()} run {quoted(new)}{backend} --attachment prepared.png --prompt "{task}"'
+        yield "look at     The checks cover the file and its calculations. Check the reading against the page."
+        yield "limit       The runner can cut off the reply at the context limit without saying so."
+        return
+    if task:
+        yield f'a page      {runtime()} run {quoted(new)}{backend} --attachment page.png --prompt "{task}"'
+        if task == "OCR: ":
+            yield f'formatted   {runtime()} run {quoted(new)}{backend} --attachment page.png --prompt "OCR with format: "'
+    else:
+        yield f'talk to it  {runtime()} run {quoted(new)}{backend} --prompt "Hello"'
+    if pictures and not task:
         yield f'a picture   {runtime()} run {quoted(new)}{backend} --attachment picture.png --prompt "What is in this picture?"'
     if old is None:
         yield f"time it     {runtime()} benchmark {quoted(new)} --backend gpu"

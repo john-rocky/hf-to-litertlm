@@ -6,11 +6,13 @@ import json
 import math
 import os
 import random
+import re
 import shlex
 import sys
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from . import metadata, new_file, origin, pack, progress, read_hf, read_lm, reading, short_questions, spread, text_inputs, tune_file, tune_plan
 from .arguments import add_threads
@@ -23,7 +25,7 @@ from .check_template import tokens_of
 from .errors import Refused, Unusable
 from .find_model import find_model
 from .given import opened
-from .publish import staging_directory
+from .publish import give_name, is_still, staging_directory
 from .report import peak_memory
 from .stored import StoredRow
 
@@ -75,6 +77,8 @@ def check_type(folder):
     _, _, c = read_hf.read_settings(folder)
     if c.sinks or c.query_rank or getattr(c, "hybrid", None):
         raise Refused("Tuning does not support learned sinks, grouped routing or small hybrids.")
+    if c.channels_apart:
+        raise Refused("Tuning does not support Olmicro.")
     if c.parts or c.mixture and not c.mixture.gate:
         raise Refused(REFUSAL)
 
@@ -157,19 +161,33 @@ def sample(a, folder, file, c, options):
     return batch, front, own, asked, longer, start
 
 
+def saved_text(found):
+    """Only a whole record of the pieces written so far belongs to tune."""
+    keys = ["wanted", "written", "answers", "longer"]
+    if not isinstance(found, dict) or len(found) < 2 or list(found) != keys[:len(found)]:
+        return False
+    match found["wanted"]:
+        case [int(length), int(own), list(front), int(asked), int(longer), str(digest)] if re.fullmatch("[0-9a-f]{64}", digest):
+            parts = [found["written"], found.get("answers", []), found.get("longer", [])]
+            return (all(isinstance(part, list) for part in parts) and len(parts[0]) == own and len(parts[1]) <= asked
+                    and ("longer" not in found or len(parts[2]) == longer) and all(len(row) == length for row in parts[0] if isinstance(row, list))
+                    and all(isinstance(row, list) and all(type(t) is int for t in row) for part in ([front], *parts) for row in part))
+    return False
+
+
 def own_text(path, teacher, stops, batch, front, own, asked, longer, options, start=(), original=""):
     """The talks with what the original writes and answers, and how many pieces at the end are held back. The original's text stays beside the state,
     because a graphics card samples another one each time. Another original, or other requests, need a new one."""
     length = len(batch[0])
     about = hashlib.sha256(repr((original, asked, longer)).encode()).hexdigest()
     kept, wanted = Path(f"{path}.json"), [length, own, front, len(asked), len(longer), about]
+    previous = kept.lstat() if os.path.lexists(kept) else None
     try:
-        found = json.loads(kept.read_text())
+        found = json.loads(kept.read_text()) if previous and not kept.is_symlink() and kept.is_file() else {}
     except (OSError, ValueError):
         found = {}
-    ours = isinstance(found, dict) and "wanted" in found or kept.is_file() and kept.read_bytes().startswith(b'{"wanted"')  # a kill can cut it short
     # The state of a stopped run fits these very texts only. Another file of that name is not this tool's to replace.
-    if kept.is_symlink() or kept.exists() and not ours or os.path.lexists(path) and found.get("wanted") != wanted:
+    if previous and not saved_text(found) or os.path.lexists(path) and found.get("wanted") != wanted:
         raise Unusable(f"{path} or {kept} is there already and does not belong to this run. Use the same inputs, settings and device, with as much free memory "
                        "as at the start, or another NEW.")
     if found.get("wanted") != wanted:
@@ -181,7 +199,22 @@ def own_text(path, teacher, stops, batch, front, own, asked, longer, options, st
         if part not in found:
             progress.step(words)
             found[part] = make()
-            kept.write_text(json.dumps(found))  # a stop does not lose a part that is there
+            from .tune_round import made
+
+            with NamedTemporaryFile("w", dir=kept.parent, delete_on_close=False) as stream:
+                made(stream.name, kept)
+                json.dump(found, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+                stream.close()
+                saved = os.lstat(stream.name)
+                if not previous:
+                    give_name(stream.name, kept)
+                elif is_still(previous, kept):
+                    os.replace(stream.name, kept)
+                else:
+                    raise Unusable(f"{kept} changed while tuning. Use another NEW.")
+                previous = saved
     if asked:
         print(f"answers   the original ended {len(found['answers'])} of {len(asked)} short replies", flush=True)
     learn, held = [], []
@@ -310,6 +343,9 @@ def publish(a, source, old, digest, result):
             return report["exit"]
 
         for name, line in checkpoint_lines(source.folder, File(path), False, a.threads, tuned=True):
+            if getattr(a, "json", None) and "runtime_bytes" in line.details:
+                retry = "the same command without --json or with a new report name"
+                line = line._replace(sentence=line.sentence.replace("the same command", retry), details=line.details | {"retry": retry})
             checks.append({"name": name, "passed": line.passed, "sentence": line.sentence} | line.details)
             status = "FAILED" if not line.passed else "ok" if line.details.get("shown", True) else "--"
             print(f"{name:9} {status}  {line.sentence}", flush=True)
@@ -355,11 +391,10 @@ def run(a):
         raise Refused("Tuning takes a 4-bit file written by model.")
     if old.config.kv_scales:
         raise Refused("Tuning does not take a file with an 8-bit cache: its scales were measured with the old numbers.")
-    # The smallest matrices, such as the gates of linear attention, stand in 32 bits and rest.
-    if other := [n for n, m in layers.items() if m.bits not in (4, 32)]:
+    # Matrices in 8 or 32 bits, such as small gates and those that --long-outputs 8 keeps finer, rest as they are.
+    if other := [n for n, m in layers.items() if m.bits not in (4, 8, 32)]:
         layer, _, role = other[0].partition(".")
-        raise Refused(f"Tuning moves 4-bit numbers only, and OLD keeps {len(other)} of its matrices in {layers[other[0]].bits} bits, first of all {role} of layer {layer}. "
-                      "Write OLD again with --long-outputs 4 for `tune`.")
+        raise Refused(f"Tuning moves 4-bit numbers, and OLD keeps {len(other)} of its matrices in {layers[other[0]].bits} bits, first of all {role} of layer {layer}.")
     can_talk(a, source.folder, file, old.config.vocab)
     try:
         from . import tune_model as engine

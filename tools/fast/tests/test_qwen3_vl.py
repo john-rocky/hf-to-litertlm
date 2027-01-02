@@ -115,6 +115,35 @@ def square():
 
 
 class Pictures(Folder):
+    def test_moe_processor_template(self):
+        from fast import metadata
+        from fast.chat_template import render
+        from three_checkpoints import VL, small
+
+        small(self.folder, VL)
+        path = self.folder/"chat_template.jinja"
+        processor = path.read_text()
+        path.unlink()
+        text = "{% for m in messages %}{{ m.role + ': ' + m.content }}{% endfor %}"
+        tokens = read(self.folder, "tokenizer_config") | dict(chat_template=text)
+        (self.folder/"tokenizer_config.json").write_text(json.dumps(tokens))
+        config = read_hf.read_settings(self.folder, 256)[2]
+        media = pictures.Pictures(self.folder)
+        media.config = qwen_eye.settings(self.folder, config, 4, 8)
+        # Qwen3-VL-30B-A3B-Instruct wraps each image pad in the two vision marks.
+        image = "<|vision_start|><|image_pad|><|vision_end|>"
+        user = dict(role="user", content=[dict(type="image"), dict(type="text", text="Hello")])
+        path = self.folder/"chat_template.json"
+        path.write_text(json.dumps(dict(chat_template=processor)))
+        self.assertEqual(metadata.describe(self.folder, config)[2].author, text)
+        chat = metadata.describe(self.folder, config, media=media)[2]
+        self.assertEqual(render(chat.template, [user], add_generation_prompt=True),
+                         "<|im_start|>user\n" + image + "Hello<|im_end|>\n<|im_start|>assistant\n")
+        for mark in ("<|vision_start|>", "<|vision_end|>"):
+            path.write_text(json.dumps(dict(chat_template=processor.replace(mark, ""))))
+            with self.subTest(mark), self.assertRaisesRegex(Refused, "vision"):
+                metadata.describe(self.folder, config, media=media)
+
     def write(self, bits=8, sizes="4,12", *more):
         path = self.folder / "result.litertlm"
         code, said = run_model(self.folder, path, "--pictures", "--picture-cells", sizes, "--picture-default", 4,
@@ -128,7 +157,7 @@ class Pictures(Folder):
 
         small(self.folder)
         path = self.folder / "text.litertlm"
-        code, said = run_model(self.folder, path, "--bits", 4, "--threads", 1, "--context", 256)
+        code, said = run_model(self.folder, path, "--bits", 4, "--threads", 1, "--context", 256, "--prompt-lengths", "128,64,16")
         self.assertEqual(code, 0, said)
         self.assertEqual(sha256(behind_the_header(path)).hexdigest(), "98e78f8979e01bab96adbad208d0377d0dbf6de70859b627f082b2a38fb23458")
 

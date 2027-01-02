@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from . import forms, metadata, pack, read_hf
-from .chat_template import ASSISTANT, USER, parts, render
+from .chat_template import ASSISTANT, parts, render
 from .check_original import in_own_process, lacks_room
 from .decoder import write_graph
 from .errors import Refused, Unusable
@@ -76,11 +76,18 @@ def reply_texts(vocab, tokenizer, replies):
     return texts
 
 
-def tokens_of(folder, config, template, texts):
+def sample_options(plan):
+    """Reuse the checked metadata when ordinary questions cannot exercise this template."""
+    if getattr(plan.chat, "one_question", False) or getattr(plan.chat, "example", None):
+        return {"sections": [s for s in plan.sections if s[0] != "ExecutorMetadataProto"]}
+    return {}
+
+
+def tokens_of(folder, config, template, texts, *, sections=None):
     """The tokens of each text, as the runtime reads it with the tokenizer of the model."""
     if importlib.util.find_spec("litert_lm") is None:
         raise Unusable("Text rounding needs LiteRT-LM to tokenize the sample. Install the project requirements or use --no-test --rounding plain.")
-    with small_model(folder, config, template) as path:
+    with small_model(folder, config, template, sections=sections) as path:
         found, error = in_own_process(__name__, path, "tokens", data=json.dumps(texts))
     if error:
         raise Unusable(f"The released runtime can not read a text with the tokenizer of the model: {error}. Take --rounding plain.")
@@ -96,6 +103,9 @@ def check_template(folder, config, template, chat, kind="generic_model", *, sect
         if named:
             raise Unusable(f"--type {kind} needs LiteRT-LM: only the runtime can say whether it writes the prompts of this model. Install the project requirements.")
         return "not asked, because litert-lm is not installed: whether the runtime writes the prompts of this chat template as its author does", True, None
+    if sections is None and (chat.one_question or chat.example is not None):
+        sections = metadata.describe(folder, small_config(config.vocab, config.cache), template, kind,
+                                     one_question=chat.one_question, example=chat.example, past="author" if chat.prompt_end else "prompt")[0]
     with small_model(folder, config, template, kind, sections=sections, past="author" if chat.prompt_end else "prompt") as path:
         cases = chat.cases()
         # A switch can change only a tool prompt, and only the first turn may list the tools.
@@ -107,24 +117,28 @@ def check_template(folder, config, template, chat, kind="generic_model", *, sect
         if again := chat.read_again():
             data.update(again=again, marks=chat.thought, template=chat.template)
         if chat.behind_mark:
-            data.update(finished=[USER, ASSISTANT], template=chat.template)
+            data.update(finished=[chat.user, ASSISTANT], template=chat.template)
         result, error = in_own_process(__name__, path, data=json.dumps(data))
     if error:
+        if getattr(config, "dash", False):
+            raise Refused("The released runtime could not apply the built-in one-page template for Unlimited-OCR-2.")
         error = error.partition("Failed to apply template: ")[2] or error
         raise Refused(f"The released runtime can not use the chat template: {error}. Give another one with --template FILE.")
     if passage is not None:
         passage.extend(result.pop())
     written, stop, *skips = result
-    if chat.behind_mark and len(skips) > 1 and skips[1] != (wanted := render(chat.template, parts([USER, ASSISTANT]), add_generation_prompt=False)):
+    if chat.behind_mark and len(skips) > 1 and skips[1] != (wanted := render(chat.template, parts([chat.user, ASSISTANT]), add_generation_prompt=False)):
         raise Refused(f"The released runtime ends a finished talk with {skips[1][-60:]!r}, and the local check expected {wanted[-60:]!r}. Give another chat template with --template FILE.")
     for (what, messages, _, wanted), got in zip(cases, written):
         if got != wanted:
+            if getattr(config, "dash", False):
+                raise MediaError("The released runtime changed the built-in one-page prompt for Unlimited-OCR-2.")
             if isinstance(messages[-1]["content"], list):
                 reason = f"The template says “{got['error']}”" if isinstance(got, dict) else "The runtime writes a different prompt"
                 raise MediaError(f"{reason} for {what}. Give a compatible template with --template FILE.")
             raise Refused(f"The released runtime writes the chat template in another way. For {what} it writes {got[:150]!r}, and the local check expected {wanted[:150]!r}. Give another one with --template FILE.")
     behind = len(cases) + len(with_tools)
-    same = [wanted for *_, wanted in with_tools] == written[len(cases) : behind]
+    same = [chat.tool_prompt(messages, context, wanted) for _, messages, context, wanted in with_tools] == written[len(cases) : behind]
     other = next((what for (what, *_, wanted), got in zip(thoughts, written[behind:]) if got != wanted), None)
     if other and not chat.can_think:
         same = False  # there is no switch that a user could turn

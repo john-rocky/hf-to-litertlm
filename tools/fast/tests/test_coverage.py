@@ -137,6 +137,25 @@ class Evidence(unittest.TestCase):
         self.assertEqual(result["ran"], ["weights"])
         self.assertIn("--no-test", result["lines"][-1])
 
+    def test_first_can_include_every_question(self):
+        from test_right import sample
+
+        for count in (39, 40, 41):
+            result = coverage.asked(*sample("long", count))
+            self.assertEqual(any(item["check"] == "remaining questions" for item in result["skipped"]), count < 40)
+
+    def test_long_replies_are_not_graded(self):
+        from test_right import sample
+
+        header, rows = sample("long", 3)
+        rows[1]["error"] = "crash"
+        result = coverage.asked(header, rows)
+        long, = result["answers"]
+        self.assertEqual((long["ungraded"], long["failed"]), (2, 1))
+        self.assertNotIn("right", long)
+        self.assertIn("2 ungraded", result["lines"][0])
+        self.assertIn("1 runtime error", result["lines"][0])
+
     def test_saved_questions(self):
         from fast import asking, right
         from test_asking import Asking

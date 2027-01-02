@@ -65,17 +65,41 @@ class States(unittest.TestCase):
 
     def test_texts_replace_only_their_own_file(self):
         kept, other = self.folder / "new.litertlm.tune.json", self.folder / "mine"
-        for text in ('{"mine": 1}', "[1]", "no json"):
+        for text in ('{"mine": 1}', "[1]", "no json", '{"wanted":"my notes"}', '{"wanted": [3'):
             kept.write_text(text)
             self.assertRaises(Unusable, self.text, 16, 7)
             self.assertEqual(kept.read_text(), text)
-        kept.write_text('{"wanted": [3')  # cut short by a kill
+        kept.unlink()
         self.text(16, 7)
         kept.rename(other)
         before = other.read_bytes()
         kept.symlink_to(other.name)
         self.assertRaises(Unusable, self.text, 32, 7)
         self.assertEqual(other.read_bytes(), before)
+
+    def test_stop_saving_text(self):
+        kept = self.folder / "new.litertlm.tune.json"
+        dump = json.dump
+
+        def stop(data, stream):
+            if "answers" in data:
+                raise KeyboardInterrupt
+            dump(data, stream)
+
+        with patch.object(json, "dump", stop), self.assertRaises(KeyboardInterrupt):
+            self.text(16, 7)
+        self.assertEqual(set(json.loads(kept.read_text())), {"wanted", "written"})
+        self.text(16, 8)
+        self.assertEqual(json.loads(kept.read_text())["written"][0][-1], 7)
+        self.assertEqual(self.names(), [kept.name])
+
+        def change(data, stream):
+            dump(data, stream)
+            kept.write_text("my notes")
+
+        with patch.object(json, "dump", change), self.assertRaises(Unusable):
+            self.text(32, 8)
+        self.assertEqual(kept.read_text(), "my notes")
 
     def test_another_run_took_the_unchecked_name(self):
         self.waiting.write_bytes(b"ours")

@@ -9,12 +9,12 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from time import monotonic
 
-from . import chat_template, metadata, progress, read_hf, reply_channels
+from . import chat_template, metadata, progress, read_hf, reply_channels, thought_marks
 from .ask_prompt import BAD_CHAT, BAD_TEMPLATE, dated, finish, follow_up, messages, override_for, plan_of, planned, record
 from .check import _own_process
 from .check_template import small_model
 from .errors import Refused, Unusable
-from .find_model import SENTENCE_PIECE, find_model
+from .find_model import BYTE_BPE, SENTENCE_PIECE, TEXT_FILES, find_model, rank_files
 from .plain_decoder import Decoder, groups
 from .questions import digests
 from .right import AUTHOR, FORMAT
@@ -40,10 +40,9 @@ class Plain:
                           "runtime": AUTHOR, "backend": "cpu", "floats": "32 bits", "bytes": sum(w.st_size for w in weights)}
             if source.revision is None:
                 # A folder can change between runs. Check its weights and the files that describe them.
-                names = ("config.json", read_hf.INDEX, "chat_template.jinja", "tokenizer.json", "tokenizer_config.json",
-                         "special_tokens_map.json", "added_tokens.json", "generation_config.json")
+                names = (*TEXT_FILES, read_hf.INDEX)
                 if not (folder / "tokenizer.json").is_file():
-                    names += SENTENCE_PIECE
+                    names += SENTENCE_PIECE + BYTE_BPE + rank_files(folder)
                 files = sorted(set(source.read) | {file for file in names if (folder / file).is_file()})
                 stats = [(file, (folder / file).stat()) for file in files]
                 self.about["source_files"] = [[file, stat.st_size, stat.st_mtime_ns] for file, stat in stats]
@@ -104,7 +103,10 @@ def prepare_prompt(folder, config, override, think):
             return chat
 
     try:
-        chat = probe(chat_template.read(folder) if override is None else override)
+        template = override
+        if template is None:
+            template = metadata.processor_template(folder, metadata.optional(folder, "config.json"), tokenizer)
+        chat = probe(chat_template.read(folder) if template is None else template)
     except chat_template.TemplateError:
         raise Refused(BAD_TEMPLATE) from None
     start = tokenizer.ids[chat.start] if chat.begins else None
@@ -130,7 +132,10 @@ def prompt_reader(folder, config, settings, prepared=None):
     meta.llm_model_type.generic_model.SetInParent()
     for token in sorted(stops):
         meta.stop_tokens.add().token_ids.ids.append(token)
-    sections = [("LlmMetadataProto", {}, meta.SerializeToString()), ("HF_Tokenizer_Zlib", {}, tokenizer.section())]
+    data = tokenizer.section()
+    if chat.thought and not chat.text_content:
+        data = thought_marks.change(chat.template, lambda: data, chat=chat)[0] or data
+    sections = [("LlmMetadataProto", {}, meta.SerializeToString()), ("HF_Tokenizer_Zlib", {}, data)]
     with small_model(folder, config, None, sections=sections) as path:
         command = [sys.executable, "-B", "-m", "fast.check_template", str(path), "tokenizer"]
         with _own_process(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -154,7 +159,15 @@ def channels(text, prompt, marks):
     return split_reply(text, prompt, marks)[:2]
 
 
-def split_reply(text, prompt, marks, content=None, prompt_marks=None):
+def split_reply(text, prompt, marks, content=None, prompt_marks=None, channels=None):
+    if channels:
+        opened = max(channels, key=lambda c: prompt.rfind(c.start))
+        pieces = []
+        for c in channels:
+            text, part, _ = split_reply(text, prompt if c == opened else "", (c.start, c.end))
+            if part:
+                pieces.append(part)
+        return text, "\n".join(pieces), False
     if not marks:
         return text, "", False
     start, end = marks
@@ -279,5 +292,5 @@ class Replies:
         text = self.engine.detokenize(words) if words else ""
         prompt_marks = self.chat.thought
         marks, content = (self.chat.reply_marks or self.chat.prompt_marks) if prompt_marks else (None, None)
-        visible, thought, unfinished = split_reply(text, self.texts[index], marks, content, prompt_marks)
+        visible, thought, unfinished = split_reply(text, self.texts[index], marks, content, prompt_marks, getattr(self.chat, "thought_channels", None))
         return {"text": visible, "thought": thought, "tokens": len(reply), "cut": cut or unfinished}

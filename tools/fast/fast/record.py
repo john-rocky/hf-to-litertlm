@@ -7,14 +7,15 @@ Names of the weights:
     embed, norm, head
     N.in_norm  N.q  N.k  N.v  N.o  N.post_norm  N.gate  N.up  N.down      for layer N, counted from 0
     N.qn  N.kn                                                            where q and k have norms of their own
-    N.q_bias  N.k_bias  N.v_bias                                          where q, k and v have biases: 32 bits, one row
+    position                                                              learned position vectors, one row for each position
+    *_bias                                                                bias of a projection or a norm, one row of 32-bit numbers
     cos  sin                                                              where the file holds tables of the rotation: 32 bits, a row a position
     N.attn_post_norm  N.ffn_post_norm                                     where a norm stands behind the attention or the feed-forward part
                       without N.post_norm                                 where attention and feed-forward part read the same norm
     N.head_gate                                                           where a gate stands behind the attention: a row for each query head
     back                                                                  a correction after the last norm, including between passes, see spread.py
 The graph writer may ask for two joined matrices: N.qkv holds the rows of q, then k, then v; N.gu the rows of gate, then up.
-In the same order N.qkv_bias holds the three biases. N.in_proj holds the rows of z, channels and dt of a Nemotron-H layer.
+N.qkv_bias and N.gu_bias hold the corresponding biases in the same order. N.in_proj holds the rows of z, channels and dt of a Nemotron-H layer.
 """
 from dataclasses import asdict, dataclass, field, fields
 from typing import Literal
@@ -42,7 +43,7 @@ class Mixture:
     experts: int                     # how many a layer has
     chosen: int                      # how many of them a token goes through
     width: int                       # numbers inside an expert
-    shares: str = "chosen"           # the weight of a chosen expert: its part of the softmax over the chosen scores | all: over all scores | sigmoid: of its own score
+    shares: str = "chosen"           # chosen or all: softmax over those scores. sigmoid: each alone. corrected: rank with bias, normalize without it
     bits: int = 8                    # of the experts' weights, 4 or 8
     block: int = 0                   # weights that share one scale, 0 = a whole row
     gate: bool = True                # False for squared ReLU on up alone
@@ -54,7 +55,8 @@ class Mixture:
     blocks: tuple = ()               # (layer, block) where a layer needs finer scales
 
     direct: bool = False  # divide selected sigmoid scores by their sum
-    share_scale: float = 1.  # factor on unnormalized selected sigmoids
+    share_scale: float = 1.  # factor on unnormalized selected probabilities
+    minimum: float = field(default=0., kw_only=True)  # floor on the sum of selected softmax probabilities
 
     def block_for(self, layer):
         return dict(self.blocks).get(layer, self.block)
@@ -65,8 +67,15 @@ class Mixture:
         return self.experts + (-self.experts % 4)
 
     def __post_init__(self):
-        if self.share_scale != 1 and (self.shares != "sigmoid" or self.total or not 0 < self.share_scale <= 3.4028234663852886e38):
-            raise ValueError("use a positive share scale only for unnormalized sigmoid shares")
+        if self.shares == "corrected":
+            if not self.bias or self.total or not self.gate or type(self.experts) is not int or self.experts % 4:
+                raise ValueError("corrected softmax needs a bias and groups of four gated experts")
+            if type(self.minimum) not in (int, float) or not 2**-126 <= self.minimum <= 3.4028234663852886e38:
+                raise ValueError("give corrected softmax a positive finite minimum")
+        elif self.minimum:
+            raise ValueError("use a minimum only with corrected softmax")
+        if self.share_scale != 1 and (self.shares not in ("sigmoid", "all") or self.total or not 0 < self.share_scale <= 3.4028234663852886e38):
+            raise ValueError("use a positive share scale only for unnormalized shares")
         if type(self.direct) is not bool or self.direct and not (self.total and self.shares == "sigmoid"):
             raise ValueError("direct normalization needs sigmoid shares and a positive total")
         if self.epsilon == 1e-6 and not (self.bias and self.gate and self.total and not self.direct):
@@ -80,12 +89,12 @@ class Mixture:
             (type(self.gate) is bool and type(self.bias) is bool, "gate and bias must be Boolean"),
             (self.epsilon in (0., 1e-20, 1e-6), "use 0, 1e-20 or 1e-6 for the router epsilon"),
             (type(self.total) in (float, int) and 0 <= self.total <= 3.4028234663852886e38, "total must be a nonnegative finite FLOAT32 number"),
-            (self.shares == "sigmoid" or not (self.bias or self.total), "a router correction or total needs sigmoid shares"),
+            (self.shares in ("sigmoid", "corrected") or not (self.bias or self.total), "use a router correction only with sigmoid or corrected softmax shares"),
             (min(self.experts, self.chosen, self.width) > 0, "experts, chosen and width must be 1 or more"),
             (self.chosen <= self.experts, "chosen must be at most the number of experts"),
             (self.inside >= 0, "the number of dense pieces must be zero or more"),
             (self.shares != "sigmoid" or self.experts % 4 == 0, "the GPU reads sigmoid expert scores in groups of four"),
-            (self.shares in ("chosen", "all", "sigmoid"), f"shares: {self.shares!r} is not one of chosen, all, sigmoid"),
+            (self.shares in ("chosen", "all", "sigmoid", "corrected"), f"unsupported shares: {self.shares!r}"),
             (self.bits in (4, 8), "expert weights must have 4 or 8 bits"),
             (self.block in (0, 32, 64, 128), "the expert block must be 0, 32, 64 or 128"),
             (not self.block or self.width % self.block == 0, "the expert block must divide the expert width"),
@@ -125,13 +134,23 @@ class Config:
     unrotated_q_scale: float = 0.0   # what q of those layers is multiplied by; 0 = q_scale, 1 = the old file's matrix holds it already
     qk_norm: str = "none"            # none | before | after the rotation, head by head | whole: in front of it, over all heads at once
     qkv_bias: bool = False           # q, k and v have a bias each (Qwen 2)
+    o_bias: bool = field(default=False, kw_only=True)
+    mlp_bias: bool = field(default=False, kw_only=True)
+    head_bias: bool = field(default=False, kw_only=True)
+    layer_norm_bias: bool = field(default=False, kw_only=True)
+    ungated: bool = field(default=False, kw_only=True)
+    parallel_mlp: bool = field(default=False, kw_only=True)  # second norm reads the layer input
+    table_norm: bool = field(default=False, kw_only=True)
+    alibi: str = field(default="", kw_only=True)  # bloom or falcon, which scales the position bias too
+    learned_positions: int = field(default=0, kw_only=True)
+    inverse_layer_scale: bool = field(default=False, kw_only=True)
     head_gates: bool = False         # one projected gate per query head, before the output matrix
     window: int = 0                  # how many tokens, its own one included, a token sees in the layers `window_layers`
     window_layers: tuple = ()        # (Olmo 3: 4,096 tokens in three layers of every four); in the others a token sees all tokens up to its own
-    activation: str = "silu"         # silu | gelu for a gate, relu2 for a one-part layer without a gate
+    activation: str = "silu"         # silu or gelu on a gate, gelu, gelu_tanh or relu2 on a single projection
     norms_behind: bool = False       # norms behind attention and feed-forward, none in front (Olmo 2 and 3)
     side_by_side: bool = False       # the feed-forward part reads the norm that the attention reads, so a layer has one norm (Cohere's Compass)
-    centered_norms: bool = False     # a norm of the hidden state takes the mean away first, as LayerNorm does; it has a gain and no bias (Cohere's Compass)
+    centered_norms: bool = False     # a norm of the hidden state takes the mean away first, as LayerNorm does
     norms_between: tuple = ()        # layers behind which the last norm stands as well (Nanbeige 4.2 runs its 22 layers twice)
     norm_groups: int = 1             # norms of the residual stream run over groups of channels (K2 Horizon)
     embed_scale: float = 1.0         # factor behind the embedding table (Granite 4.0 and 4.1; 1 when the matrix holds it already)
@@ -161,6 +180,7 @@ class Config:
     # How many pairs of a head the time, the row and the column of a picture's token may turn (mrope_section). With it a prompt brings four more numbers
     # for each token, see places.py. () = one position for each token
     places: tuple = field(default=(), kw_only=True)
+    consecutive_places: bool = field(default=False, kw_only=True)
     heads_per_layer: tuple = ()
     head_activation: str = "sigmoid"
     latent: Latent | None = None
@@ -173,6 +193,12 @@ class Config:
     def heads_at(self, i):
         return self.heads_per_layer[i] if self.heads_per_layer else self.heads
 
+    embed_norm, unit_qk, post_norm_eps, logit_cap = False, False, 0., 0.
+    layer_width = 0
+
+    def width_at(self, layer):
+        return self.head_dim
+
     conv_layers, conv_length, extra_norms, position_window = (), 0, False, False
     linear_heads, channel_gates, basis = 0, False, 0
     mamba_heads, parallel_attention = 0, False
@@ -180,6 +206,7 @@ class Config:
     mixture = None
     sinks = False
     query_rank = 0
+    channels_apart = False  # q, k and v of a linear layer are three matrices, see olmicro.py
     kv_scales: tuple = field(default=(), kw_only=True)  # (key, value) per layer, empty for other states
     kv_balance: str = field(default="", kw_only=True)   # powers of two folded into the projections
     activation_note: str | None = field(default=None, kw_only=True)
@@ -199,7 +226,7 @@ class Config:
         square = self.parts or self.blocks and self.expert_layers
         pairs = (self.turned or self.head_dim) // 2
         numbered = *self.frequency_layers, *self.unrotated, *self.norms_between, *self.vectors_between, *self.window_layers
-        own = range(self.head_dim // 2 + 1) if self.frequency_layers else (0, pairs)  # these layers may turn another part of a head than the others
+        own = range(max(self.head_dim, getattr(self, "full_width", 0)) // 2 + 1) if self.frequency_layers else (0, pairs)  # these layers may turn another part of a head than the others
         for ok, what in (
             (min(self.layers, self.hidden, self.ffn, self.vocab, self.cache) > 0, "layers, hidden, ffn, vocab and cache must be 1 or more"),
             (not self.mixture or not self.mixture.block or self.hidden % self.mixture.block == 0, "the expert block must divide hidden"),
@@ -216,9 +243,11 @@ class Config:
             (0 <= self.turned <= self.head_dim and self.turned % 2 == 0, "turned must be an even part of a head"),
             (self.input_width == 0 or self.input_width > self.hidden, "input_width is more than hidden, or 0"),
             (not self.given_rotation or not (self.tables or self.frequencies or self.turned), "a rotation that is given has no table, no frequencies and turns whole heads"),
+            (self.alibi in ("", "bloom", "falcon"), "use bloom or falcon position bias"),
             (self.window >= 0 and (self.window > 0) == (len(self.window_layers) > 0), "window and window_layers need each other"),
             (self.back in (True, False) or self.back_between and bool(self.norms_between), "back needs a known placement and a norm there"),
-            (self.activation in ("silu", "gelu") or square and self.activation == "relu2", f"activation: {self.activation!r} is not one of silu, gelu"),
+            (self.activation in ("silu", "gelu") or (self.ungated or self.layer_width) and self.activation == "gelu_tanh" or square and self.activation == "relu2",
+             f"activation: {self.activation!r} is not one of silu, gelu"),
         ):
             if not ok:
                 raise ValueError(what)
@@ -247,6 +276,9 @@ class Config:
 
     def as_dict(self):
         d = asdict(self)
+        for key in ("o_bias", "mlp_bias", "head_bias", "layer_norm_bias", "ungated", "parallel_mlp", "table_norm", "alibi", "learned_positions", "inverse_layer_scale"):
+            if not d[key]:
+                del d[key]
         if not self.token_lift:
             del d["token_lift"]
         if not self.sinks:
@@ -264,6 +296,8 @@ class Config:
         d.pop("expert_bytes", None)
         if not self.places:
             del d["places"]
+        if not self.consecutive_places:
+            del d["consecutive_places"]
         if not self.heads_per_layer:
             del d["heads_per_layer"]
         if self.head_activation == "sigmoid":
@@ -272,6 +306,8 @@ class Config:
             d.pop("mixture", None)
         else:
             d["mixture"] = {k: v for k, v in d["mixture"].items() if k not in ("inside", "square")}  # placement and scale split are choices of the graph
+            if not self.mixture.minimum:
+                del d["mixture"]["minimum"]
             if self.mixture.share_scale == 1:
                 del d["mixture"]["share_scale"]
             if not self.mixture.direct:
@@ -286,6 +322,13 @@ class Config:
 
     @classmethod
     def from_dict(cls, d):
+        if cls is Config and "depths" in d:
+            from .sage import Sage
+            return Sage.from_dict(d)
+        if cls is Config and "layer_width" in d:
+            return LayerInputs.from_dict(d)
+        if cls is Config and "post_norm_eps" in d:
+            return GlimmerConfig.from_dict(d)
         if cls is Config and "rel_clip" in d:
             from .inkling import Inkling
             return Inkling.from_dict(d)
@@ -295,13 +338,21 @@ class Config:
         if cls is Config and "query_rank" in d:
             from .bailing import Bailing
             return Bailing.from_dict(d)
+        if cls is Config and "beta_scale" in d:
+            from .olmicro import Olmicro
+            return Olmicro.from_dict(d)
         if cls is Config and "hybrid" in d:
             from .small_hybrids import Hybrid
 
             return Hybrid.from_dict(d)
         if cls is Config and "blocks" in d:
             return NemotronConfig.from_dict(d)
+        if cls is Config and "page_id" in d:
+            from .ocr_dash import Dash
+            return Dash.from_dict(d)
         if cls is Config and "expert_layers" in d:
+            if "mamba_heads" in d:
+                return ExpertMambaConfig.from_dict(d)
             if "conv_layers" in d and "linear_heads" not in d:
                 return ExpertMixedConfig.from_dict(d)
             return (ExpertLinearConfig if "linear_heads" in d else ExpertConfig).from_dict(d)
@@ -328,6 +379,45 @@ class Config:
                 mixture_class = Groups
             values["mixture"] = mixture_class(**mixture, blocks=blocks)
         return cls(**values)
+
+
+@dataclass(frozen=True, kw_only=True)
+class LayerInputs(Config):
+    """The second table gives a group of channels to each layer."""
+    layer_width: int
+    full_width: int
+    owners: tuple
+    factors: tuple
+    projection_scale: float
+    group_scale: float
+    table_scales: tuple
+    cap: float = 0.
+    extra_norms = True
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.layer_width <= 0 or self.full_width <= 0 or self.cap < 0:
+            raise ValueError("use positive group and head widths and a nonnegative cap")
+        if len(self.owners) != self.layers or len(self.factors) != self.layers:
+            raise ValueError("give one cache index and one scalar per layer")
+        if any(not 0 <= owner <= i or self.owners[owner] != owner for i, owner in enumerate(self.owners)):
+            raise ValueError("each layer needs its own cache or a cache written by an earlier layer")
+
+    def width_at(self, layer):
+        return self.full_width if layer in self.frequency_layers else self.head_dim
+
+    @property
+    def writers(self):
+        return max(self.owners) + 1
+
+
+@dataclass(frozen=True, kw_only=True)
+class GlimmerConfig(Config):
+    """Dense layers with a gain per channel on each side and no learned gain on Q or K."""
+
+    post_norm_eps: float
+    logit_cap: float
+    embed_norm = unit_qk = extra_norms = channel_gates = True
 
 
 class Matrix:
@@ -401,6 +491,9 @@ class LinearConfig(Config):
     z_gain: bool = False  # a row that multiplies the input to z alone
     linear_mean: bool = False  # q and k are normalized by the mean square and scaled afterwards
 
+    beta_scale = 1.0  # times the sigmoid that says how much of a correction counts
+    unit_eps = read_eps = 0.0  # of the norms on q and k and on what a layer reads, where they are not norm_eps
+
     def as_dict(self):
         fields = super().as_dict()
         for name in ("log_rate", "linear_mean", "z_gain", "basis"):
@@ -410,13 +503,11 @@ class LinearConfig(Config):
 
     def __post_init__(self):
         super().__post_init__()
-        from .gated_delta import VALUE_WIDTHS
-
         if self.conv_length not in (4, 5) or self.state_prefix not in ("", "l") or self.norms_behind:
             raise ValueError("linear attention needs three or four previous rows and norms in front")
         if not self.conv_layers or tuple(sorted(set(self.conv_layers))) != self.conv_layers or not set(self.conv_layers) < set(range(self.layers)):
             raise ValueError("list the linear layers once each in order and leave at least one layer for attention")
-        if min(self.linear_heads, self.linear_keys) < 1 or self.linear_heads % self.linear_keys or self.linear_value not in VALUE_WIDTHS:
+        if min(self.linear_heads, self.linear_keys) < 1 or self.linear_heads % self.linear_keys or self.linear_value not in self.value_widths:
             raise ValueError("the sizes of the linear attention heads do not fit the kernel")
         if self.gate_groups not in (("z", "b", "a"), ("z", "ba"), ("zba",)):
             raise ValueError("the gate projections must give z, b and a in that order")
@@ -425,6 +516,11 @@ class LinearConfig(Config):
     def key_width(self):
         from .gated_delta import KEY_WIDTH
         return KEY_WIDTH
+
+    @property
+    def value_widths(self):
+        from .gated_delta import VALUE_WIDTHS
+        return VALUE_WIDTHS
 
     @property
     def channels(self):
@@ -502,6 +598,11 @@ class MambaConfig(Config):
 
     def states(self, layer):
         return tuple(f"kv_cache_m{kind}_{layer}" for kind in "cr")
+
+
+@dataclass(frozen=True)
+class ExpertMambaConfig(MambaConfig, ExpertConfig):
+    """Each layer has a state update followed by a mixture of experts."""
 
 
 @dataclass(frozen=True)
@@ -585,4 +686,7 @@ def expected(role, hidden, roles, wide, ffn, vocab, qk_norm, latent=None):
         "q_bias": (1, wide),
         "k_bias": (1, short),
         "v_bias": (1, short),
+        "up_bias": (1, ffn),
+        "gate_bias": (1, ffn),
+        "head_bias": (1, vocab),
     }.get(role, (1, hidden))

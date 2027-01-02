@@ -11,6 +11,7 @@ from .given import largest_room, place_holder
 from .errors import Refused, Unusable
 from .fields import Graph as Tables, open_graph
 from .inplace import unread_scores
+from .kinds import OtherModel, can_edit
 from .lengths import proof_tokens, short_sizes
 from .line_ends import LineEnds
 from .lists import each_once
@@ -24,6 +25,7 @@ from .read_lm import read
 from .report import model_type, other_senses, weights_hash
 from .roles import RUNNING, own_axes
 from .skim import Skim
+from .stop_list import StopList
 from .weight_map import by_matrix, no_other_reader, whole_map
 
 ONE_OPERATOR = "attention.one_operator"
@@ -43,7 +45,7 @@ def kinds(model, signature="decode"):
 
 def without_precision(form):
     """Leave out the precision note and the choices already in the decoder configuration."""
-    return {place: {part: name for part, name in parts.items() if part not in ("activations", "linear_attention", "mamba", "gates", "expert_bias")} for place, parts in form.items()}
+    return {place: {part: name for part, name in parts.items() if part not in ("activations", "linear_attention", "mamba", "gates", "expert_bias", "logits")} for place, parts in form.items()}
 
 
 def inside(sentence):
@@ -80,7 +82,7 @@ def opened(where, switches=None, before_layers=None, *, for_check=False, for_dra
             return old
         progress.step("comparing the old graph with a plain decoder")
         old.proved = old.prove()
-    except (gate.Fault, Unusable, MemoryError):
+    except (gate.Fault, OtherModel, Unusable, MemoryError):
         raise
     except Refused as reason:
         if not for_check and not str(where).startswith("https://"):
@@ -97,12 +99,13 @@ def opened(where, switches=None, before_layers=None, *, for_check=False, for_dra
 class Rewrite:
     """All that is known about a file, and the graph that would take the place of the old one."""
 
+    add_cap = False
     compares_rooms = True  # shows that a graph with an open length fits every room; not where the graph only serves a trial, or gets a fixed length later
 
     def __init__(self, where, switches=(), path=None, runtime=None, anyway=False, preview=False, *, lengths=None, for_check=False, open_context=False):
         self.for_check, self.open_context = for_check, open_context
         self.preview = preview
-        self.requested_lengths, self.names_lengths = lengths, bool(lengths)
+        self.requested_lengths = lengths
         self.path, self.runtime, self.asked_for = path, runtime, list(switches)
         self.automatic_block, self.activation_form = False, precision.requested(switches, runtime)
         try:
@@ -124,6 +127,9 @@ class Rewrite:
             self.automatic_block = check_linear(decode, names)
 
         self.old = old = self._open(where, None if anyway or self.requested_lengths else switches, before_layers)
+        self.can_edit = can_edit(old.container)
+        if self.open_context and old.config.layer_width:
+            raise OtherModel("A file with per-layer embeddings keeps its room for prompt and answer.")
         if not self.requested_lengths and (anyway or not prompt_lengths.named(switches)) and chose_lengths(old.container.system):
             self.requested_lengths = old.lengths
         if self.requested_lengths:
@@ -131,6 +137,7 @@ class Rewrite:
         self.graph_notes = GraphNotes(old.model, {"CONVERSION_METADATA"})  # the others are what an exporter noted about its own graph
         progress.step("planning the new graph")
         self.lines = LineEnds(old.container)
+        self.stops = StopList(old.container, only=None, lines=self.lines)
         if self.activation_form == precision.ACCUM and precision.plain_half(old.section) and lift.already_lifted(old.model):
             raise Refused("The decoder already has its small scales raised.")
         self.kept = forms.kept_forms(old)
@@ -142,11 +149,14 @@ class Rewrite:
         self.rank_warning = old.experts.rank_warning(self.biases) if old.experts else None
         if self.rank_warning and any(s.rpartition(":")[2] == "experts.by_rank" for s in switches):
             raise Refused(f"Cannot use experts.by_rank. {self.rank_warning}")
-        if contract.opened(old.config.cache) % 4:
-            raise Refused(f"The cache has {old.config.cache} slots, and a GPU runs the attention as one operator only for a multiple of 4.")
         self.limit = half_products.LIMIT if "products.fp16" in switches else PASSING if old.passes else LIMIT
         self.proved_old = None if self.for_check else old.proved
         self.form, self.reasons, self.automatic_table = self._form(switches, path, runtime)
+        self.default_room = open_length.default_room(old.container, old.config.cache, self.form)
+        self.add_cap = self.form["decode"].get("logits") == "softcap" and not old.config.cap
+        if self.add_cap:
+            old.config = replace(old.config, cap=30.)
+            self.reasons.append("logits.softcap changes the scores and can change answers")
         needs_block = self.automatic_block or (old.config.linear_heads and not kinds(old.model)[linear.NAME])
         if needs_block and any(f.get("linear_attention") != "block" for f in self.form.values()):
             raise recurrent.ByName(WITH_BLOCK)
@@ -178,9 +188,10 @@ class Rewrite:
             self.reasons = prompt_lengths.explain(self.reasons, self.lengths)
         else:
             self.lengths = prompt_lengths.defaults(old, self.form, self.reasons, COUNTED)
+        prompt_lengths.minimum_context(self.lengths, old.room if old.config.layer_width else largest_room(old.config.cache))
         try:
             self.graph = self._write(old.config)
-            if self.compares_rooms and contract.opened(old.config.cache) != old.config.cache and not self.for_check and (self.names_lengths or not self.preview):
+            if self.compares_rooms and contract.opened(old.config.cache) != old.config.cache and not self.for_check:
                 self._stays_open()
         except ValueError as e:
             raise Refused(f"This tool has no form for the model: {e}") from None
@@ -236,6 +247,8 @@ class Rewrite:
             config, self.graph = open_length.written(config, self._write, "Leave --context open out")
         except ValueError as e:
             raise Refused(f"This tool has no form with an open length for the model: {e}") from None
+        self.default_room = open_length.default_room(old.container, config.cache, self.form)
+        prompt_lengths.minimum_context(self.lengths, self.default_room)
         # A place holder leaves room for a few tokens more than OLD had. Without the word of `model` nobody knows whether the model allows them, so they are not offered.
         known = old.container.system.get("open_room") == str(largest_room(config.cache))
         self.open_room = open_length.room(config.cache if known else length, self.lengths)
@@ -269,6 +282,8 @@ class Rewrite:
             switches = [ONE_OPERATOR, *switches]
         copied = (self.old.front or self.old.experts) and not self.requested_lengths and not prompt_lengths.named(switches)
         without = [prompt_lengths.FORM] if copied else []
+        if self.old.config.layer_width:
+            without.extend([prompt_lengths.FORM, embedder.FORM])
         if self.rank_warning:
             without.append("experts.by_rank")
         table, input_reason = None, None
@@ -308,7 +323,7 @@ class Rewrite:
     def _default_input(self):
         """Whether the token table goes into decode, the table if decode can share it with the last matrix, and a reason if the decision needs explaining."""
         old = self.old
-        if old.config.decode_input != "embeddings":
+        if old.config.layer_width or old.config.decode_input != "embeddings":
             return False, None, None
         left_out = f"{embedder.FORM} is left out"
         if self.path == "cpu":
@@ -461,6 +476,8 @@ class Rewrite:
     @property
     def stays(self):
         """Nothing is left to do: the old graphs are fast, and none is added."""
+        if not self.can_edit and (self.lines.section or self.stops.section):
+            return False
         return not self.open_context and not self.biases and self.lengths == self.old.lengths and self.is_fast and not any(m.block and m.block == m.shape[1] for m in self.old.matrices.values())
 
     def _slower_somewhere(self):
@@ -484,7 +501,8 @@ class Rewrite:
         """What costs time in the old graph, in words."""
         old, out = self.before, []
         if self.old.roles.rows.get(self.old.roles.first + "q", False) is None:
-            out.append("q, k and v come from three matrices in every attention layer")
+            where = "each layer that writes a cache" if self.old.config.layer_width else "every attention layer"
+            out.append(f"q, k and v come from three matrices in {where}")
         if self.old.roles.rows.get("0.gate", False) is None and self.form["decode"].get("feed_forward") == "joined":
             out.append("gate and up come from two")
         if old["DYNAMIC_UPDATE_SLICE"] > self.after["DYNAMIC_UPDATE_SLICE"]:
@@ -537,8 +555,8 @@ class Rewrite:
 
     @property
     def activation_note(self):
-        """What the new file asks a GPU for. The Mamba layers need 32 bits."""
-        return "fp32" if self.old.config.mamba_heads else (self.notes or self.old.section.items).get(precision.NOTE)
+        """What the new file asks a GPU for."""
+        return "fp32" if self.old.config.mamba_heads or self.old.config.alibi else (self.notes or self.old.section.items).get(precision.NOTE)
 
     def output_bytes(self):
         """The size of the new file, or a little more."""
@@ -567,6 +585,8 @@ class Rewrite:
                 raise Unusable("The token table and the last matrix differ in a full comparison, so run file on a local copy to choose the form again.")
         progress.step("writing the new file")
         parts = self.parts if self.lifts else self._parts()
+        if self.stops.section:
+            parts = self.stops.parts(parts, self.oldest_runtime)
         return write_sections(path, self.schedule.sections(parts) if self.schedule else parts, new_graph(container.system, origin))
 
     def _parts(self):
@@ -597,6 +617,7 @@ class Rewrite:
             matrices,
             sections,
             items={k: v for k, v in own.items.items() if k != "sha256"} | ({precision.NOTE: note} if (note := self.activation_note) else {})
+            | (dict(final_logit_softcapping="30") if self.add_cap else {})
             | (dict(products="fp16", backend_constraint="gpu") if self.form["decode"].get("products") == "fp16" else {}) or None,
             at=sum(s.begin < own.begin for s in kept),
             elsewhere=elsewhere,
@@ -625,6 +646,8 @@ class Rewrite:
                     parts[i] = kind, notes, plan.write
 
     def compare(self, path):
+        if self.stops.section:
+            self.stops.check(Container(path), self.oldest_runtime)
         if self.lifts or self.activation_form == precision.ACCUM:
             from .inplace import find_decoder
 
@@ -637,6 +660,10 @@ class Rewrite:
             from .check_lift import Restored
             from .check_inplace import compare_graphs
 
+            if self.old.config.layer_width:
+                from .layer_inputs import check_metadata
+
+                check_metadata(new, self.old.config, self.lengths)
             graph = open_graph(new, section)
             count = each_once(graph.places.table)
             if self.schedule:
@@ -644,13 +671,36 @@ class Rewrite:
             proof = compare_graphs(self.plain, Restored(graph).tables(), {})
             return {"same": True, "lifted": True, "lists_in_a_place_of_their_own": count} | proof
         new = read(path)
+        prompt_lengths.signatures(new.model, self.lengths)
+        if self.old.config.layer_width:
+            def groups(model, name):
+                # Follow each slice through the gate and projection to its norm. Order can exchange the factors.
+                ops = model.signature(name).graph.operators
+                slices = {o.outputs[0]: tuple(t and t.index for t in o.inputs) for o in ops if o.kind == "SLICE"}
+                gates = {o.outputs[0]: (slices[t], o.inputs[1 - i].index) for o in ops if o.kind == "MUL" and all(o.inputs)
+                         for i, t in enumerate(o.inputs) if t in slices}
+                projections = {o.outputs[0].index: gates[o.inputs[0]] for o in ops if o.kind == "FULLY_CONNECTED" and o.inputs[0] in gates}
+                norms = {o.outputs[0].index: o.inputs[0].index for o in ops if o.kind == "odml.rms_norm" and o.inputs[0].index in projections}
+                return projections, norms
+
+            for name in self.signatures:
+                if groups(new.model, name) != groups(self.new, name):
+                    raise Refused(f"The layers of {name} do not read the slices that were proved.")
+            if new.config.cap != self.old.config.cap or new.config.factors != self.old.config.factors:
+                raise Refused("The layer scalars or the soft cap changed.")
+            if any(not equal(a, b) for a, b in zip(self.old.tables, new.tables, strict=True)):
+                raise Refused("The embedding tables changed.")
         if new.config.token_lift != self.old.config.token_lift:
             raise Refused("The new decoder did not keep the proved token lookup factor.")
-        prompt_lengths.signatures(new.model, self.lengths)
-        new.model.check_constants(self.new)
+        packed, graph = new.model, None
+        if self.schedule and self.schedule.before is not None:
+            graph = open_graph(new.container, new.section)
+            self.schedule.original_order(graph)
+            packed = Model(Source(graph.tables), sections=new.model.sections)
+        packed.check_constants(self.new)
         count = each_once(new.model.table)
         if self.old.front:
-            self.old.front.compare(new.model, open_graph(new.container, new.section), self.signatures)
+            self.old.front.compare(packed, graph or open_graph(new.container, new.section), self.signatures)
         if self.old.experts:
             self.old.experts.compare(new.model, new.experts.tables, proven=self.routers, names=self.signatures)
         before, after = weights_hash(self.old.matrices | self.biases), weights_hash(new.matrices)

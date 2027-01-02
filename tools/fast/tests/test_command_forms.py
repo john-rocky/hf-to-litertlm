@@ -91,22 +91,28 @@ class Commands(Folder):
 
     def test_read_back(self):
         checkpoint(self.folder, "M")
-        write = pack.write_file
+        from fast.mamba_step import SERIES
+        from fast.old_graph import constant
+
+        write, broken = pack.write_file, []
 
         def changed(path, *args, **kwargs):
             result = write(path, *args, **kwargs)
             old = read_lm.read(path)
-            cap = next((o.inputs[1] for o in old.decode.graph.operators if o.kind == "MINIMUM"), None)
-            if cap is None:  # the one-layer model of the template check
+            graph = old.decode.graph
+            factor = next((x for o in graph.operators if o.kind == "ADD" for x in o.inputs
+                           if constant(graph, x) and x.type == "FLOAT32" and x.values().size == 1 and x.values().item() == np.float32(SERIES[0])), None)
+            if factor is None:  # the one-layer model of the template check
                 return result
-            self.assertEqual(cap.values().item(), 80)
+            broken.append(path)
             with open(path, "r+b") as file:
-                file.seek(cap.place[0])
+                file.seek(factor.place[0])
                 file.write(np.float32(3).tobytes())
             return result
 
         with patch.object(pack, "write_file", changed):
             self.assertIn("differs from the one proved", cli(*self.args, "--no-test", code=1))
+        self.assertTrue(broken)
         self.assertTrue(self.old.with_suffix(".failed.litertlm").exists())
 
         clean = self.folder / "clean.litertlm"

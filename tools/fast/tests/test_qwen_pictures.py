@@ -102,6 +102,33 @@ class Written(Folder):
                                      "<|vision_start|><|image_pad|><|vision_end|>"*len(images) + "Hello < |image_pad|>[/INST]\n[INST]assistant\n")
                     talk.send_message(message, max_output_tokens=1)
 
+    def test_minimum_cells(self):
+        from argparse import Namespace
+        from fast.minicpm_eye import budgets
+
+        args = Namespace(automatic_cells=True, picture_cells=(196,))
+        flat = self.folder / "preprocessor_config.json"
+        nested = self.folder / "processor_config.json"
+        flat.write_text(json.dumps(dict(min_pixels=223*28**2+1, patch_size=14, merge_size=2)))
+        self.assertEqual(qwen_eye.least_cells(self.folder, {}), 224)
+        self.assertEqual(budgets(args, dict(model_type="qwen2_5_vl"), self.folder), (224,))
+        for first, second in ((224, 240), (240, 224)):
+            image = IMAGE | dict(patch_size=14, min_pixels=first*28**2, size=dict(shortest_edge=second*28**2))
+            nested.write_text(json.dumps(dict(image_processor=image)))
+            cells = budgets(args, dict(model_type="qwen2_5_vl"), self.folder)
+            self.assertEqual(cells, (240,))
+            qwen_eye.processor(self.folder, 14, "qwen2_5_vl", cells)
+            with self.assertRaisesRegex(Refused, "picture-cells"):
+                qwen_eye.processor(self.folder, 14, "qwen2_5_vl", (239,))
+        nested.write_text(json.dumps(dict(image_processor=dict(size=dict(shortest_edge=225*32**2), patch_size=16))))
+        self.assertEqual(qwen_eye.least_cells(self.folder, {}), 225)
+        self.assertEqual(budgets(args, dict(model_type="qwen3_vl"), self.folder), (225,))
+        nested.write_text(json.dumps(dict(image_processor=dict(patch_size=16))))
+        self.assertEqual(qwen_eye.least_cells(self.folder, {}), 0)
+        nested.write_text("[]")
+        with self.assertRaisesRegex((Unusable, Refused), "processor_config"):
+            qwen_eye.least_cells(self.folder, {})
+
     def test_explicit_defaults(self):
         vision = VISION | dict(head_dim=16, num_attention_heads=2, attention_dropout=0, layer_norm_eps=1e-6, deepstack_visual_indexes=[1])
         small(self.folder, vision)

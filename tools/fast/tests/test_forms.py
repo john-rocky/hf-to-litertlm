@@ -252,6 +252,14 @@ class Forms(unittest.TestCase):
                 forms.choose(EIGHT, "llama", 4, runtime=runtime, ledger=self.load(FORMS))
         self.assertIn("webgpu with 0.21.0, decode: 163.8 to 201.3", forms.choose(EIGHT, "llama", 4, runtime="0.20.1", ledger=self.load(FORMS))[1][0])
 
+    def test_no_gate(self):
+        config = replace(TWO, ungated=True, activation="gelu_tanh")
+        form, reasons = forms.choose(config, "", 8)
+        for parts in form.values():
+            self.assertNotIn("feed_forward", parts)
+        self.assertFalse(any(line.startswith("feed_forward.joined:") for line in reasons))
+        self.assertIn("without a gate", " ".join(reasons))
+
     def test_gate_width(self):
         from fast import contract
         from fast.container import Source

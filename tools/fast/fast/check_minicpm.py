@@ -14,14 +14,76 @@ def windows(x, h, w):
     return x.reshape(h//2, 2, w//2, 2, -1).swapaxes(1, 2).reshape(-1, 4, x.shape[-1])
 
 
+def resample(c, weights, patches, h, w, stored, pool, lowest):
+    """One view, without padding. MultiheadAttention stores three stacked matrices."""
+    def linear(x, matrix, packed=True):
+        return times(x, (rounded(matrix, c.bits) if stored and packed else matrix).T, pool)
+
+    def normalized(x, key):
+        return norm(x, weights, "resampler.ln_" + key, 1e-6)
+
+    d = c.text
+    if c.hidden != d:
+        patches = linear(patches, weights["resampler.kv_proj.weight"])
+    values = normalized(patches, "kv")
+    queries = normalized(weights["resampler.query"].astype("f8"), "q")
+    grid = np.meshgrid(np.arange(w, dtype="f4"), np.arange(h, dtype="f4"))
+    omega = np.arange(d//4, dtype="f4") / (d/4)
+    phases = [np.einsum("hw,d->hwd", axis, 1./10000**omega) for axis in grid]
+    positions = np.concatenate([wave for p in phases for wave in (np.sin(p), np.cos(p))], -1)
+    keys = values + positions.reshape(h*w, d)
+    matrices = np.split(weights["resampler.attn.in_proj_weight"], 3)
+    biases = np.split(weights["resampler.attn.in_proj_bias"], 3)
+    heads = d//128
+    def project(x, i):
+        # The query projection is evaluated at full precision before storage.
+        y = linear(x, matrices[i], packed=i != 0) + biases[i]
+        return y.reshape(len(x), heads, -1).transpose(1, 0, 2)
+
+    q, k, v = project(queries, 0), project(keys, 1), project(values, 2)
+    scores = (q @ k.transpose(0, 2, 1)) / math.sqrt(d//heads)
+    if lowest is not None:
+        lowest.append(float(scores.min()))
+    probs = np.exp(scores - scores.max(-1, keepdims=True))
+    out = (probs / probs.sum(-1, keepdims=True)) @ v
+    out = out.transpose(1, 0, 2).reshape(len(queries), d)
+    out = product(c, weights, out, "resampler.attn.out_proj", stored, pool)
+    projection = weights["resampler.proj"]
+    return times(normalized(out, "post"), rounded(projection.T, c.bits).T if stored else projection, pool)
+
+
+def position_ids(c, h, w):
+    if c.audio:
+        row, col = np.indices((h, w))
+        return (row*c.side//h)*c.side + col*c.side//w
+
+    def stepped(n, first):
+        values = []
+        if c.v26 and first == 0:
+            step = float(np.reciprocal(np.float32(n)))
+            point = lambda i: i*step
+        else:
+            point = lambda i: i/n
+        for i in range(first, n, 8):
+            base = float(np.float32(point(i)))
+            values.extend(base + point(j) for j in range(min(8, n-i)))
+        return np.array(values, dtype="f4")
+
+    edges = stepped(c.side, 1)
+
+    def coordinates(n):
+        points = stepped(n, 0) if c.queries else (np.arange(n)/n).astype("f4")
+        return np.digitize(points, edges)
+
+    return np.add.outer(coordinates(h)*c.side, coordinates(w))
+
+
 def reference(c, weights, rgb, stored=False, pool=None, lowest=None):
     """The original numbers, or the independently rounded weights. No padded patches."""
     h, w = (n//c.unit for n in rgb.shape[:2])
     x = filtered(SimpleNamespace(patch=c.unit, hidden=c.hidden, mean=c.mean, std=c.std, bits=c.bits), weights[PATCH+".weight"], rgb, stored)
     x += weights[PATCH+".bias"]
-    row, col = np.indices((h, w))
-    ids = (row*c.side//h)*c.side + col*c.side//w
-    x += weights[TABLE][ids.ravel()]
+    x += weights[TABLE][position_ids(c, h, w).ravel()]
 
     def project(x, key):
         return product(c, weights, x, key, stored, pool)
@@ -72,6 +134,8 @@ def reference(c, weights, rgb, stored=False, pool=None, lowest=None):
             x = merge(blocks, WINDOW, "gelu_tanh", c.epsilon) + blocks.mean(1)
             h, w = h//2, w//2
     x = norm(x, weights, EYE+"post_layernorm", c.epsilon)
+    if c.queries:
+        return resample(c, weights, x, h, w, stored, pool, lowest)
     return merge(windows(x, h, w), LAST, "gelu", 1e-6)
 
 
@@ -89,22 +153,31 @@ def shrink(image, count):
 
 
 def crops(c, rgb):
-    if not c.grid:
+    if math.prod(c.grid) == 1:
         return [rgb]
     # Fit the overview to the area of one detail tile, then round to cells.
     height, width = rgb.shape[:2]
     h = math.isqrt(height**2 // math.prod(c.grid))
-    side = c.unit*c.factor
+    side = c.unit if c.queries else c.unit*c.factor
     th, tw = (side*max(1, round(n/side)) for n in (h, h*width//height))
     check((th//side, tw//side) == c.views[0], "overview size", c.name)
-    small = shrink(shrink(rgb, th).swapaxes(0, 1), tw).swapaxes(0, 1)
+    if c.v26:
+        from .check_docling import cubic
+        from .ocr_eye import _resize
+
+        if height >= 2*width:
+            small = _resize(rgb.swapaxes(0, 1), tw, th, cubic).swapaxes(0, 1)
+        else:
+            small = _resize(rgb, th, tw, cubic)
+    else:
+        small = shrink(shrink(rgb, th).swapaxes(0, 1), tw).swapaxes(0, 1)
     return [small, *(tile for row in np.split(rgb, c.grid[0]) for tile in np.split(row, c.grid[1], axis=1))]
 
 
 def expected(c, views, marks):
     """All embeddings and the three positions relative to a nonzero frame origin."""
     height, width = views[0].shape[:2]
-    if c.grid:
+    if math.prod(c.grid) > 1:
         rows, cols = c.grid
         h, w = views[1].shape[:2]
         height, width = h*rows, w*cols
@@ -140,7 +213,7 @@ def expected(c, views, marks):
 
 def check_stretch(c, encoder, height, width):
     """A smaller strip and its nearest-pixel enlargement must give the same rows."""
-    length = min(3, c.cells // 2)
+    length = max(1, min(3, c.cells // 2))
     h, w = (length, 1) if width >= height else (1, length)
     rgb = pixels(c, h, w)
     images, xy = inputs(c, rgb, h, w)
@@ -189,7 +262,7 @@ def run(c, weights, marks, pool, encoder, several=False):
             views = []
             for view in crops(c, rgb):
                 out = reference(c, weights, view, stored, pool, lowest if stored else None)
-                views.append(out.reshape(view.shape[0]//(2*c.patch), -1, c.text))
+                views.append(out.reshape(1 if c.queries else view.shape[0]//(2*c.patch), -1, c.text))
             return expected(c, views, marks)
 
         original, places, words = read(False)

@@ -45,6 +45,9 @@ class Layer:
         for s, n in self.flow.numbers_of(self.scores, ("MUL", "DIV")):
             if n != -1.0 and s.index not in inside:
                 scale *= n if s.kind == "MUL" else 1 / n
+        if self.roles.cap:
+            # The composite carries the query scale on a constant row.
+            scale *= math.prod(self.roles.fixed_norms[s.index] for s in self.scores if s.index in self.roles.fixed_norms)
         if self.passes:  # its gain, a row of equal numbers, holds the scale
             scale /= math.sqrt(self.passes)
             scale *= math.prod(n for s in self.scores if s.kind == "MUL" for n in self._equal_row(s))
@@ -166,6 +169,18 @@ class Layer:
         if not found or found[0][0].kind != "ADD":
             raise Refused("The norms of the hidden state have no epsilon under their root, as RMS norms and layer norms have it.")
         return found[0][1]
+
+    @cached_property
+    def post_norm_eps(self):
+        eps = set()
+        for part in ("attn_post_norm", "ffn_post_norm"):
+            found = self.flow.numbers_of(self._inside(self.p + part), ("ADD",))
+            if len(found) != 1:
+                raise Refused(f"Check the epsilon of {part} in layer {self.layer}.")
+            eps.add(found[0][1])
+        if len(eps) != 1 or min(eps) <= 0:
+            raise Refused(f"Use one positive epsilon for both post norms of layer {self.layer}.")
+        return eps.pop()
 
     @cached_property
     def centered(self):

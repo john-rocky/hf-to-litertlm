@@ -11,7 +11,7 @@ CLASSES = {"glm4_moe_lite": "Glm4MoeLiteForCausalLM", "deepseek_v3": "DeepseekV3
 def settings(kind):
     mistral = kind == "mistral4"
     deep = kind == "deepseek_v3"
-    c = dict(model_type=kind, architectures=[CLASSES[kind]], num_hidden_layers=4, hidden_size=64,
+    c = dict(model_type=kind, architectures=["DeepseekV2ForCausalLM" if kind == "deepseek_v2" else CLASSES[kind]], num_hidden_layers=4, hidden_size=64,
              intermediate_size=96, vocab_size=128, num_attention_heads=4, num_key_value_heads=4,
              rms_norm_eps=1e-5, max_position_embeddings=8192, rope_theta=10000., hidden_act="silu",
              q_lora_rank=None if deep else 24, kv_lora_rank=16, qk_nope_head_dim=12,
@@ -19,6 +19,11 @@ def settings(kind):
              num_experts_per_tok=3, moe_intermediate_size=32, norm_topk_prob=True, n_group=1, topk_group=1,
              routed_scaling_factor=1. if mistral else 2.446 if deep else 1.8, first_k_dense_replace=int(not mistral),
              tie_word_embeddings=False, eos_token_id=2)
+    if kind == "deepseek_v2":
+        c.update(q_lora_rank=None, scoring_func="softmax", topk_method="greedy", norm_topk_prob=False,
+                 routed_scaling_factor=1.5, n_shared_experts=2, rms_norm_eps=1e-6,
+                 rope_scaling=dict(type="yarn", factor=40., original_max_position_embeddings=4096,
+                                   mscale=.707, mscale_all_dim=.707, beta_fast=32, beta_slow=1))
     if mistral:
         c["rope_parameters"] = dict(rope_type="yarn", factor=128., original_max_position_embeddings=8192,
                                     mscale=1., mscale_all_dim=1., llama_4_scaling_beta=.1, rope_theta=10000.)
@@ -46,13 +51,13 @@ def shapes(c):
         yield a + "kv_b_proj.weight", (88, 16)
         yield a + "o_proj.weight", (64, 40)
         base = p + "mlp."
-        if i < c["first_k_dense_replace"]:
+        if i < c["first_k_dense_replace"] or i % c.get("moe_layer_freq", 1):
             branches = [("", 96)]
         else:
             yield base + "gate.weight", (12, 64)
-            if c["model_type"] != "mistral4":
+            if c["model_type"] not in ("deepseek_v2", "mistral4") and c.get("topk_method", "noaux_tc") == "noaux_tc":
                 yield base + "gate.e_score_correction_bias", (12,)
-            branches = [("shared_experts.", 32 * c["n_shared_experts"])]
+            branches = [] if c["n_shared_experts"] is None else [("shared_experts.", 32 * c["n_shared_experts"])]
             if c["model_type"] == "mistral4":
                 yield base + "experts.gate_up_proj", (12, 64, 64)
                 yield base + "experts.down_proj", (12, 64, 32)

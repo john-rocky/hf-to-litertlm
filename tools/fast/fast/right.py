@@ -3,11 +3,14 @@ import json
 import re
 from collections import Counter, defaultdict
 from fractions import Fraction
+from math import comb
+from os.path import commonprefix
 from pathlib import Path
 
 from .ask_engine import RUN_FLAGS, mode_notes
+from .ask_prompt import allowance
 from .errors import Unusable
-from .questions import ARITHMETIC, DEFAULTS, EXTRA, KINDS, SETS, SIZES, answers, kind_of
+from .questions import ARITHMETIC, DEFAULTS, EXTRA, KINDS, SETS, SHORT, SIZES, answers, kind_of
 from .recall import CHATS, NAMES, chat_of
 from .reply_fields import check_draft_fields, failed, positive, reply_line
 from .reply_numbers import begins_with_a_number, copied, copy_numbers, extract, norm, right, serial, visible
@@ -44,8 +47,13 @@ BROKEN_WORDS = "A broken reply means a runtime error, an empty reply or an 80-ch
 
 def grade(row):
     text = row["text"]
-    if failed(row):
+    if failed(row) or row["set"] == "long" and not _complete(row):
         good, said = False, None
+    elif row["set"] == "long":
+        from .repetition import reason
+
+        said = reason(visible(text), row["cut"])
+        good = said is None
     elif row["set"] in CHATS:
         from .facts_rule import is_right
 
@@ -70,7 +78,7 @@ def regrade(rows):
     return changed
 
 
-def load(path):
+def load(path, *, allow_stop=False):
     """Check the run against the question sets and grade its replies again."""
     try:
         with open(path, encoding="utf-8") as stream:
@@ -96,23 +104,76 @@ def load(path):
         if (not isinstance(digests, dict) or set(digests) != set(names)
                 or not all(isinstance(d, str) and re.fullmatch("[0-9a-f]{64}", d) for d in digests.values())):
             raise Unusable(f"Run ask again to record the question digest of each set in {path}.")
-    if rows and isinstance(rows[-1], dict) and "stopped" in rows[-1]:
+    stop = rows[-1] if rows and isinstance(rows[-1], dict) and "stopped" in rows[-1] else None
+    if stop and not allow_stop:
         raise Unusable(f"{path} ends after {rows[-1]['stopped']} questions, because ask --against saw that the file had lost. Ask again without --against to compare.")
-    if len(rows) < 2 or rows[-1] != {"asked": len(rows) - 1} or not all(reply_line(row) and row["set"] in names for row in rows[:-1]):
+    if (len(rows) < 2 or not stop and rows[-1] != {"asked": len(rows) - 1}
+            or not all(reply_line(row) and row["set"] in names for row in rows[:-1])):
         raise Unusable(f"Use a complete run of ask because {path} has missing or invalid records.")
     rows = rows[:-1]
     expected = {(name, f"{name}-{n}"): answer for name in names
                 for n, answer in enumerate(answers(name, about["first"]), 1)}
+    if stop:
+        from .stop_early import order
+
+        plan = [dict(set=name, id=key) for name, key in expected]
+        ids = [r["id"] for r in rows]
+        if (set(stop) != {"stopped", "of", "why"} or not positive(stop["stopped"]) or not positive(stop["of"])
+                or not isinstance(stop["why"], str) or not stop["why"].strip()
+                or not (stop["stopped"] == len(rows) < len(plan) == stop["of"])
+                or ids != [plan[i]["id"] for i in order(plan)[:len(rows)]]):
+            raise Unusable(f"Check the saved replies and stopping point in {path}.")
+    if allow_stop:
+        about["stop"] = stop
     for row in rows:
         answer = expected.pop((row["set"], row["id"]), None)
         if row["answer"] != answer or row.get("kind") not in (None, kind_of({"set": row["set"], "id": row["id"]})):
             raise Unusable(f"Check the id, kind and expected answer of {row['id']} in {path}.")
-    if expected:
+    if expected and not stop:
         raise Unusable(f"Run ask again because {path} lacks {next(iter(expected))[1]}.")
     about["regraded"] = regrade(rows)
     about["starts"] = max(row.get("starts", 1) for row in rows)
     about["end_day"] = rows[-1].get("end_day", about["day"])
     return about, rows
+
+
+def repeat_p(new, old):
+    """Chance of at least this many repeats on NEW among the questions where just one repeats."""
+    n = new + old
+    return sum(comb(n, i) for i in range(old + 1)) / 2**n
+
+
+def long_counts(rows):
+    replies = [r for r in rows if _complete(r)]
+    return dict(repeated=sum(bool(r["said"]) for r in replies), ended=sum(not r["cut"] for r in replies),
+                limit=sum(r["cut"] and r["tokens"] >= r.get("limit", 0) for r in replies))
+
+
+def long_score(matches):
+    old, new = zip(*matches)
+    pairs = [(a, b) for a, b in matches if _complete(a) and _complete(b)]
+    gaps = [bool(b["said"]) - bool(a["said"]) for a, b in pairs]
+    before, after = gaps.count(-1), gaps.count(1)
+    p = repeat_p(after, before)
+    found = dict(questions=len(matches), only_reference_repeated=before, only_new_repeated=after, p=p, rules=[],
+                 errors={"REFERENCE": len(old) - sum(map(_complete, old)), "NEW": len(new) - sum(map(_complete, new))})
+    for side, rows in (("reference", old), ("new", new)):
+        found.update({f"{side}_{k}": v for k, v in long_counts(rows).items()})
+    if not pairs:
+        found.update(word="VOID", why="No long question got a reply from both files.",
+                     silent=[role for role, count in found["errors"].items() if count == len(matches)])
+    elif after > before and p < CHANCE:
+        found.update(word="BELOW", why=f"NEW repeated itself on more long replies (only NEW {after}, only reference {before}, one-sided p {p:.6g}).")
+    else:
+        found["word"] = "CLEAR" if len(pairs) == SIZES["long"] else "OPEN"
+    return found
+
+
+def long_line(score):
+    return ("long      asked {questions}, repeated {reference_repeated} and {new_repeated}, "
+            "only reference {only_reference_repeated}, only new {only_new_repeated}, one-sided p {p:.6g}\n"
+            "          ended {reference_ended} and {new_ended}, hit the limit {reference_limit} and {new_limit}, "
+            "missing {errors[REFERENCE]} and {errors[NEW]}   {word}").format(**score)
 
 
 def tally(reference, new):
@@ -143,13 +204,34 @@ def tally_both(pairs):
             "information_only": True, "below": False, "rules": []}
 
 
+def template_notes(old, new):
+    a, b = old.get("template_prompts"), new.get("template_prompts")
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return
+    for name, before in a.items():
+        if not name.isprintable() or name not in b or before == b[name]:
+            continue
+        after = b[name]
+        if name.startswith("second turn,") and (before, after) == (a.get("second turn"), b.get("second turn")):
+            continue
+        if before is None or after is None:
+            difference = ("REFERENCE" if before is None else "NEW") + " refused it"
+        elif isinstance(before, str) and isinstance(after, str):
+            i = len(commonprefix([before, after]))
+            difference = f"character {i + 1}, REFERENCE {before[i:i+24]!r}, NEW {after[i:i+24]!r}"
+        else:
+            continue
+        yield (f"Prompt for the {name} differs ({difference}). This does not say which is right. "
+               "Check both against the authors' published template.")
+
+
 def run_notes(heads, prompts):
     old, new = heads
     if old["sha256"] and old["sha256"] == new["sha256"]:
         yield "The two runs have the same model digest."
     templates = [h["template"] or h.get("embedded_template") for h in heads]
     if not prompts and templates[0] != templates[1]:
-        yield "Template digests differ or one is missing, though the rendered prompts agree."
+        yield "Template digests differ or one is missing, though the prompts for the questions agree."
     if old["floats"] != new["floats"]:
         yield f"Precision differs ({old['floats']} and {new['floats']})."
     if any(h["backend"] == "gpu" and (not isinstance(h["gpu"], dict) or not h["gpu"].get("name")) for h in heads):
@@ -173,8 +255,6 @@ def turns(row):
 
 
 def limits(pairs, heads, fields, notes):
-    from .ask_prompt import allowance
-
     unknown, different = False, []
     for a, b in (turn for x, y in pairs for turn in zip(turns(x), turns(y))):
         known = "limit" in a and "limit" in b
@@ -194,9 +274,9 @@ def limits(pairs, heads, fields, notes):
         notes.append(f"Reply limits differed on {len(different)} questions without reaching the smaller limit, first at {different[0]}.")
 
 
-def rules(found, bound, enough, most_lost=None):
+def rules(found, bound, enough, most_lost=None, cut=CUT):
     n = found["questions"]
-    for key, limit in (("right", bound), ("cut", CUT), ("broken", BROKEN)):
+    for key, limit in (("right", bound), ("cut", cut), ("broken", BROKEN)):
         change = found[f"new_{key}"] - found[f"reference_{key}"]
         loss = -change if key == "right" else change
         if loss <= 0:
@@ -223,14 +303,21 @@ def _check(reference, new, details):
     elif all(h["backend"] == "gpu" for h in heads):
         ways.remove("threads")
     skip_copies = False
-    if all("set_sha256" in h for h in heads):
-        different = {name for name in old_about["sets"] if old_about["set_sha256"][name] != new_about["set_sha256"].get(name)}
-        same_sets = set(old_about["sets"]) == set(new_about["sets"])
+    short = {frozenset(h["sets"]) for h in heads} == {frozenset(SHORT), frozenset(DEFAULTS)}
+    if short:
+        old_rows, new_rows = ([r for r in rows if r["set"] != "long"] for rows in (old_rows, new_rows))
+    by_set = all("set_sha256" in h for h in heads)
+    if by_set:
+        names = SHORT if short else old_about["sets"]
+        different = {name for name in names if old_about["set_sha256"][name] != new_about["set_sha256"].get(name)}
+        same_sets = short or set(old_about["sets"]) == set(new_about["sets"])
         if same_sets and (different == {"copies"} or not different and old_about["sets"] != new_about["sets"]):
             ways.remove("questions_sha256")
             skip_copies = bool(different)
         elif different and "questions_sha256" in ways:
             ways.append("set_sha256")
+    elif short:
+        ways.remove("questions_sha256")
     fields = [k for k in ways if old_about.get(k) != new_about.get(k)]
     if {(r["id"], r["set"], r["answer"]) for r in old_rows} != {(r["id"], r["set"], r["answer"]) for r in new_rows}:
         fields.append("question ids, sets or answers")
@@ -242,6 +329,8 @@ def _check(reference, new, details):
     tokens = [(a, b) for a, b in paired if a["prompt_sha256"] == b["prompt_sha256"] and a["prompt_tokens"] != b["prompt_tokens"]]
     notes = details["look_at"]
     if prompts:
+        if short and not by_set:
+            fields.append("prompts without per-set question digests")
         a, b = prompts[0]
         count = "1 question" if len(prompts) == 1 else f"{len(prompts)} questions"
         notes.append(f"Check the template (--template FILE), dates and formatting because the models read different text for {count}, "
@@ -271,7 +360,7 @@ def _mismatch(first, pair):
                 return f"Check the {role} files. Use the same original repository and revision"
         elif not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest) or digest != base["sha256"]:
             return f"Check the {role} files. Their sha256 values differ or are invalid"
-        settings = (*HOW, "floats", "think", "tokens", "template", "embedded_template", "dated", *RUN_FLAGS)
+        settings = (*HOW, "floats", "think", "template", "embedded_template", "dated", *RUN_FLAGS)
         if head["dated"]:
             settings += ("day",)
         for key in settings:
@@ -284,9 +373,15 @@ def _mismatch(first, pair):
 def _complete(row):
     if failed(row):
         return False
-    if row["cut"]:
+    if row["set"] != "long" and row["cut"]:
         return row["set"] == "copies" and serial(row["text"]) is not None
     return bool(visible(row["text"]).strip())
+
+
+def no_reply(row):
+    """A failed run, or no visible text. A short reply cut by the limit is a wrong answer instead: a model can think too long."""
+    thinks = row["set"] != "long" and row["cut"] and (row.get("tokens") or 0) >= row.get("limit", 0)
+    return failed(row) or not visible(row["text"]).strip() and not thinks
 
 
 def holm(scores):
@@ -327,7 +422,15 @@ def _score(name, matches, most_lost, notes):
     enough = COPY_ENOUGH if name == "copies" else ENOUGH
     lost, won = found["only_reference_right"], found["only_new_right"]
     found.update(points=100 * (won - lost) / n, interval95=interval(n, won, lost))
-    found["rules"] = list(rules(found, bound, enough, most_lost))
+    # Of 57 copies one reply is more than 1%, and one or two more that do not end come by chance.
+    found["rules"] = list(rules(found, bound, enough, most_lost, COPY_LOSS if name == "copies" else CUT))
+    limited = found["reference_cut"]
+    if name == "copies" and 100 * limited > COPY_LOSS * n:
+        # A model that thinks in words first needs more tokens than a copy gets, so a longer thought says nothing about the file.
+        kept = [rule for rule in found["rules"] if not rule.startswith("cut ")]
+        if kept != found["rules"]:
+            notes.append(f"copies: {limited} of {n} replies of REFERENCE reached the limit too, so the count of cut replies is not judged.")
+        found["rules"] = kept
     if name in ARITHMETIC or name in CHATS:
         notes.extend(f"{name}, {rule}" for rule in found["rules"] if not rule.startswith("right "))
         found["rules"] = [rule for rule in found["rules"] if rule.startswith("right ")]
@@ -341,16 +444,35 @@ def _score(name, matches, most_lost, notes):
         if 100 * count > n:
             notes.append(f"{name} had runtime errors on {count} of {n} questions for {role}.")
     counts = Counter(r["set"] for r in old)
-    missing = []
+    reference_error = None
+    missing, silent = [], []
     for role, rows in (("REFERENCE", old), ("NEW", now)):
+        if len(counts) > 1:
+            failures = Counter(r["set"] for r in rows if failed(r))
+            for source, count in failures.items():
+                if 100 * count > counts[source]:
+                    reason = f"runtime errors on {count} of {counts[source]} questions in {source}"
+                    if role == "REFERENCE":
+                        reference_error = f"REFERENCE had {reason}."
+                    else:
+                        found["rules"].append(f"failed replies ({reason})")
         answered = {r["set"] for r in rows if _complete(r)}
-        missing.extend(f"{role} in {source}" for source in counts if source not in answered)
+        if left := [source for source in counts if source not in answered]:
+            silent.append(role)
+            missing.extend(f"{role} in {source}" for source in left)
+        if gone := sum(map(no_reply, rows)):
+            found.setdefault("missing", {})[role] = gone
+    if silent:
+        found["silent"] = silent
     if n in errors.values():
         word = "VOID"
         found["why"] = "No successful decodes on " + " and ".join(role for role, count in errors.items() if count == n)
     elif missing:
         word = "VOID"
         found["why"] = "No complete visible answers from " + " and ".join(missing) + ". Check the replies and ask again with enough tokens."
+    elif reference_error:
+        word = "VOID"
+        found["why"] = reference_error
     elif found["rules"]:
         word = "BELOW"
     elif name == "facts":
@@ -389,6 +511,8 @@ NO_COPIES = ("The other sets show no loss. For a verdict, give the new file the 
 def _next(names, calculations, sets, details):
     """Finish any prefixes before asking for a second batch."""
     needed = set(details["asked_first"]) - {"facts"}
+    if sets.get("long", {}).get("word") == "OPEN":
+        needed.add("long")
     if "names2" in names and "names" not in names:
         needed.add("names")
     if calculations and (not {"sums", "only"} <= calculations or needed.intersection(("sums", "only"))):
@@ -417,12 +541,15 @@ def _next(names, calculations, sets, details):
     return f"Ask both models with --sets {','.join(extra)}. Then run compare REFERENCE NEW REFERENCE2 NEW2."
 
 
-def verdict(reference, new, most_lost=None, *, more=()):
+def verdict(reference, new, most_lost=None, *, more=(), examples=None):
     pairs = ((reference, new), *more)
-    names = [name for old, _ in pairs for name in old[0]["sets"]]
+    names = [name for old, now in pairs for name in old[0]["sets"] if name in now[0]["sets"]]
     details = {"prompt_differences": 0, "prompt_token_differences": 0, "look_at": [], "asked_first": {},
                "not_asked": [name for name in DEFAULTS if name not in names], "word": "VOID", "sets": {}}
     notes, sets = details["look_at"], details["sets"]
+    notes.extend(dict.fromkeys(note for old, now in pairs for note in template_notes(old[0], now[0])))
+    if set(SHORT) <= set(names) and "long" not in names:
+        notes.append("long was not compared. CLEAR applies only to the sets compared.")
     paired = []
     for i, pair in enumerate(pairs):
         fields, rows = _check(*pair, details)
@@ -439,8 +566,20 @@ def verdict(reference, new, most_lost=None, *, more=()):
         base = name.removesuffix("2")
         groups[base if base in names else name].append(name)
 
+    # One --tokens setting must give the same allowances, including the cap on long replies.
+    if len(pairs) > 1:
+        for role, runs in zip(("REFERENCE", "NEW"), zip(*pairs)):
+            possible = {None} | {head["tokens"] for head, _ in runs}
+            for head, _ in runs:
+                for name in head["sets"]:
+                    row = {"set": name}
+                    cap = allowance(row, head["tokens"])
+                    possible = {n for n in possible if allowance(row, n) == cap}
+            if not possible:
+                return details | {"why": f"Ask again with the same tokens setting for {role}"}
+
     # One --first must explain every prefix, including sets shorter than the limit.
-    counts = Counter(row["set"] for (_, rows), _ in pairs for row in rows)
+    counts = Counter(row["set"] for (_, rows), (head, _) in pairs for row in rows if row["set"] in head["sets"])
     limit = max(counts.values(), default=0)
     if any(count != min(limit, SIZES[name]) for name, count in counts.items()):
         return details | {"why": "The question counts differ. Ask again with the same --first setting for all sets."}
@@ -450,7 +589,9 @@ def verdict(reference, new, most_lost=None, *, more=()):
         if not matches:
             sets[name] = {"word": "VOID", "why": "Copy questions differ. Check the tokenizers and context lengths."}
             continue
-        sets[name] = _score(name, matches, most_lost, notes)
+        if examples is not None:
+            examples[name] = matches
+        sets[name] = long_score(matches) if name == "long" else _score(name, matches, most_lost, notes)
     judged = [s["word"] for s in sets.values() if "questions" in s]
     details["word"] = min(judged, default="VOID", key=("VOID", "BELOW", "OPEN", "CLEAR").index)
     left_out = len(judged) < len(sets)
@@ -489,12 +630,18 @@ def show_example(row):
           f"reference: {beginning(row['reference'])}, new: {beginning(row['new'])}")
 
 
-def _show(old, new, name, limit):
+def _show(matches, name, limit):
     for good, wrong in ((True, False), (False, True)):
         shown = 0
-        for a in old:
-            if a["set"] in (name, name + "2") and a["right"] == good and (b := new[a["id"]])["right"] == wrong:
-                show_example(example(a, b))
+        for a, b in matches:
+            if a["right"] == good and b["right"] == wrong:
+                if name == "long":
+                    if not _complete(a) or not _complete(b):
+                        continue
+                    side, row = ("new", b) if good else ("reference", a)
+                    print(f"          only {side}, {row['id']}, {row['said']}")
+                else:
+                    show_example(example(a, b))
                 shown += 1
                 if shown == limit:
                     break
@@ -509,7 +656,8 @@ def compare(paths, out=None, show=None, most_lost=None):
         raise Unusable("Give compare two different files of replies.")
     pairs = sorted(zip(runs[::2], runs[1::2]), key=lambda pair: min(map(SETS.index, pair[0][0]["sets"])))
     reference, new = pairs[0]
-    found = verdict(reference, new, most_lost, more=pairs[1:])
+    examples = {} if show else None
+    found = verdict(reference, new, most_lost, more=pairs[1:], examples=examples)
     if len(pairs) > 1:
         found["pairs"] = [{"reference": a[0], "new": b[0]} for a, b in pairs]
     code = EXIT[found["word"]]
@@ -517,7 +665,7 @@ def compare(paths, out=None, show=None, most_lost=None):
         from .coverage import saved_replies
         found["coverage"] = saved_replies(found, reference[0], new[0], [])
     if out:
-        bounds = {"loss": LOSS, "copy_loss": COPY_LOSS, "cut": CUT, "broken": BROKEN,
+        bounds = {"loss": LOSS, "copy_loss": COPY_LOSS, "cut": CUT, "copy_cut": COPY_LOSS, "broken": BROKEN,
                   "by_chance": CHANCE, "enough": ENOUGH, "copy_enough": COPY_ENOUGH,
                   "sums_rule": ("BELOW for a loss with two-sided sign p < by_chance. CLEAR requires full sets, "
                                 "both initial wordings and each paired 95% lower end above -sums_points."),
@@ -543,20 +691,27 @@ def compare(paths, out=None, show=None, most_lost=None):
         print(*found["coverage"]["lines"], sep="\n")
         print(f"VOID      {found['why']}.")
         return code
-    print(BROKEN_WORDS)
+    if found["sets"].keys() != {"long"}:
+        print(BROKEN_WORDS)
     if any(name in ARITHMETIC for name in found["sets"]):
         print("p tests paired signs, two-sided. Both wordings together use one sign per calculation. "
               "Cut and broken have separate tests. The kinds are descriptive.")
-    else:
+    elif "long" not in found["sets"]:
         print("p tests paired signs, two-sided.")
+    if "long" in found["sets"]:
+        print("Long tests only for more repeated replies in NEW, one-sided. Other tests are two-sided.")
     if any(name in NAMES for name in found["sets"]):
         print("Names tests each frame with Holm's correction. One significant loss gives BELOW.")
-    if show:
-        old_rows = [r for old, new in pairs for r in old[1]]
-        by_id = {r["id"]: r for old, new in pairs for r in new[1]}
     for name, s in found["sets"].items():
         if "questions" not in s:
             print(f"{name:<9} VOID. {s['why']}")
+            continue
+        if name == "long":
+            print(long_line(s))
+            if "why" in s:
+                print("          " + s["why"])
+            if show:
+                _show(examples[name], name, show)
             continue
         print(_pair_words(name, s))
         print(f"          cut       {s['reference_cut']} and {s['new_cut']}, "
@@ -586,7 +741,7 @@ def compare(paths, out=None, show=None, most_lost=None):
                 print(f"          {_pair_words(frame, score)}, Holm p {score['holm_p']:.6g}")
                 show_example(score["example"])
         if show and name not in NAMES:
-            _show(old_rows, by_id, name, show)
+            _show(examples[name], name, show)
     if "both" in found:
         both = found["both"]
         print("both      right {reference_right} and {new_right} out of {questions} answers, "

@@ -28,7 +28,7 @@ from contextlib import nullcontext
 from pathlib import Path
 
 from . import cpu_budget, awake, chat_template, check_checkpoint, check_memory, metadata, progress, spread
-from .check import run_lines
+from .check import _worker, run_lines
 from .check_advice import advised
 from .check_agreement import compare_agreement
 from .check_file import KIND, File, Line, Refused
@@ -44,7 +44,7 @@ from .errors import Unusable
 from .thought_rewind import outcome
 
 
-def checks(path, chat, original, threads, by_text=False, author=None, *, no_sums=False, tuned=False, expected=None, file=None, options=(), prior=None, sums_first=False):
+def checks(path, chat, original, threads, by_text=False, author=None, *, no_sums=False, tuned=False, expected=None, file=None, options=(), prior=None, sums_first=False, example=None):
     """Yields (name, Line). `original` is the read_hf.Original that the file was made from. `by_text`: see check_rounding.py. `author`: the author's own
     model, where `original` has its hidden state spread. `sums_first`: a file that loses the short sums is not looked at any further."""
     from . import tiles
@@ -60,11 +60,11 @@ def checks(path, chat, original, threads, by_text=False, author=None, *, no_sums
         if chat is None:
             # Use the template in the file, which may have been supplied with --template.
             tokenizer = metadata.Tokenizer(original.folder, original.config.vocab)
-            chat = file_chat(file, tokenizer.special, original.config.vocab)
+            chat = file_chat(file, tokenizer.special, original.config.vocab, example=example)
             del tokenizer
         if sums_first and not no_sums:
             file = file or File(path)
-            plain = not getattr(original.config, "hybrid", None) and not getattr(original.config, "inkling", False) and not file.kv_scales
+            plain = not getattr(original.config, "hybrid", None) and not getattr(original.config, "inkling", False) and not getattr(original.config, "sage", False) and not file.kv_scales
             if plain and four_bits(file) and not file.half_products and not file.only_on_a_gpu and not check_memory.shortage(file):
                 progress.step("the check sums, before the others", progress.BY_SIZE)
                 for name, line in readings(path, original, Products(file, original), threads, False, True, tuned=tuned):
@@ -78,16 +78,21 @@ def checks(path, chat, original, threads, by_text=False, author=None, *, no_sums
             yield name, advised(name, line, model=True, options=options)
 
 
-def stored_chat(content, special, round_trip=None):
+def stored_chat(content, special, round_trip=None, *, one_question=False, example=None):
     """Probe complete turns without the history wrapper. Keep the wrapper for prompt checks."""
     from .reply_channels import decoded_marks, stored_prompt_end
 
     template = content.jinja_prompt_template
-    chat = chat_template.complete_turns(template, special)
+    from . import ocr
+    if ocr.ONE_PAGE in template and template == ocr.page_template():
+        return ocr.page_chat(special)
+    if one_question:
+        return chat_template.Chat(template, special, one_question=True, example=example)
+    chat = chat_template.complete_turns(template, special, example=example)
     if not chat.text_content:
         if content.HasField("text_content_config"):
             raise Refused("The stored template does not identify its named reply headers.")
-        chat = chat_template.Chat(template, special) if chat.author != template else chat
+        chat = chat_template.Chat(template, special, example=example) if chat.author != template else chat
         if start := stored_prompt_end(content):
             chat.prompt_end, chat.template = start, template
             if not chat.thought:
@@ -120,7 +125,7 @@ def stored_chat(content, special, round_trip=None):
     return chat
 
 
-def file_chat(file, special, vocab):
+def file_chat(file, special, vocab, *, example=None):
     from .check_template import reply_texts
 
     def section(kind):
@@ -138,26 +143,42 @@ def file_chat(file, special, vocab):
     data = section(KIND.LlmMetadataProto)
     if data is None:
         raise Refused("The file has no metadata with its chat template.")
-    return stored_chat(metadata.LlmMetadata.FromString(data), special, round_trip)
+    one_question = "--one-question" in str(file.model_command).split()
+    return stored_chat(metadata.LlmMetadata.FromString(data), special, round_trip, one_question=one_question, example=example)
 
 
-def checkpoint_lines(folder, file, gpu, threads, *, no_gpu=False, no_sums=False, tuned=False):
+def checkpoint_lines(folder, file, gpu, threads, *, no_gpu=False, no_sums=False, tuned=False, example=None):
     """Run the same checks as the model command, using an original checkpoint on disk."""
+
+    from .origin import input_digest
+    from .template_render import read_example
+
+    command = str(file.model_command)
+    if "--example" in command.split():
+        if example is None or f"--example FILE (sha256 {input_digest(example)})" not in command:
+            raise Unusable("Give --example FILE with the same message file used to write this model.")
+    example_path, example = example, read_example(example)
+    retry_path = None if tuned else file.path  # tune installs its file only after the checks pass
+
+    def stopped(space, what, gpu):
+        line = check_memory.stopped(space, folder, retry_path, what, gpu=gpu)
+        return check_memory.with_example(line, example_path) if retry_path is not None else line
 
     tuned = tuned or file.tuned
     original, author = check_checkpoint.original(folder, file.decoder.slots(), file.passes), None
     if file.spread:
         original, author = spread.turned(original)[0], original
-    for name, line in ends_told(checks(file.path, None, original, threads, file.rounding == "text", author, no_sums=no_sums, tuned=tuned, file=file)):
+    lines = checks(file.path, None, original, threads, file.rounding == "text", author, no_sums=no_sums, tuned=tuned, file=file, example=example)
+    for name, line in ends_told(lines):
         if "runtime_bytes" in line.details:
             what = "hybrid agreement or answers" if name == "agreement" else "answers"
             if not no_gpu:
                 what += " or the GPU check"
-            yield name, check_memory.stopped(line.details, folder, file.path, what, gpu=gpu or file.only_on_a_gpu)
+            yield name, stopped(line.details, what, gpu or file.only_on_a_gpu)
             return
         yield name, line
     if not no_gpu and (space := check_memory.shortage(file)):
-        yield "opens", check_memory.stopped(space, folder, file.path, "the GPU check", gpu=True)
+        yield "opens", stopped(space, "the GPU check", True)
         return
     line = opens_alone(file.path, no_gpu, asked=gpu)
     yield "opens", line
@@ -165,12 +186,13 @@ def checkpoint_lines(folder, file, gpu, threads, *, no_gpu=False, no_sums=False,
         return
     if file.rounding == "text":
         yield "replies", compare_replies(file.path, original, threads)
-    yield "answers", judge_answers(file.path, threads, "gpu")
+    yield "answers", judge_answers(file.path, threads, "gpu", example=example)
 
 
 def _lines(path, chat, original, threads, by_text, no_sums=True, tuned=False, expected=None, file=None, prior=None):
     from .check_half import cpu_path, for_cpu
 
+    probe = {"example": chat.example} if getattr(chat, "example", None) else {}
     folder = original.folder
     try:
         progress.step("the check weights")
@@ -190,9 +212,9 @@ def _lines(path, chat, original, threads, by_text, no_sums=True, tuned=False, ex
                 if not kernels.passed:
                     return
             yield from _read(path, chat, original, threads, False, file, False, expected=expected)
-            yield "answers", judge_answers(path, threads)
+            yield "answers", judge_answers(path, threads, **probe)
             return
-        if getattr(original.config, "hybrid", None):
+        if getattr(original.config, "hybrid", None) or getattr(original.config, "sage", False):
             from .hybrid_proof import check
 
             for name, line in check(path, original, threads):
@@ -204,7 +226,7 @@ def _lines(path, chat, original, threads, by_text, no_sums=True, tuned=False, ex
             if space:
                 yield "agreement", check_memory.stopped(space, folder, path, "hybrid agreement or answers")
             else:
-                yield "answers", judge_answers(path, threads)
+                yield "answers", judge_answers(path, threads, **probe)
             return
         weights = compare_with_original(file, folder, threads, by_text)
         yield "weights", weights
@@ -241,7 +263,7 @@ def _lines(path, chat, original, threads, by_text, no_sums=True, tuned=False, ex
                 yield "answers", check_memory.stopped(space, folder, path, "answers", gpu=file.only_on_a_gpu)
                 return
             progress.step("the check answers: the released runtime answers on this CPU", progress.BY_SIZE)
-            line = judge_answers(cpu, threads)
+            line = judge_answers(cpu, threads, **probe)
             if file.half_products:
                 line = line._replace(details=line.details | {"half_copies": ["new"]})
             yield "answers", line
@@ -274,12 +296,12 @@ def _reading(path, chat, original, threads, by_text, file, sums, tuned, kimi, to
     from .check_product_range import Ranges
 
     if chat.text_content and chat.template != chat.author:
-        file_chat(File(path), chat.special, original.config.vocab)
+        file_chat(File(path), chat.special, original.config.vocab, example=chat.example)
     again, cases = chat.read_again(), list(chat.cases())
     if not cases:
         raise Refused("The chat template cannot write any of the test prompts.")
-    yield "prompts", compare_prompts(tokenizer, cases, again, chat.thought, chat.excluded(again))
-    if plain_file and getattr(original.config, "hybrid", None):
+    yield "prompts", compare_prompts(tokenizer, cases, again, chat.thought, chat.excluded(again), one_question=chat.one_question)
+    if plain_file and (getattr(original.config, "hybrid", None) or getattr(original.config, "sage", False)):
         return  # the hybrid reference expands all matrices at once
     if file.kv_scales:
         from .check_cache import balanced
@@ -342,9 +364,9 @@ def range_lines(line):
         yield "look at", Line(True, warning)
 
 
-def compare_prompts(path, cases, again=(), marks=None, excluded=()):
+def compare_prompts(path, cases, again=(), marks=None, excluded=(), *, one_question=False):
     try:
-        written, error = written_prompts(path, cases, again, marks)
+        written, error = written_prompts(path, cases, again, marks, one_question=one_question)
     except NotFinished as why:
         return not_finished(str(why), why.again)
     if error:
@@ -362,41 +384,67 @@ def compare_prompts(path, cases, again=(), marks=None, excluded=()):
     text = f"the released runtime matched {fits} of {len(cases)} normalized prompts"
     if fits < len(cases):
         text += f". Skipped {len(cases) - fits} for lack of room"
-    text += ". The second question with default settings " + ("fit" if second_question else "had no room")
+    if one_question:
+        details["one_question"] = second_question == "refused"
+        details["second_question_fits"] = None
+        if not details["one_question"]:
+            return Line(False, "the file did not refuse a second user message with the one-question limit", details)
+        text += ". The file refused a second user message"
+    elif second_question == "one page":
+        text += ". The template requires one picture and one question"
+    elif second_question is not None:
+        text += ". The second question with default settings " + ("fit" if second_question else "had no room")
     if rewind := outcome(stop, again, excluded, skips[0] if skips else []):
         text += ". " + rewind
     return Line(stop is None, text, details)
 
 
-def judge_answers(path, threads, backend="cpu"):
+def judge_answers(path, threads, backend="cpu", *, example=None):
+    from .answer_tasks import EXAMPLE
     from .check_answers import _place, answers, visible_tokens
     from .prompt_graphs import not_reached, too_slow
 
     try:
-        found, missing, too_long, slow, adapter = answers(path, backend, threads)
+        found, missing, too_long, slow, adapter = answers(path, backend, threads, **({"example": example} if example else {}))
     except NotFinished as why:
         return not_finished(str(why), why.again)
     except Unusable as error:
         return Line(False, str(error))
+    reply = next(((text, present) for task, text, present in found if task == EXAMPLE), None)
+    found = [entry for entry in found if entry[0] != EXAMPLE]
     details = {"tasks": [{"task": task, "new": text, "right": right} for task, text, right in found], "graphs_not_called": missing, "left_out": too_long}
     if slowly := too_slow(*slow):
         details["too_slow"] = [*slow[0], *slow[1]]
     place, gpu = _place(backend, adapter)
     details.update(backend=backend, adapter=adapter, gpu=gpu, single_file=True)
+    if example is not None and reply is not None:
+        details["example"] = {"reply": reply[0], "received": reply[1]}
+        if not reply[1]:
+            return Line(False, "The model gave no reply to --example.", details)
+        notice = "The model gave a reply to --example."
+        if found:
+            notice += f" The model got {sum(right for *_, right in found)} of {len(found)} other answers right on {place.rstrip(',')}."
+        if missing:
+            notice += " " + not_reached(missing)
+        return Line(True, notice + slowly, details)
+    notice = ""
+    if example is not None:
+        details["example"] = {"asked": False, "status": "inconclusive"}
+        notice = "--example was not asked because there was no room for a reply. "
     if not found:
-        return Line(True, "not asked: the file has no room for any of the small tasks", details | {"shown": False})
+        return Line(True, notice + "not asked: the file has no room for any of the small tasks", details | {"shown": False})
     line = f"{sum(right for *_, right in found)} of {len(found)} small tasks are right on {place.rstrip(',')}" + (f"; {not_reached(missing)}" if missing else "")
     line += (f"; {len(too_long)} left out, because the file has no room for them" if too_long else "") + slowly
     wrong = [f"{task!r} gives {text[:60]!r}" for task, text, right in found if not right]
     if not any(text.strip() for _, text, _ in found):
-        return Line(False, "the runtime gets through the file, but it says nothing at all", details)
-    result = Line(True, line + (f"; no fault by itself, look whether the original does better: {'; '.join(wrong)}" if wrong else ""), details)
+        return Line(False, notice + "the runtime gets through the file, but it says nothing at all", details)
+    result = Line(True, notice + line + (f"; no fault by itself, look whether the original does better: {'; '.join(wrong)}" if wrong else ""), details)
     return visible_tokens(path, result)
 
 
-def written_prompts(path, cases, again=(), marks=None):
+def written_prompts(path, cases, again=(), marks=None, *, one_question=False):
     """([the prompts, whether a second question was asked, where the runtime stops behind a thought or None], None), or (None, why it did not work). A prompt without room is None."""
-    data = {"prompts": [(messages, context) for _, messages, context, _ in cases], "again": again, "marks": marks}
+    data = {"prompts": [(messages, context) for _, messages, context, _ in cases], "again": again, "marks": marks, "one_question": one_question}
     return in_own_process(__name__, path, data=json.dumps(data))
 
 
@@ -404,11 +452,13 @@ def in_own_process(module, path, *arguments, data=""):
     """(what the module prints, None), or (None, why it did not work). A crash there is an answer too, and the file is closed behind it."""
     command = [sys.executable, "-m", module, str(Path(path).absolute()), *map(str, arguments)]
     place = Path(__file__).resolve().parents[1]
-    gpu = module == "fast.check_replies"
+    gpu = module == "fast.check_replies" or module == "fast.check_media" and arguments[1:2] == ("gpu",)
     done = run_checked(subprocess.run, command, gpu=gpu, input=data.encode(), capture_output=True, cwd=place)
     if gpu:
-        from .check_answers import broken_kernel
+        from .check_answers import _adapter, broken_kernel
 
+        if module == "fast.check_media" and hasattr(_worker, "media_adapters"):
+            _worker.media_adapters.append(_adapter(done.stderr))
         if fault := broken_kernel(done.stderr):
             return None, fault
     lines = [line for line in done.stdout.splitlines() if line.startswith("[")]
@@ -429,7 +479,7 @@ def main(path):
     from .check_template import prompt_writer, runtime_stop, stored_template
 
     data = json.load(sys.stdin)
-    prompts, second_question = [], True
+    prompts, second_question = [], None
     with tempfile.TemporaryDirectory(prefix="fast-test-") as cache, lm.Engine(path, backend=lm.Backend.CPU(), cache_dir=cache) as engine:  # with all the room that the file has: some models write a long system text by themselves
         write = prompt_writer(engine, lm)
         for messages, context in data["prompts"]:
@@ -437,12 +487,27 @@ def main(path):
                 prompts.append(write(messages, context))
             except RuntimeError as error:
                 prompts.append(no_room(error))
-        try:
-            with engine.create_conversation() as talk:  # stops with an error when the second prompt does not begin with the first one
-                for message in ("What is the capital of France?", "And of Italy?"):
-                    talk.send_message(message, max_output_tokens=8)
-        except RuntimeError as error:
-            second_question = bool(no_room(error))
+        # Use the same questions as the prompt checks. A one-question file has no such pair.
+        pair = next((messages for messages, context in data["prompts"] if not context and
+                     [m["role"] for m in messages] == ["user", "assistant", "user"]), None)
+        if data.get("one_question"):
+            # Ask the stored template itself. Rebuilding the guard locally would hide a missing guard.
+            user = data["prompts"][0][0][-1]
+            try:
+                write([user, chat_template.ASSISTANT, user | {"content": user["content"] + "?"}], {})
+            except RuntimeError as error:
+                if chat_template.ONE_QUESTION in str(error):
+                    second_question = "refused"
+        elif pair:
+            try:
+                with engine.create_conversation() as talk:
+                    for message in pair[::2]:
+                        talk.send_message(message["content"], max_output_tokens=8)
+                second_question = True
+            except RuntimeError as error:
+                from .ocr import ONE_PAGE, page_template
+                single = ONE_PAGE in str(error) and stored_template(path)[0] == page_template()
+                second_question = "one page" if single else bool(no_room(error))
         stop, short = None, []
         if data["again"]:
             stop, short = runtime_stop(engine, lm, data["again"], data["marks"], *stored_template(path))

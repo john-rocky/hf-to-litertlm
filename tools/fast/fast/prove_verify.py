@@ -6,6 +6,7 @@ import numpy as np
 
 from . import cores, parallel, progress
 from .errors import Differs
+from .mamba_step import small_steps
 from .prove import cache, difference
 from .prove_new import stand_in_by_name
 from .prove_states import Memory, after, items, matrices
@@ -157,7 +158,7 @@ def trial(s, c, drafter, weights, at, live, limit, kept=0, prior=None, ended=Non
             break
         pos_now = pos[start:end]
         steps = decoder(c, weight, weights("embed").take(tokens[start:end]), pos_now - shift, pos_now, mask[start:end],
-                        lambda i, q: current(f"kv_cache_k_{i}"), lambda i: current(f"kv_cache_v_{i}"), history=state.get, proof=True, in_32_bits=bool(c.parts))
+                        lambda i, q: current(f"kv_cache_k_{i}"), lambda i: current(f"kv_cache_v_{i}"), history=state.get, proof=True, in_32_bits=bool(c.parts), small_steps=small_steps(c, s.graph))
         queue = first + 1
         for i in range(c.layers):
             layer = next(steps)

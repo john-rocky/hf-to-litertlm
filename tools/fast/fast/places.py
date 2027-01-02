@@ -47,6 +47,8 @@ def width(c):
 
 def cache_heads(cache, c):
     """(heads, numbers of a head) of the cache [1, J, C, D] or [1, J, D, C]: one head of four numbers in the small one."""
+    if getattr(c, "dash", False) and cache.shape in ((1, 1, c.cache, c.head_dim), (1, 1, c.head_dim, c.cache)):
+        return 1, c.head_dim
     return (1, COLUMNS) if c.place_ports and cache.shape in ((1, 1, c.cache, COLUMNS), (1, 1, COLUMNS, c.cache)) else (c.kv_heads, c.head_dim)
 
 
@@ -66,8 +68,10 @@ def numbers(flow, c):
 
 
 def axes(c):
-    """By which of the three positions each pair turns that turns at all: 0 the time, 1 the row, 2 the column. They take turns, and where the
-    row or the column has all its pairs, the time takes the rest."""
+    """Choose time, row or column for each pair. Qwen2 groups pairs by axis.
+    Later models interleave the axes and give any remaining pairs to time."""
+    if c.consecutive_places:
+        return np.repeat(np.arange(3), c.places)
     count = np.count_nonzero(own_frequencies(c))
     return np.array([i % 3 if i // 3 < c.places[i % 3] else 0 for i in range(count)])
 
@@ -201,11 +205,22 @@ def settings(signature, c):
         raise Refused("Check the width of the picture rows in the prompt graph.")
     wide = vectors.shape[-1]
     layers = tuple(range(min(3, c.layers))) if wide == 4*c.hidden + COLUMNS else ()
-    return dict(places=sections(signature), vectors_between=layers)
+    axis = position_axes(signature)
+    sizes = sections_of(axis)
+    consecutive = all(sizes) and np.array_equal(axis, np.repeat(np.arange(3), sizes))
+    return dict(places=sizes, vectors_between=layers, consecutive_places=consecutive)
 
 
 def sections(signature):
     """How many pairs of a head turn by the time, by the row and by the column, from the columns that a prompt takes out of its three rows of the table."""
+    return sections_of(position_axes(signature))
+
+
+def sections_of(axis):
+    return tuple(int(np.count_nonzero(axis == i)) for i in range(3))
+
+
+def position_axes(signature):
     ops = signature.graph.operators
     tables = {o.outputs[0]: o.inputs[1].shape[1] for o in ops if o.kind == "EMBEDDING_LOOKUP" and o.inputs[1].place}
     rows = {o.outputs[0]: tables[o.inputs[0]] for o in ops if o.kind == "RESHAPE" and o.inputs[0] in tables}
@@ -214,7 +229,7 @@ def sections(signature):
             wide, count = rows[o.inputs[0]], (rows[o.inputs[0]] - len(STILL)) // 2
             taken = o.inputs[1].values().reshape(2, -1)[0]
             axis = (taken // wide)[taken % wide < count]
-            return tuple(int(np.count_nonzero(axis == i)) for i in range(3))
+            return axis
     raise Refused("The prompt graphs do not look up the places of a picture's tokens as this tool writes it.")
 
 
@@ -224,11 +239,11 @@ def sections(signature):
 class Trial:
     """Four numbers for each token of a trial, at `positions`, that a real picture could bring: no position falls below 0 or behind the last row of the
     table. `allowed` [T, C] says which slots a token sees; the tokens are written into `slots`. `answers`: how many of the last tokens an
-    answer graph reads, which gets no numbers."""
+    answer graph reads, which gets no numbers. `draw`: another word gives other numbers."""
 
-    def __init__(self, c, positions, slots, allowed, answers=0):
+    def __init__(self, c, positions, slots, allowed, answers=0, draw=""):
         self.c, self.slots = c, slots
-        count, draw = len(positions), np.random.default_rng(len(positions) + int(positions[0]))
+        count, draw = len(positions), np.random.default_rng([len(positions) + int(positions[0]), *draw.encode()])
         prompt = count - answers
         # What pictures in the slots before have taken off, and those of this call. Together they stay below the first position.
         self.held = np.zeros((c.cache, 2), "i8")
@@ -307,7 +322,8 @@ class Trial:
         """Cosine and sine [T, pairs] of every token. A prompt looks up numbers of 32 bits, an answer computes them."""
         c = self.c
         row = np.zeros(turned_width(c, stretched=True) // 2)
-        axis = axes(c)
+        # Read consecutive sections directly so an interleaved graph cannot certify itself.
+        axis = np.concatenate([np.full(n, i, "i8") for i, n in enumerate(c.places)]) if c.consecutive_places else axes(c)
         row[: len(axis)] = np.asarray(own_frequencies(c)[: len(axis)], "f4")
         axis = np.r_[axis, np.zeros(len(row) - len(axis), "i8")]
         angle = self.places[axis].T * row

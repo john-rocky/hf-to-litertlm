@@ -5,10 +5,10 @@ from dataclasses import replace
 import numpy as np
 from .optional_torch import no_grad, require, torch
 
-from . import by_inputs, expert_inputs, spread, tensor_moe
+from . import by_inputs, expert_inputs, row_limits, spread, tensor_moe
 from .errors import Unusable
 from .expert_weights import Bank
-from .quantize import LEAST_BLOCK_SCALE, LEAST_COMMON_SCALE, check_width, floor_count, weights_per_scale
+from .quantize import LEAST_BLOCK_SCALE, LEAST_COMMON_SCALE, check_width, weights_per_scale
 from .tensor_reading import Reading
 from .tensor_rounding import Inputs, packed
 from .text_inputs import projection_groups
@@ -109,9 +109,9 @@ def plan(a, original, pieces):
     return together, rows, (experts, near and tokens)
 
 
-def products(weight, name, inputs, reading, rows, turned):
+def products(weight, name, inputs, reading, rows, turned, taken, pieces):
     """Use the numbers still on the device. Only the output table needs streaming."""
-    runs, floors = [], {}
+    runs = []
     writes = None
     if turned and isinstance(weight, spread.Writes):
         raw = reading.weights.numbers(name).cpu().numpy()
@@ -127,10 +127,12 @@ def products(weight, name, inputs, reading, rows, turned):
                     w = torch.from_numpy(writes[start:start+count].copy()).to(reading.device)
                 else:
                     w = torch.from_numpy(spread.spread(w.cpu().numpy(), weight.groups)).to(reading.device)
-        runs.append(packed(w, inputs, name))
-        scales = runs[-1][1]
-        floors[start] = floor_count(w.cpu().numpy(), scales, 4, inputs.minimum) if (scales == inputs.minimum).any() else (0, count)
-    return *(np.concatenate(items) for items in zip(*runs)), floors
+        codes, scales = packed(w, inputs, name, run=True)
+        runs.append(row_limits.run(w.cpu().numpy(), codes, scales, inputs))
+    q, s, floors, count = row_limits.finish(runs, inputs, pieces, name.endswith(".down"))
+    if count:
+        taken[name] = count
+    return q, s, floors
 
 
 def converted(h, group, reader):
@@ -222,7 +224,7 @@ def finish(rounding, original, pool, reader, head_only, tell, saved, together, r
             for name in parts:
                 tell(f"rounding {name}")
                 start = time.monotonic()
-                q, s, floors = products(weights[name], name, inputs, reading, rows, reader)
+                q, s, floors = products(weights[name], name, inputs, reading, rows, reader, saved.taken, m.inside if name in dense else 1)
                 rounding_seconds += time.monotonic() - start
                 if name in dense:
                     shared[name] = q, s
@@ -254,6 +256,7 @@ def finish(rounding, original, pool, reader, head_only, tell, saved, together, r
     for key, name in last.items():
         if name not in dense:
             made[key] = saved.matrix(name, weights_per_scale(scales, name))
+    rounding.taken = saved.taken
     timing = rounding.timings
     timing.update(reading_text=round(reading.forward_seconds, 2), rounding_matrices=round(rounding_seconds + factor_seconds, 2),
                   factor=round(factor_seconds, 2), total=round(time.monotonic()-began, 2),

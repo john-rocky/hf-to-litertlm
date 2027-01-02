@@ -126,7 +126,7 @@ class OldPrompt(unittest.TestCase):
         report = self.report(self.old)
         self.assertEqual(report["exit"], FAILED, report)
 
-    def test_limits_use_the_old_decode_scores_for_short_texts(self):
+    def old_decode(self):
         source, fast_old = (self.folder / f"{name}.litertlm" for name in ("low", "low-fast"))
         write_tiny_file(source, prompts=(256, 8), far=-8000)
         Rewrite(source).write(fast_old)
@@ -135,10 +135,19 @@ class OldPrompt(unittest.TestCase):
         comparison = Comparison(File(self.old), File(self.new), 1)
         for line in comparison.run():
             self.assertTrue(line.passed, line.sentence)
-        line = low_scores(comparison)
+        return comparison
+
+    def test_limits_use_the_old_decode_scores_for_short_texts(self):
+        line = low_scores(self.old_decode())
         self.assertTrue(line.passed, line.sentence)
         self.assertIn(DECODE_READ, line.sentence)
         self.assertTrue(line.details["faults_of_both_files"], line.sentence)
+
+    def test_prompt_sweep_with_old_decode(self):
+        line = low_scores(self.old_decode(), reply=True)
+        self.assertTrue(line.passed, line.sentence)
+        self.assertTrue(line.details["prompt_fallback"])
+        self.assertTrue(any(f["part"] == "prompt" and f["text"] == "vocabulary" for f in line.details["faults_of_both_files"]))
 
     def test_broken_decode_leaves_the_new_file_unchecked(self):
         refused(self.plain, self.old, "decode")

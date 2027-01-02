@@ -211,10 +211,23 @@ class Small(Folder):
         sp = self.example(list("CTRL<>▁") + ["<CTRL>"], {"<CTRL>": 3})
         self.compare_ids(sp, ["<CTRL>"])
 
+    def test_user_piece_with_leading_space(self):
+        path = self.folder / "tokenizer.model"
+        normal = field(3, 0, b"\0") + field(4, 0, b"\0")
+        for word, legacy, why in (("▁a", False, "disagrees with SentencePiece"), (" a", False, "cannot be converted exactly"),
+                                  (" a", True, "cannot be converted exactly")):
+            row = field(1, 2, word.encode()) + field(3, 0, b"\x04")
+            data = pieces(WORDS[:5]) + field(1, 2, row)
+            path.write_bytes(data + field(2, 2, field(3, 0, b"\x02")) + field(3, 2, normal))
+            settings = dict(tokenizer_class="LlamaTokenizer", legacy=legacy)
+            (self.folder / "tokenizer_config.json").write_text(json.dumps(settings))
+            with self.subTest(word=word, legacy=legacy), self.assertRaisesRegex(Refused, why):
+                metadata.Tokenizer(self.folder, 32)
+
     def test_user_pieces(self):
         for bpe, words, piece in ((True, ["a", "b", "c", "d", "bc", "ab", "cd", "abcd"], "<x>"),
-                                  (True, ["A"], "Ａ"), (False, ["x", "+"], "x+"),
-                                  (True, ["▁", "a"], " a"), (True, ["▁", "a"], "a ")):
+                                  (False, ["x", "+"], "x+"),
+                                  (True, ["▁", "a"], "a ")):
             with self.subTest(piece=piece):
                 self.example(words + [piece, "<other>"], {piece: 4, "<other>": 4}, {piece: -10}, bpe, prefix=piece == "<x>")
                 with self.assertRaisesRegex(Refused, "tokenizer.model.*exactly") as why:
@@ -222,11 +235,14 @@ class Small(Folder):
                 self.assertIn(repr(piece), str(why.exception))
 
     def test_unnamed_piece_first(self):
-        for piece, words in (("</s>", ["a"]), ("<x>", ["a", "b", "c", "ab", "bc", "<x>"])):
+        for piece, words, scores in (("</s>", ["a"], {}), ("<x>", ["a", "b", "c", "ab", "bc", "<x>"], {"ab": -1, "bc": -2}), ("Ａ", ["A", "Ａ"], {}),
+                                     ("ab", ["a", "b", "c", "ab", "bc"], {"bc": -1})):
             with self.subTest(piece=piece):
-                self.example(words, {piece: 4}, {"ab": -1, "bc": -1})
-                with self.assertRaisesRegex(Refused, piece + ".*exactly"):
-                    metadata.Tokenizer(self.folder, 32)
+                sp = self.example(words, {piece: 4}, scores)
+                self.compare_ids(sp, [piece, "a" + piece + "a", piece * 3 + "c", "abc" + piece + "bc", "A" + piece])
+        self.example(["a", "b", "c", "ab", "bc"], {}, {"ab": -1, "bc": -1})
+        with self.assertRaisesRegex(Refused, "the same score"):
+            metadata.Tokenizer(self.folder, 32)
 
     def test_named_pieces(self):
         self.example(["▁", "<end>", "<x>", "<y>"], {"<end>": 4, "<x>": 4, "<y>": 4}, prefix=True,
@@ -256,6 +272,13 @@ class Small(Folder):
     def test_tied_merges(self):
         sp = self.example(["b", "c", "a", "ab", "bc"], scores={"ab": -1, "bc": -1})
         self.assertEqual(sp.encode("abc"), [6, 4])
+        with self.assertRaisesRegex(Refused, "BPE.*score"):
+            metadata.Tokenizer(self.folder, 32)
+
+    def test_competing_children(self):
+        words = ["d", "e", "c", "a", "b", "ab", "de", "abc", "cde"]
+        sp = self.example(words, scores=dict(ab=-3, de=-3, abc=-2, cde=-1))
+        self.assertEqual(sp.encode("abcde", out_type=str), ["abc", "de"])
         with self.assertRaisesRegex(Refused, "BPE.*score"):
             metadata.Tokenizer(self.folder, 32)
 

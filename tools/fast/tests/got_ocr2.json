@@ -1,0 +1,1639 @@
+{
+ "config": {
+  "_name_or_path": "ucaslcl/GOT-OCR2_0",
+  "architectures": [
+   "GOTQwenForCausalLM"
+  ],
+  "auto_map": {
+   "AutoConfig": "modeling_GOT.GOTConfig",
+   "AutoModel": "modeling_GOT.GOTQwenForCausalLM"
+  },
+  "attention_dropout": 0.0,
+  "bos_token_id": 151643,
+  "eos_token_id": 151643,
+  "freeze_vision_tower": false,
+  "hidden_act": "silu",
+  "hidden_size": 1024,
+  "im_end_token": 151858,
+  "im_patch_token": 151859,
+  "im_start_token": 151857,
+  "image_token_len": 256,
+  "initializer_range": 0.02,
+  "intermediate_size": 2816,
+  "max_position_embeddings": 32768,
+  "max_window_layers": 21,
+  "model_type": "GOT",
+  "num_attention_heads": 16,
+  "num_hidden_layers": 24,
+  "num_key_value_heads": 16,
+  "rms_norm_eps": 1e-06,
+  "rope_theta": 1000000.0,
+  "sliding_window": 32768,
+  "tie_word_embeddings": true,
+  "torch_dtype": "bfloat16",
+  "transformers_version": "4.37.2",
+  "use_cache": true,
+  "use_im_start_end": true,
+  "use_sliding_window": false,
+  "vocab_size": 151860
+ },
+ "converted_config": {
+  "model_type": "got_ocr2",
+  "architectures": [
+   "GotOcr2ForConditionalGeneration"
+  ],
+  "image_seq_length": 576,
+  "image_token_index": 151859,
+  "tie_word_embeddings": true,
+  "text_config": {
+   "model_type": "qwen2"
+  },
+  "vision_config": {
+   "model_type": "got_ocr2_vision"
+  }
+ },
+ "preprocessor_config": {
+  "image_processor_type": "GotOcr2ImageProcessor",
+  "do_resize": true,
+  "size": {
+   "height": 1024,
+   "width": 1024
+  },
+  "do_rescale": true,
+  "rescale_factor": 0.00392156862745098,
+  "do_normalize": true,
+  "image_mean": [
+   0.48145466,
+   0.4578275,
+   0.40821073
+  ],
+  "image_std": [
+   0.26862954,
+   0.26130258,
+   0.27577711
+  ]
+ },
+ "dtype": "BF16",
+ "tensors": [
+  [
+   "lm_head.weight",
+   "language_model.lm_head.weight",
+   [
+    151860,
+    1024
+   ],
+   []
+  ],
+  [
+   "model.embed_tokens.weight",
+   "language_model.model.embed_tokens.weight",
+   [
+    151860,
+    1024
+   ],
+   []
+  ],
+  [
+   "model.layers.#.input_layernorm.weight",
+   "language_model.model.layers.#.input_layernorm.weight",
+   [
+    1024
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23
+   ]
+  ],
+  [
+   "model.layers.#.mlp.down_proj.weight",
+   "language_model.model.layers.#.mlp.down_proj.weight",
+   [
+    1024,
+    2816
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23
+   ]
+  ],
+  [
+   "model.layers.#.mlp.gate_proj.weight",
+   "language_model.model.layers.#.mlp.gate_proj.weight",
+   [
+    2816,
+    1024
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23
+   ]
+  ],
+  [
+   "model.layers.#.mlp.up_proj.weight",
+   "language_model.model.layers.#.mlp.up_proj.weight",
+   [
+    2816,
+    1024
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23
+   ]
+  ],
+  [
+   "model.layers.#.post_attention_layernorm.weight",
+   "language_model.model.layers.#.post_attention_layernorm.weight",
+   [
+    1024
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23
+   ]
+  ],
+  [
+   "model.layers.#.self_attn.k_proj.bias",
+   "language_model.model.layers.#.self_attn.k_proj.bias",
+   [
+    1024
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23
+   ]
+  ],
+  [
+   "model.layers.#.self_attn.k_proj.weight",
+   "language_model.model.layers.#.self_attn.k_proj.weight",
+   [
+    1024,
+    1024
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23
+   ]
+  ],
+  [
+   "model.layers.#.self_attn.o_proj.weight",
+   "language_model.model.layers.#.self_attn.o_proj.weight",
+   [
+    1024,
+    1024
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23
+   ]
+  ],
+  [
+   "model.layers.#.self_attn.q_proj.bias",
+   "language_model.model.layers.#.self_attn.q_proj.bias",
+   [
+    1024
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23
+   ]
+  ],
+  [
+   "model.layers.#.self_attn.q_proj.weight",
+   "language_model.model.layers.#.self_attn.q_proj.weight",
+   [
+    1024,
+    1024
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23
+   ]
+  ],
+  [
+   "model.layers.#.self_attn.v_proj.bias",
+   "language_model.model.layers.#.self_attn.v_proj.bias",
+   [
+    1024
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23
+   ]
+  ],
+  [
+   "model.layers.#.self_attn.v_proj.weight",
+   "language_model.model.layers.#.self_attn.v_proj.weight",
+   [
+    1024,
+    1024
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23
+   ]
+  ],
+  [
+   "model.mm_projector_vary.bias",
+   "multi_modal_projector.multimodal_projector.bias",
+   [
+    1024
+   ],
+   []
+  ],
+  [
+   "model.mm_projector_vary.weight",
+   "multi_modal_projector.multimodal_projector.weight",
+   [
+    1024,
+    1024
+   ],
+   []
+  ],
+  [
+   "model.norm.weight",
+   "language_model.model.norm.weight",
+   [
+    1024
+   ],
+   []
+  ],
+  [
+   "model.vision_tower_high.blocks.#.attn.proj.bias",
+   "vision_tower.layers.#.attn.proj.bias",
+   [
+    768
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ]
+  ],
+  [
+   "model.vision_tower_high.blocks.#.attn.proj.weight",
+   "vision_tower.layers.#.attn.proj.weight",
+   [
+    768,
+    768
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ]
+  ],
+  [
+   "model.vision_tower_high.blocks.#.attn.qkv.bias",
+   "vision_tower.layers.#.attn.qkv.bias",
+   [
+    2304
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ]
+  ],
+  [
+   "model.vision_tower_high.blocks.#.attn.qkv.weight",
+   "vision_tower.layers.#.attn.qkv.weight",
+   [
+    2304,
+    768
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ]
+  ],
+  [
+   "model.vision_tower_high.blocks.#.attn.rel_pos_h",
+   "vision_tower.layers.#.attn.rel_pos_h",
+   [
+    27,
+    64
+   ],
+   [
+    0,
+    1,
+    3,
+    4,
+    6,
+    7,
+    9,
+    10
+   ]
+  ],
+  [
+   "model.vision_tower_high.blocks.#.attn.rel_pos_w",
+   "vision_tower.layers.#.attn.rel_pos_w",
+   [
+    27,
+    64
+   ],
+   [
+    0,
+    1,
+    3,
+    4,
+    6,
+    7,
+    9,
+    10
+   ]
+  ],
+  [
+   "model.vision_tower_high.blocks.#.mlp.lin1.bias",
+   "vision_tower.layers.#.mlp.lin1.bias",
+   [
+    3072
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ]
+  ],
+  [
+   "model.vision_tower_high.blocks.#.mlp.lin1.weight",
+   "vision_tower.layers.#.mlp.lin1.weight",
+   [
+    3072,
+    768
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ]
+  ],
+  [
+   "model.vision_tower_high.blocks.#.mlp.lin2.bias",
+   "vision_tower.layers.#.mlp.lin2.bias",
+   [
+    768
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ]
+  ],
+  [
+   "model.vision_tower_high.blocks.#.mlp.lin2.weight",
+   "vision_tower.layers.#.mlp.lin2.weight",
+   [
+    768,
+    3072
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ]
+  ],
+  [
+   "model.vision_tower_high.blocks.#.norm1.bias",
+   "vision_tower.layers.#.layer_norm1.bias",
+   [
+    768
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ]
+  ],
+  [
+   "model.vision_tower_high.blocks.#.norm1.weight",
+   "vision_tower.layers.#.layer_norm1.weight",
+   [
+    768
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ]
+  ],
+  [
+   "model.vision_tower_high.blocks.#.norm2.bias",
+   "vision_tower.layers.#.layer_norm2.bias",
+   [
+    768
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ]
+  ],
+  [
+   "model.vision_tower_high.blocks.#.norm2.weight",
+   "vision_tower.layers.#.layer_norm2.weight",
+   [
+    768
+   ],
+   [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11
+   ]
+  ],
+  [
+   "model.vision_tower_high.blocks.#.attn.rel_pos_h",
+   "vision_tower.layers.#.attn.rel_pos_h",
+   [
+    127,
+    64
+   ],
+   [
+    2,
+    5,
+    8,
+    11
+   ]
+  ],
+  [
+   "model.vision_tower_high.blocks.#.attn.rel_pos_w",
+   "vision_tower.layers.#.attn.rel_pos_w",
+   [
+    127,
+    64
+   ],
+   [
+    2,
+    5,
+    8,
+    11
+   ]
+  ],
+  [
+   "model.vision_tower_high.neck.0.weight",
+   "vision_tower.neck.conv1.weight",
+   [
+    256,
+    768,
+    1,
+    1
+   ],
+   []
+  ],
+  [
+   "model.vision_tower_high.neck.1.bias",
+   "vision_tower.neck.layer_norm1.bias",
+   [
+    256
+   ],
+   []
+  ],
+  [
+   "model.vision_tower_high.neck.1.weight",
+   "vision_tower.neck.layer_norm1.weight",
+   [
+    256
+   ],
+   []
+  ],
+  [
+   "model.vision_tower_high.neck.2.weight",
+   "vision_tower.neck.conv2.weight",
+   [
+    256,
+    256,
+    3,
+    3
+   ],
+   []
+  ],
+  [
+   "model.vision_tower_high.neck.3.bias",
+   "vision_tower.neck.layer_norm2.bias",
+   [
+    256
+   ],
+   []
+  ],
+  [
+   "model.vision_tower_high.neck.3.weight",
+   "vision_tower.neck.layer_norm2.weight",
+   [
+    256
+   ],
+   []
+  ],
+  [
+   "model.vision_tower_high.net_2.weight",
+   "multi_modal_projector.conv_upsampler1.weight",
+   [
+    512,
+    256,
+    3,
+    3
+   ],
+   []
+  ],
+  [
+   "model.vision_tower_high.net_3.weight",
+   "multi_modal_projector.conv_upsampler2.weight",
+   [
+    1024,
+    512,
+    3,
+    3
+   ],
+   []
+  ],
+  [
+   "model.vision_tower_high.patch_embed.proj.bias",
+   "vision_tower.patch_embed.projection.bias",
+   [
+    768
+   ],
+   []
+  ],
+  [
+   "model.vision_tower_high.patch_embed.proj.weight",
+   "vision_tower.patch_embed.projection.weight",
+   [
+    768,
+    3,
+    16,
+    16
+   ],
+   []
+  ],
+  [
+   "model.vision_tower_high.pos_embed",
+   "vision_tower.pos_embed",
+   [
+    1,
+    64,
+    64,
+    768
+   ],
+   []
+  ]
+ ],
+ "published": {
+  "config": {
+   "architectures": [
+    "GotOcr2ForConditionalGeneration"
+   ],
+   "ignore_index": -100,
+   "image_seq_length": 576,
+   "image_token_index": 151859,
+   "model_type": "got_ocr2",
+   "text_config": {
+    "hidden_size": 1024,
+    "intermediate_size": 2816,
+    "max_window_layers": 21,
+    "model_type": "qwen2",
+    "num_attention_heads": 16,
+    "num_hidden_layers": 24,
+    "num_key_value_heads": 16,
+    "rope_theta": 1000000.0,
+    "tie_word_embeddings": true,
+    "vocab_size": 151860
+   },
+   "torch_dtype": "bfloat16",
+   "transformers_version": "4.49.0.dev0",
+   "vision_config": {
+    "model_type": ""
+   }
+  },
+  "preprocessor_config": {
+   "do_convert_rgb": true,
+   "do_normalize": true,
+   "do_rescale": true,
+   "do_resize": true,
+   "image_mean": [
+    0.48145466,
+    0.4578275,
+    0.40821073
+   ],
+   "image_processor_type": "GotOcr2ImageProcessor",
+   "image_std": [
+    0.26862954,
+    0.26130258,
+    0.27577711
+   ],
+   "resample": 3,
+   "processor_class": "GotOcr2Processor",
+   "rescale_factor": 0.00392156862745098,
+   "size": {
+    "height": 1024,
+    "width": 1024
+   }
+  },
+  "tensors": {
+   "multi_modal_projector.conv_upsampler1.weight": [
+    512,
+    256,
+    3,
+    3
+   ],
+   "multi_modal_projector.conv_upsampler2.weight": [
+    1024,
+    512,
+    3,
+    3
+   ],
+   "multi_modal_projector.multimodal_projector.bias": [
+    1024
+   ],
+   "multi_modal_projector.multimodal_projector.weight": [
+    1024,
+    1024
+   ],
+   "vision_tower.layers.0.attn.proj.bias": [
+    768
+   ],
+   "vision_tower.layers.0.attn.proj.weight": [
+    768,
+    768
+   ],
+   "vision_tower.layers.0.attn.qkv.bias": [
+    2304
+   ],
+   "vision_tower.layers.0.attn.qkv.weight": [
+    2304,
+    768
+   ],
+   "vision_tower.layers.0.attn.rel_pos_h": [
+    27,
+    64
+   ],
+   "vision_tower.layers.0.attn.rel_pos_w": [
+    27,
+    64
+   ],
+   "vision_tower.layers.0.layer_norm1.bias": [
+    768
+   ],
+   "vision_tower.layers.0.layer_norm1.weight": [
+    768
+   ],
+   "vision_tower.layers.0.layer_norm2.bias": [
+    768
+   ],
+   "vision_tower.layers.0.layer_norm2.weight": [
+    768
+   ],
+   "vision_tower.layers.0.mlp.lin1.bias": [
+    3072
+   ],
+   "vision_tower.layers.0.mlp.lin1.weight": [
+    3072,
+    768
+   ],
+   "vision_tower.layers.0.mlp.lin2.bias": [
+    768
+   ],
+   "vision_tower.layers.0.mlp.lin2.weight": [
+    768,
+    3072
+   ],
+   "vision_tower.layers.1.attn.proj.bias": [
+    768
+   ],
+   "vision_tower.layers.1.attn.proj.weight": [
+    768,
+    768
+   ],
+   "vision_tower.layers.1.attn.qkv.bias": [
+    2304
+   ],
+   "vision_tower.layers.1.attn.qkv.weight": [
+    2304,
+    768
+   ],
+   "vision_tower.layers.1.attn.rel_pos_h": [
+    27,
+    64
+   ],
+   "vision_tower.layers.1.attn.rel_pos_w": [
+    27,
+    64
+   ],
+   "vision_tower.layers.1.layer_norm1.bias": [
+    768
+   ],
+   "vision_tower.layers.1.layer_norm1.weight": [
+    768
+   ],
+   "vision_tower.layers.1.layer_norm2.bias": [
+    768
+   ],
+   "vision_tower.layers.1.layer_norm2.weight": [
+    768
+   ],
+   "vision_tower.layers.1.mlp.lin1.bias": [
+    3072
+   ],
+   "vision_tower.layers.1.mlp.lin1.weight": [
+    3072,
+    768
+   ],
+   "vision_tower.layers.1.mlp.lin2.bias": [
+    768
+   ],
+   "vision_tower.layers.1.mlp.lin2.weight": [
+    768,
+    3072
+   ],
+   "vision_tower.layers.10.attn.proj.bias": [
+    768
+   ],
+   "vision_tower.layers.10.attn.proj.weight": [
+    768,
+    768
+   ],
+   "vision_tower.layers.10.attn.qkv.bias": [
+    2304
+   ],
+   "vision_tower.layers.10.attn.qkv.weight": [
+    2304,
+    768
+   ],
+   "vision_tower.layers.10.attn.rel_pos_h": [
+    27,
+    64
+   ],
+   "vision_tower.layers.10.attn.rel_pos_w": [
+    27,
+    64
+   ],
+   "vision_tower.layers.10.layer_norm1.bias": [
+    768
+   ],
+   "vision_tower.layers.10.layer_norm1.weight": [
+    768
+   ],
+   "vision_tower.layers.10.layer_norm2.bias": [
+    768
+   ],
+   "vision_tower.layers.10.layer_norm2.weight": [
+    768
+   ],
+   "vision_tower.layers.10.mlp.lin1.bias": [
+    3072
+   ],
+   "vision_tower.layers.10.mlp.lin1.weight": [
+    3072,
+    768
+   ],
+   "vision_tower.layers.10.mlp.lin2.bias": [
+    768
+   ],
+   "vision_tower.layers.10.mlp.lin2.weight": [
+    768,
+    3072
+   ],
+   "vision_tower.layers.11.attn.proj.bias": [
+    768
+   ],
+   "vision_tower.layers.11.attn.proj.weight": [
+    768,
+    768
+   ],
+   "vision_tower.layers.11.attn.qkv.bias": [
+    2304
+   ],
+   "vision_tower.layers.11.attn.qkv.weight": [
+    2304,
+    768
+   ],
+   "vision_tower.layers.11.attn.rel_pos_h": [
+    127,
+    64
+   ],
+   "vision_tower.layers.11.attn.rel_pos_w": [
+    127,
+    64
+   ],
+   "vision_tower.layers.11.layer_norm1.bias": [
+    768
+   ],
+   "vision_tower.layers.11.layer_norm1.weight": [
+    768
+   ],
+   "vision_tower.layers.11.layer_norm2.bias": [
+    768
+   ],
+   "vision_tower.layers.11.layer_norm2.weight": [
+    768
+   ],
+   "vision_tower.layers.11.mlp.lin1.bias": [
+    3072
+   ],
+   "vision_tower.layers.11.mlp.lin1.weight": [
+    3072,
+    768
+   ],
+   "vision_tower.layers.11.mlp.lin2.bias": [
+    768
+   ],
+   "vision_tower.layers.11.mlp.lin2.weight": [
+    768,
+    3072
+   ],
+   "vision_tower.layers.2.attn.proj.bias": [
+    768
+   ],
+   "vision_tower.layers.2.attn.proj.weight": [
+    768,
+    768
+   ],
+   "vision_tower.layers.2.attn.qkv.bias": [
+    2304
+   ],
+   "vision_tower.layers.2.attn.qkv.weight": [
+    2304,
+    768
+   ],
+   "vision_tower.layers.2.attn.rel_pos_h": [
+    127,
+    64
+   ],
+   "vision_tower.layers.2.attn.rel_pos_w": [
+    127,
+    64
+   ],
+   "vision_tower.layers.2.layer_norm1.bias": [
+    768
+   ],
+   "vision_tower.layers.2.layer_norm1.weight": [
+    768
+   ],
+   "vision_tower.layers.2.layer_norm2.bias": [
+    768
+   ],
+   "vision_tower.layers.2.layer_norm2.weight": [
+    768
+   ],
+   "vision_tower.layers.2.mlp.lin1.bias": [
+    3072
+   ],
+   "vision_tower.layers.2.mlp.lin1.weight": [
+    3072,
+    768
+   ],
+   "vision_tower.layers.2.mlp.lin2.bias": [
+    768
+   ],
+   "vision_tower.layers.2.mlp.lin2.weight": [
+    768,
+    3072
+   ],
+   "vision_tower.layers.3.attn.proj.bias": [
+    768
+   ],
+   "vision_tower.layers.3.attn.proj.weight": [
+    768,
+    768
+   ],
+   "vision_tower.layers.3.attn.qkv.bias": [
+    2304
+   ],
+   "vision_tower.layers.3.attn.qkv.weight": [
+    2304,
+    768
+   ],
+   "vision_tower.layers.3.attn.rel_pos_h": [
+    27,
+    64
+   ],
+   "vision_tower.layers.3.attn.rel_pos_w": [
+    27,
+    64
+   ],
+   "vision_tower.layers.3.layer_norm1.bias": [
+    768
+   ],
+   "vision_tower.layers.3.layer_norm1.weight": [
+    768
+   ],
+   "vision_tower.layers.3.layer_norm2.bias": [
+    768
+   ],
+   "vision_tower.layers.3.layer_norm2.weight": [
+    768
+   ],
+   "vision_tower.layers.3.mlp.lin1.bias": [
+    3072
+   ],
+   "vision_tower.layers.3.mlp.lin1.weight": [
+    3072,
+    768
+   ],
+   "vision_tower.layers.3.mlp.lin2.bias": [
+    768
+   ],
+   "vision_tower.layers.3.mlp.lin2.weight": [
+    768,
+    3072
+   ],
+   "vision_tower.layers.4.attn.proj.bias": [
+    768
+   ],
+   "vision_tower.layers.4.attn.proj.weight": [
+    768,
+    768
+   ],
+   "vision_tower.layers.4.attn.qkv.bias": [
+    2304
+   ],
+   "vision_tower.layers.4.attn.qkv.weight": [
+    2304,
+    768
+   ],
+   "vision_tower.layers.4.attn.rel_pos_h": [
+    27,
+    64
+   ],
+   "vision_tower.layers.4.attn.rel_pos_w": [
+    27,
+    64
+   ],
+   "vision_tower.layers.4.layer_norm1.bias": [
+    768
+   ],
+   "vision_tower.layers.4.layer_norm1.weight": [
+    768
+   ],
+   "vision_tower.layers.4.layer_norm2.bias": [
+    768
+   ],
+   "vision_tower.layers.4.layer_norm2.weight": [
+    768
+   ],
+   "vision_tower.layers.4.mlp.lin1.bias": [
+    3072
+   ],
+   "vision_tower.layers.4.mlp.lin1.weight": [
+    3072,
+    768
+   ],
+   "vision_tower.layers.4.mlp.lin2.bias": [
+    768
+   ],
+   "vision_tower.layers.4.mlp.lin2.weight": [
+    768,
+    3072
+   ],
+   "vision_tower.layers.5.attn.proj.bias": [
+    768
+   ],
+   "vision_tower.layers.5.attn.proj.weight": [
+    768,
+    768
+   ],
+   "vision_tower.layers.5.attn.qkv.bias": [
+    2304
+   ],
+   "vision_tower.layers.5.attn.qkv.weight": [
+    2304,
+    768
+   ],
+   "vision_tower.layers.5.attn.rel_pos_h": [
+    127,
+    64
+   ],
+   "vision_tower.layers.5.attn.rel_pos_w": [
+    127,
+    64
+   ],
+   "vision_tower.layers.5.layer_norm1.bias": [
+    768
+   ],
+   "vision_tower.layers.5.layer_norm1.weight": [
+    768
+   ],
+   "vision_tower.layers.5.layer_norm2.bias": [
+    768
+   ],
+   "vision_tower.layers.5.layer_norm2.weight": [
+    768
+   ],
+   "vision_tower.layers.5.mlp.lin1.bias": [
+    3072
+   ],
+   "vision_tower.layers.5.mlp.lin1.weight": [
+    3072,
+    768
+   ],
+   "vision_tower.layers.5.mlp.lin2.bias": [
+    768
+   ],
+   "vision_tower.layers.5.mlp.lin2.weight": [
+    768,
+    3072
+   ],
+   "vision_tower.layers.6.attn.proj.bias": [
+    768
+   ],
+   "vision_tower.layers.6.attn.proj.weight": [
+    768,
+    768
+   ],
+   "vision_tower.layers.6.attn.qkv.bias": [
+    2304
+   ],
+   "vision_tower.layers.6.attn.qkv.weight": [
+    2304,
+    768
+   ],
+   "vision_tower.layers.6.attn.rel_pos_h": [
+    27,
+    64
+   ],
+   "vision_tower.layers.6.attn.rel_pos_w": [
+    27,
+    64
+   ],
+   "vision_tower.layers.6.layer_norm1.bias": [
+    768
+   ],
+   "vision_tower.layers.6.layer_norm1.weight": [
+    768
+   ],
+   "vision_tower.layers.6.layer_norm2.bias": [
+    768
+   ],
+   "vision_tower.layers.6.layer_norm2.weight": [
+    768
+   ],
+   "vision_tower.layers.6.mlp.lin1.bias": [
+    3072
+   ],
+   "vision_tower.layers.6.mlp.lin1.weight": [
+    3072,
+    768
+   ],
+   "vision_tower.layers.6.mlp.lin2.bias": [
+    768
+   ],
+   "vision_tower.layers.6.mlp.lin2.weight": [
+    768,
+    3072
+   ],
+   "vision_tower.layers.7.attn.proj.bias": [
+    768
+   ],
+   "vision_tower.layers.7.attn.proj.weight": [
+    768,
+    768
+   ],
+   "vision_tower.layers.7.attn.qkv.bias": [
+    2304
+   ],
+   "vision_tower.layers.7.attn.qkv.weight": [
+    2304,
+    768
+   ],
+   "vision_tower.layers.7.attn.rel_pos_h": [
+    27,
+    64
+   ],
+   "vision_tower.layers.7.attn.rel_pos_w": [
+    27,
+    64
+   ],
+   "vision_tower.layers.7.layer_norm1.bias": [
+    768
+   ],
+   "vision_tower.layers.7.layer_norm1.weight": [
+    768
+   ],
+   "vision_tower.layers.7.layer_norm2.bias": [
+    768
+   ],
+   "vision_tower.layers.7.layer_norm2.weight": [
+    768
+   ],
+   "vision_tower.layers.7.mlp.lin1.bias": [
+    3072
+   ],
+   "vision_tower.layers.7.mlp.lin1.weight": [
+    3072,
+    768
+   ],
+   "vision_tower.layers.7.mlp.lin2.bias": [
+    768
+   ],
+   "vision_tower.layers.7.mlp.lin2.weight": [
+    768,
+    3072
+   ],
+   "vision_tower.layers.8.attn.proj.bias": [
+    768
+   ],
+   "vision_tower.layers.8.attn.proj.weight": [
+    768,
+    768
+   ],
+   "vision_tower.layers.8.attn.qkv.bias": [
+    2304
+   ],
+   "vision_tower.layers.8.attn.qkv.weight": [
+    2304,
+    768
+   ],
+   "vision_tower.layers.8.attn.rel_pos_h": [
+    127,
+    64
+   ],
+   "vision_tower.layers.8.attn.rel_pos_w": [
+    127,
+    64
+   ],
+   "vision_tower.layers.8.layer_norm1.bias": [
+    768
+   ],
+   "vision_tower.layers.8.layer_norm1.weight": [
+    768
+   ],
+   "vision_tower.layers.8.layer_norm2.bias": [
+    768
+   ],
+   "vision_tower.layers.8.layer_norm2.weight": [
+    768
+   ],
+   "vision_tower.layers.8.mlp.lin1.bias": [
+    3072
+   ],
+   "vision_tower.layers.8.mlp.lin1.weight": [
+    3072,
+    768
+   ],
+   "vision_tower.layers.8.mlp.lin2.bias": [
+    768
+   ],
+   "vision_tower.layers.8.mlp.lin2.weight": [
+    768,
+    3072
+   ],
+   "vision_tower.layers.9.attn.proj.bias": [
+    768
+   ],
+   "vision_tower.layers.9.attn.proj.weight": [
+    768,
+    768
+   ],
+   "vision_tower.layers.9.attn.qkv.bias": [
+    2304
+   ],
+   "vision_tower.layers.9.attn.qkv.weight": [
+    2304,
+    768
+   ],
+   "vision_tower.layers.9.attn.rel_pos_h": [
+    27,
+    64
+   ],
+   "vision_tower.layers.9.attn.rel_pos_w": [
+    27,
+    64
+   ],
+   "vision_tower.layers.9.layer_norm1.bias": [
+    768
+   ],
+   "vision_tower.layers.9.layer_norm1.weight": [
+    768
+   ],
+   "vision_tower.layers.9.layer_norm2.bias": [
+    768
+   ],
+   "vision_tower.layers.9.layer_norm2.weight": [
+    768
+   ],
+   "vision_tower.layers.9.mlp.lin1.bias": [
+    3072
+   ],
+   "vision_tower.layers.9.mlp.lin1.weight": [
+    3072,
+    768
+   ],
+   "vision_tower.layers.9.mlp.lin2.bias": [
+    768
+   ],
+   "vision_tower.layers.9.mlp.lin2.weight": [
+    768,
+    3072
+   ],
+   "vision_tower.neck.conv1.weight": [
+    256,
+    768,
+    1,
+    1
+   ],
+   "vision_tower.neck.conv2.weight": [
+    256,
+    256,
+    3,
+    3
+   ],
+   "vision_tower.neck.layer_norm1.bias": [
+    256
+   ],
+   "vision_tower.neck.layer_norm1.weight": [
+    256
+   ],
+   "vision_tower.neck.layer_norm2.bias": [
+    256
+   ],
+   "vision_tower.neck.layer_norm2.weight": [
+    256
+   ],
+   "vision_tower.patch_embed.projection.bias": [
+    768
+   ],
+   "vision_tower.patch_embed.projection.weight": [
+    768,
+    3,
+    16,
+    16
+   ],
+   "vision_tower.pos_embed": [
+    1,
+    64,
+    64,
+    768
+   ]
+  }
+ }
+}

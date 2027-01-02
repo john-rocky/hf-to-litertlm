@@ -56,6 +56,8 @@ def limit_of(count, room, limit, name):
 
 
 def allowance(row, tokens):
+    if row["set"] == "long":
+        return min(tokens or TOKENS, TOKENS)
     if row["set"] in CHATS:
         return tokens or CHAT_TOKENS
     return tokens or (COPY_TOKENS if row["set"] == "copies" else TOKENS)

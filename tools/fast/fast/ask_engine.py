@@ -22,7 +22,7 @@ def mode_notes(heads, same_prompts):
     if states[0] != states[1]:
         labels = {True: "on", False: "off", None: "unrecorded"}
         yield f"Drafts differ (REFERENCE {labels[states[0]]}, NEW {labels[states[1]]})."
-        ignore = {"drafts", "regraded"}
+        ignore = {"drafts", "regraded", "template_prompts"}
         if (set(states) == {True, False} and same_prompts and old["sha256"]
                 and {k: v for k, v in old.items() if k not in ignore} == {k: v for k, v in new.items() if k not in ignore}):
             yield "The same model file was asked both ways with otherwise matching settings. This pair shows what drafts change."
@@ -36,6 +36,36 @@ def on_day(template, day):
     if "strftime_now" in re.sub(r"\bstrftime_now\s+is\s+(not\s+)?defined\b", "", text):
         raise Unusable("The date in this template could not be fixed for the comparison.")
     return text
+
+
+def template_prompts(engine, lm, template):
+    from .chat_template import AGAIN, ASSISTANT, SYSTEM, USER
+    from .check_template import prompt_writer
+    from .tool_calls import FIRST, RESULT, TOOL, call
+
+    write = prompt_writer(engine, lm)
+    override = None
+    if "strftime_now" in template:
+        try:
+            override = on_day(template, "2000-01-02")
+        except (Unusable, ValueError):
+            return {}
+
+    def prompt(messages, **context):
+        try:
+            return write(messages, context, override)
+        except (RuntimeError, ValueError):
+            return None
+
+    second = [USER, ASSISTANT, AGAIN]
+    found = {"second turn": prompt(second)}
+    for mode in (False, True):
+        name = "second turn, thinking " + ("on" if mode else "off")
+        found[name] = prompt(second, enable_thinking=mode) if "enable_thinking" in template else found["second turn"]
+    found["system message"] = prompt([SYSTEM, *second])
+    found["tool definition"] = prompt([USER], tools=[TOOL])
+    found["tool call and result"] = prompt([USER, call(FIRST), RESULT], tools=[TOOL])
+    return found
 
 
 def room_of(path, details=None, template=None, day=None):
@@ -56,7 +86,9 @@ def room_of(path, details=None, template=None, day=None):
         room = 0
     if room <= 0:
         raise Unusable("Use a model file that says how many tokens its context holds.")
-    if details is not None and stored_marks(meta):
+    if details is None:
+        return room
+    if stored_marks(meta):
         from .chat_template import TemplateError, complete_turns
 
         details["named_channels"] = True
@@ -64,7 +96,8 @@ def room_of(path, details=None, template=None, day=None):
             details["thinking_switch"] = complete_turns(template or meta.jinja_prompt_template, {}).can_think
         except TemplateError:
             raise Unusable(BAD_TEMPLATE) from None
-    if details is not None and meta.jinja_prompt_template:
+    details["file_template"] = meta.jinja_prompt_template
+    if meta.jinja_prompt_template:
         details["embedded_template"] = hashlib.sha256(meta.jinja_prompt_template.encode()).hexdigest()
         if day and "strftime_now" in meta.jinja_prompt_template:
             details["fixed_template"] = on_day(meta.jinja_prompt_template, day)
@@ -182,11 +215,12 @@ def main(path, cache):
         think = ask_mode(settings["think"], named, details.get("thinking_switch"))
         replay = details.get("past") == "author"
         with lm.Engine(path, backend=where, max_num_tokens=room, enable_benchmark=True, **more) as engine:
+            fixed = details.pop("fixed_template", None)
+            source = details.pop("file_template", None)
+            if source is not None and settings.get("template_prompts", True):
+                details["template_prompts"] = template_prompts(engine, lm, source)
             override = settings["chat_template"]
-            if override is not None:
-                override = override_for(override, think)
-            else:
-                override = details.pop("fixed_template", None)
+            override = override_for(override, think) if override is not None else fixed
 
             def conversation():
                 return engine.create_conversation(

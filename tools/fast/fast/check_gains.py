@@ -61,7 +61,7 @@ def compare_gains(graph, signature, gains, all_of_them, spread, groups, last_inp
         elif not all_of_them and "logits" not in outputs and place >= last_input and len(there) < len(wanted):
             # Only the last projection and what follows it can lose gains in a cache-only prompt.
             if spread or place == last_input:  # the last key is still needed
-                wanted = [w for w in wanted if not (place[0] == last or place == last_input and "gain qn" in w[0])]
+                wanted = [w for w in wanted if not (place[0] == last or place == last_input and ("gain qn" in w[0] or "gain idx_qn" in w[0]))]
             else:
                 wanted = [w for w in wanted if any(matches(w[1], x) for x in there)]
         for n, (words, tensor) in enumerate(wanted):

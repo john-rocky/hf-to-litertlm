@@ -9,11 +9,11 @@ from fast.container import Source
 from fast.old_graph import BITS, Model
 
 
-def header(c):
+def header(c, writer=qwen_graph, first=qwen_eye.PATCH):
     rng = np.random.default_rng(42)
     # Distinct gains, biases and scales let the binder share only matching rows.
     weights = {key: rng.standard_normal(shape, dtype="f4") for key, shape in c.shapes() if len(shape) == 1}
-    weights[qwen_eye.PATCH] = np.zeros(dict(c.shapes())[qwen_eye.PATCH], "f4")
+    weights[first] = np.zeros(dict(c.shapes())[first], "f4")
 
     def scales(matrix, start, count):
         if matrix.steps is None:
@@ -21,7 +21,7 @@ def header(c):
         return matrix.steps[start:start + count].tobytes()
 
     with patch.object(picture_graph.Projection, "scales", scales):
-        packed = qwen_graph.encoder(c, weights)
+        packed = writer.encoder(c, weights)
     return Model(Source(packed.graph_header))
 
 

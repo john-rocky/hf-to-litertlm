@@ -32,6 +32,7 @@ from .pack import PAGE, with_oldest_runtime
 from .regraph import Stretch, Uses, read_tables, sweep, take_out, written
 from .report import other_senses
 from .skim import Skim
+from .stop_list import StopList
 
 
 # Notes inside a graph that say nothing about single operators. Others may: "model_control_dependencies" is a list of their numbers.
@@ -358,6 +359,7 @@ class Plan:
             raise nothing
         self.facts += [x for x in [other_senses(container)] if x]
         self.lines = LineEnds(container)
+        self.stops = StopList(container, only=None, lines=self.lines)
         self.found, self.claims, self.order = found, {}, {}
         for name in dict.fromkeys(name for _, claims in found for name in claims):
             count = self.skim.signatures[name].graph.count
@@ -431,6 +433,10 @@ class Plan:
                 if "bytes_saved" in self.report:
                     self.report["bytes_saved"] += self.lifts.graph.size - sum(map(len, new))
             data = self.lines.data(s) if new is None else new
+            if s is self.stops.token:
+                data = self.stops.tokenizer
+            if s is self.stops.section:
+                data = self.stops.packed
             if self.runtime and s.kind == ABOUT:
                 first = contract.oldest_runtime(self.skim.model)
                 data = with_oldest_runtime(s.number, data, max(first, self.activation_runtime, key=version))

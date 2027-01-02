@@ -82,6 +82,53 @@ def command(old, new=None, report=None, **kwargs):
 
 
 class Comparison(unittest.TestCase):
+    def test_examples_from_the_scored_pair(self):
+        archive, matched = pair(1), pair(1)
+        for (head, rows), sets in zip(archive, (questions.DEFAULTS, questions.SHORT)):
+            head.update(sets=list(sets), set_sha256=dict.fromkeys(sets, "c" * 64))
+            for name in sets[1:]:
+                rows.extend(sample(name, 1)[1])
+        archive[0][1][-1]["text"] = "Turn around. " * 4
+        for head, rows in matched:
+            head["sets"] = ["long"]
+            rows[:] = sample("long", 1)[1]
+            rows[0]["text"] = "We arrived."
+        result, text = self.compare_pairs(archive, matched)
+        self.assertEqual(result["sets"]["long"]["only_reference_repeated"], 0)
+        self.assertNotIn("only reference, long-1", text)
+        matched[1][1][0]["text"] = "Come back. " * 4
+        result, text = self.compare_pairs(archive, matched)
+        self.assertEqual(result["sets"]["long"]["only_new_repeated"], 1)
+        self.assertEqual(text.count("only new, long-1"), 1)
+
+    def test_old_defaults_on_either_side(self):
+        old, new = both_wordings(1000)
+        for (head, rows), sets in ((old, questions.SHORT), (new, questions.DEFAULTS)):
+            head.update(sets=list(sets), questions_sha256="b" * 64 if "long" in sets else "a" * 64,
+                        set_sha256=dict.fromkeys(sets, "c" * 64))
+            for name in sets[2:]:
+                rows.extend(sample(name, questions.SIZES[name])[1])
+        for a, b in ((old, new), (new, old), (old, old)):
+            result, text = self.compare_pairs((a, b))
+            self.assertEqual(result["word"], "CLEAR")
+            self.assertEqual(set(result["sets"]), set(questions.SHORT))
+            self.assertIn("long was not compared", text)
+            self.assertIn("only", text.split("long was not compared")[1].splitlines()[0])
+        old[0]["set_sha256"]["problems"] = "0" * 64
+        self.assertEqual(right.verdict(old, new)["word"], "VOID")
+        old[0].pop("set_sha256")
+        self.assertEqual(right.verdict(new, old)["word"], "CLEAR")
+        old[1][0]["prompt_sha256"] = "0" * 64
+        self.assertEqual(right.verdict(old, new)["word"], "VOID")
+
+    def test_template_notes_across_batches(self):
+        first, second = both_wordings(1000), both_wordings(1000, "2")
+        for pair in (second, first):
+            for (head, _), text in zip(pair, ("one", "two")):
+                head["template_prompts"] = {"second turn": text}
+            found = right.verdict(*first, more=[second])
+            self.assertEqual(sum("second turn differs" in note for note in found["look_at"]), 1)
+
     def test_both_wordings_from_the_start_are_needed_for_clear(self):
         for runs in (pair(1000), both_wordings(1000, "2")):
             with self.subTest(sets=runs[0][0]["sets"]):
@@ -187,6 +234,24 @@ class Comparison(unittest.TestCase):
         self.assertEqual((both["calculations"], both["calculations_up"], both["calculations_down"]), (2000, 10, 22))
         self.assertEqual(both["p"], sums["p"])
 
+    def test_errors_in_one_thousand(self):
+        first = both_wordings(1000)
+        for row in first[0][1][:60] + first[1][1][60:120]:
+            row.update(right=False)
+        self.assertEqual(right.verdict(*first)["word"], "OPEN")
+        for side, word in ((1, "BELOW"), (0, "VOID")):
+            for count, expected in ((10, "CLEAR"), (19, word)):
+                with self.subTest(side=side, count=count):
+                    second = both_wordings(1000, "2")
+                    for run in second:
+                        for row in run[1][:count]:
+                            row.update(right=False)
+                    for row in second[side][1][:count]:
+                        row.update(tokens=None, text="")
+                    result = right.verdict(*first, more=[second])
+                    self.assertEqual(result["word"], expected)
+                    self.assertEqual(result["sets"]["sums"]["questions"], 2000)
+
     def test_final_open(self):
         first, second = both_wordings(1000), both_wordings(1000, "2")
         for row in first[0][1][:40] + first[1][1][40:100]:
@@ -240,6 +305,21 @@ class Comparison(unittest.TestCase):
         self.assertEqual(result["sets"]["only2"]["word"], "CLEAR")
         self.assertEqual(result["both"]["calculations"], 1000)
         self.assertNotIn("next 1,000", text)
+
+    def test_effective_long_cap(self):
+        short = both_wordings(1000)
+        long = []
+        for head, rows in short:
+            head["tokens"] = 3000
+            replies = sample("long", 40)[1]
+            for row in replies:
+                row.update(text="A short story.", said=None)
+            long.append((head | dict(sets=["long"], tokens=None, set_sha256={"long": "a" * 64}), replies))
+        for first, second in ((short, long), (long, short)):
+            self.assertEqual(right.verdict(*first, more=[second])["word"], "CLEAR")
+        for head, rows in long:
+            head["tokens"] = 512
+        self.assertEqual(right.verdict(*short, more=[long])["word"], "VOID")
 
     def test_settings_match_across_pairs_even_when_each_pair_agrees(self):
         first = both_wordings(5)

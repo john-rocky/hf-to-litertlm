@@ -26,7 +26,7 @@ class DefaultContext(unittest.TestCase):
     def test_small(self):
         defaults = dict.fromkeys(TYPES, 4096)
         # Four query heads share one stored head here, and 4 x 1,024 prompt tokens equal 4,096 slots.
-        defaults.update(dict.fromkeys(("minicpm5_moe", "glm4_moe_lite", "deepseek_v3", "mistral4", "bailing_hybrid"), 4032), dory2=512)
+        defaults.update(dict.fromkeys(("minicpm5_moe", "glm4_moe_lite", "deepseek_v2", "deepseek_v3", "mistral4", "bailing_hybrid"), 4032), dory2=512)
         self.assertEqual({kind: to_config(settings(kind)).cache for kind in TYPES}, defaults)
 
     def test_routed_width(self):

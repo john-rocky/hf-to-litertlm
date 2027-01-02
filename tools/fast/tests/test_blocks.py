@@ -86,8 +86,44 @@ class BlocksTest(unittest.TestCase):
                 matrices = {k: s for k, s in read_hf.shapes(c).items() if "." in k and len(s) == 2}
                 self.assertEqual(blocks.scale_bytes(matrices, "32"), 4278190080 * layers // 80)
                 with self.assertRaisesRegex(Refused, "2 GiB.*" + advice):
-                    run_model(folder, new, "--bits", 4, "--context", 256)
+                    run_model(folder, new, "--bits", 4, "--context", 256, "--scales", 32)
                 self.assertFalse(new.exists())
+
+    def test_readme_scale_fallbacks(self):
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+        careful = next(line for line in readme.splitlines() if line.startswith("With `--bits 4`, `model`"))
+        for size in (32, 64, 128):
+            self.assertIn(str(size), careful)
+        self.assertIn("2 GiB", careful)
+
+    def test_large_defaults(self):
+        import json
+        import tempfile
+        from fast.errors import Refused
+        from test_original import run_model, write_original
+        from three_checkpoints import published, SEED
+
+        with tempfile.TemporaryDirectory() as path:
+            folder = Path(path)
+            cases = ((SEED, 1, 64, 32), ("qwen3_moe", 80, 64, 32), ("llama", 80, 128, 32), ("llama", 156, 128, 64))
+            for kind, layers, size, output in cases:
+                write_original(folder, kind, num_hidden_layers=layers, hidden_size=8192, num_attention_heads=64,
+                               num_key_value_heads=8, intermediate_size=28672, vocab_size=128256)
+                if kind == SEED:
+                    (folder / "config.json").write_text(json.dumps(published(SEED)))
+                with (self.subTest(kind=kind, layers=layers), mock.patch("fast.model.cpu_budget.build", side_effect=StopIteration) as build,
+                      mock.patch("builtins.print") as told):
+                    with self.assertRaises(StopIteration):
+                        run_model(folder, folder / "new.litertlm", "--bits", 4, "--context", 256)
+                    a = build.call_args.args[2]
+                    self.assertEqual(a.scales["q"], size)
+                    self.assertEqual(a.scales["head"], output)
+                    if kind == "qwen3_moe":
+                        self.assertEqual(a.scales["expert_gate"], 32)
+                    self.assertIn(f"--scales {size}", a.origin["made_with"])
+                    self.assertEqual(sum(f"--scales {size}" in str(call) for call in told.call_args_list), 1)
+            with self.assertRaisesRegex(Refused, "2 GiB"):
+                run_model(folder, folder / "new.litertlm", "--bits", 4, "--context", 256, "--output-scales", 32)
 
     def test_try_size_advice(self):
         import tempfile

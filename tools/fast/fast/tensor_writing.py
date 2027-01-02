@@ -115,7 +115,11 @@ def replies(model, prompts, most, ends=(), sample=False):
     torch.use_deterministic_algorithms(known and not sample)  # sampling adds up chances, and CUDA has no repeatable form of that sum
     while order:
         progress.place(len(found) + 1, len(prompts), "text")
-        part, order = order[:size], order[size:]
+        count = min(size, len(order))
+        if model.original.config.learned_positions:
+            while len(prompts[order[count - 1]]) != len(prompts[order[0]]):
+                count -= 1
+        part, order = order[:count], order[count:]
         n = max(len(prompts[i]) for i in part)
         memory, tokens = Memory(model, len(part), n + most), []
         last, own = opened(model, memory, [prompts[i] for i in part], n)

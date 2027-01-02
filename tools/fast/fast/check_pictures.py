@@ -80,7 +80,7 @@ def positions(c, height, width):
     return np.exp(1j * np.stack(angles[::2] + angles[1::2], axis=-1))
 
 
-def attend(q, k, v, phases, c, pool=None, lowest=None):
+def attend(q, k, v, phases, c, pool=None, lowest=None, *, masked=True):
     def heads(x):
         return x.reshape(-1, c.heads, c.head).transpose(1, 0, 2)
 
@@ -110,7 +110,7 @@ def attend(q, k, v, phases, c, pool=None, lowest=None):
     lows = list((pool.map if pool else map)(part, jobs))
     if lowest is not None:
         score = min(lows)
-        if score < HIDE_OTHERS + NEAR:
+        if masked and score < HIDE_OTHERS + NEAR:
             raise Refused(f"Picture attention {len(lowest)} has a real score of {score:.6g} near or below the mask at {HIDE_OTHERS:g}.")
         lowest.append(score)
     return out.reshape(q.shape)
@@ -183,8 +183,8 @@ def inputs(c, rgb, height, width):
     return images, xy
 
 
-def error(got, expected):
-    return float(np.linalg.norm(got - expected) / max(np.linalg.norm(expected), 1e-12))
+def error(got, expected, least=1e-12):
+    return float(np.linalg.norm(got - expected) / max(np.linalg.norm(expected), least))
 
 
 def check(same, what, label):
@@ -192,10 +192,10 @@ def check(same, what, label):
         raise Refused(f"The picture check failed for {label} at {what}.")
 
 
-def compare(got, original, prediction, label, name, bits):
+def compare(got, original, prediction, label, name, bits, least=1e-12):
     """Measure the total change and reject differences unexplained by rounding."""
-    change = error(got, original)
-    residual = error(got, prediction)
+    change = error(got, original, least)
+    residual = error(got, prediction, least)
     check(np.isfinite(change) and residual < .001, f"{name} (relative error {change:.4g}, unexplained {residual:.4g})", label)
     if change >= .5:
         raise Refused(f"The {bits}-bit encoder weights do not carry the picture for {label} (relative error {change:.4g}).")

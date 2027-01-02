@@ -129,7 +129,7 @@ def correction(name, n):
     return bias
 
 
-def trials(name, n, k, corrected, batch):
+def trials(name, n, k, corrected, batch, *, softmax=False):
     """Rotate the first expert one place per row. Every expert visits every rank."""
     order = random(name + " choices", n).argsort()
     ranks = np.arange(k)
@@ -147,7 +147,11 @@ def trials(name, n, k, corrected, batch):
             prob = np.full((count, n), .35)
             prob[rows, chosen] = best
             prob -= offsets
-            yield np.log(prob / (1 - prob)), offsets, chosen
+            if softmax:
+                # All rows have the same sum. Normalize the correction by it too.
+                yield np.log(prob), offsets / prob[0].sum(), chosen
+            else:
+                yield np.log(prob / (1 - prob)), offsets, chosen
         else:
             scores = np.full((count, n), -1.)
             scores[rows, chosen] = np.linspace(2., 0., k)
@@ -206,6 +210,21 @@ def check_router(part, layer, config, scale):
         refuse("FULLY_CONNECTED")
     product, factor = part.scale()
     epsilon = 0.
+    before = made.get(part.choice.uncorrected)
+    if before and before.kind == "SOFTMAX" and "bias" in part.weights:
+        # A softmax before the correction has to include the losing experts.
+        same(before.inputs[0], part.router.outputs[0], "SOFTMAX")
+        selected, denominator = need(shares, "DIV").inputs
+        total, minimum = part.operands(need(denominator, "MAXIMUM"))
+        same(summed(need(total, "SUM")), selected, "SUM")
+        if not minimum.place or minimum in made or prod(minimum.shape) != 1 or minimum.type != "FLOAT32":
+            refuse("MAXIMUM")
+        floor = float(minimum.values().item())
+        kind = ("corrected", floor, 0.)
+        if not 0 < floor < np.inf or scale not in (None, kind):
+            refuse("MAXIMUM")
+        try_router(part, layer, part.weights["bias"], n, k, tokens, None, True, 0., floor)
+        return kind
     if product and product.kind == "SLICE" and config.conv_length == 3 and not config.linear_heads:
         if factor is None:
             refuse("MUL")
@@ -265,8 +284,8 @@ def check_router(part, layer, config, scale):
         else:
             selected, floor = need(log.inputs[0], "MAXIMUM").inputs
             number(floor, 2**-14, "MAXIMUM")
-    elif not config.blocks and factor is None and not config.channel_gates:
-        selected = shares
+    elif not config.blocks and not config.channel_gates:
+        selected = product.outputs[0]
     else:
         refuse(product.kind)
     normalized = product.kind in ("DIV", "SOFTMAX")
@@ -307,7 +326,7 @@ def check_router(part, layer, config, scale):
     return scale
 
 
-def try_router(part, layer, bias, n, k, tokens, factor, normalized, epsilon):
+def try_router(part, layer, bias, n, k, tokens, factor, normalized, epsilon, floor=None):
     """Run only the old router, from its projection to its local indices and shares."""
     branch = copy(part)
     branch.inputs, branch.outputs = part.router.outputs, part.routed
@@ -321,11 +340,17 @@ def try_router(part, layer, bias, n, k, tokens, factor, normalized, epsilon):
                  if t is not None and t is not bias and t not in part.makers and t.place}
     # Prepare the answers for many single-token calls together.
     batch = max(1, n // (2 * tokens)) * tokens
-    for scores, offsets, chosen in trials(f"{layer}.expert_router", n, k, True, batch):
+    for scores, offsets, chosen in trials(f"{layer}.expert_router", n, k, True, batch, softmax=bool(floor)):
         constants[bias] = offsets.reshape(bias.shape)
-        expected = 1 / (1 + np.exp(-np.take_along_axis(scores, chosen, axis=1)))
-        if normalized:
-            expected /= expected.sum(-1, keepdims=True) + (epsilon or 1e-20)
+        if floor:
+            p = np.exp(scores)
+            p /= p.sum(-1, keepdims=True)
+            expected = np.take_along_axis(p, chosen, 1)
+            expected /= np.maximum(expected.sum(-1, keepdims=True), floor)
+        else:
+            expected = 1 / (1 + np.exp(-np.take_along_axis(scores, chosen, axis=1)))
+            if normalized:
+                expected /= expected.sum(-1, keepdims=True) + (epsilon or 1e-20)
         expected *= factor or 1.
         rows = np.arange(len(scores) + (-len(scores) % tokens)) % len(scores)
         try:
@@ -377,7 +402,7 @@ def prove_choices(model, c, weights, stand_in, limit):
             return probes[key] if key in probes else stand_in(t)
 
         from . import expert_groups
-        probes_by_rank = expert_groups.trials(m, h) if getattr(m, "groups", 1) > 1 else trials(router, n, k, m.bias, h)
+        probes_by_rank = expert_groups.trials(m, h) if getattr(m, "groups", 1) > 1 else trials(router, n, k, m.bias, h, softmax=bool(m.minimum))
         # All groups and all experts tie at once. The lower indices must win.
         tie = np.zeros((1, n)), np.zeros(n) if m.bias else None, None
         for scores, offsets, _ in chain(probes_by_rank, [tie]):

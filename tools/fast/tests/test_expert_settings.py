@@ -29,6 +29,15 @@ EXPECTED = {
 
 
 class Defaults(unittest.TestCase):
+    def test_dynamic_qwen3(self):
+        raw = sample("qwen3_moe")[0]
+        for key, name in (("rope_parameters", "rope_type"), ("rope_scaling", "type")):
+            with self.subTest(key=key):
+                settings = raw | {key: {name: "dynamic", "factor": 2., "rope_theta": 10_000_000}}
+                checked = check_checkpoint.dimensions(settings, 256)
+                self.assertEqual(checked.theta, 10_000_000)
+                self.assertEqual(checked, to_config(settings, 256))
+
     def test_one_missing_key(self):
         small = [sample(k)[0] for k in CLASSES]
         small += [BASE | OWN[k] | dict(model_type=k, architectures=[name]) for k, name in CLASSES.items()]

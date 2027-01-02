@@ -1,5 +1,6 @@
 """Last checks when the finished decoder is bigger than available memory."""
 import json
+import shlex
 import subprocess
 from argparse import ArgumentParser
 from contextlib import redirect_stdout
@@ -37,6 +38,77 @@ class Memory(Folder):
         self.assertEqual(code, result["exit"])
         return new, result, text.getvalue()
 
+    def test_tune_has_no_file_to_test_after_a_stop(self):
+        space = dict(available_bytes=1, runtime_bytes=100)
+        path = self.folder / ".tune-temporary" / "new.litertlm"
+        file = SimpleNamespace(path=path, decoder=SimpleNamespace(slots=lambda: 64), passes=None, spread=False,
+                               rounding="plain", only_on_a_gpu=False, model_command="")
+        for stage in ("answers", "opens"):
+            lines = [] if stage == "opens" else [("answers", check_memory.stopped(space, self.folder, path, "answers"))]
+            with (self.subTest(stage=stage), patch.object(check_original.check_checkpoint, "original"),
+                  patch.object(check_original, "checks", return_value=lines), patch.object(check_memory, "shortage", return_value=space)):
+                [(name, line)] = check_original.checkpoint_lines(self.folder, file, False, 1, tuned=True)
+                self.assertEqual(name, stage)
+                self.assertNotIn(str(path), str(line))
+                self.assertIn("run the same command", line.sentence)
+
+    def test_model_retry_keeps_example(self):
+        write_original(self.folder, "llama")
+        example = self.folder / "somebody's question.txt"
+        example.write_text("Tell me more.")
+        with patch.object(check_memory, "parallel", SimpleNamespace(available=lambda: 0)):
+            new, result, text = self.command("small", "--context", "256", "--bits", "8", "--example", str(example))
+        self.assertEqual(result["exit"], 1, text)
+        retries = {c["name"]: c["retry"] for c in result["test"]["checks"] if "retry" in c}
+        self.assertEqual(set(retries), {"answers", "opens"})
+        for name, retry in retries.items():
+            expected = test_command(self.folder, waiting_name(new), gpu=name == "opens")
+            self.assertEqual(shlex.split(retry), shlex.split(expected) + ["--example", str(example)])
+            self.assertIn(retry, text)
+
+    def test_retry_keeps_example(self):
+        space = dict(available_bytes=1, runtime_bytes=100)
+        example = self.folder / "somebody's question.txt"
+        example.write_text("Tell me more.")
+        file = SimpleNamespace(path=self.folder / "new.litertlm", decoder=SimpleNamespace(slots=lambda: 64), passes=None, spread=False,
+                               rounding="plain", only_on_a_gpu=False, tuned=False, model_command=f"model --example FILE (sha256 {pack.digest_of(example)})")
+        for stage in ("answers", "opens"):
+            lines = [] if stage == "opens" else [("answers", check_memory.stopped(space, self.folder, file.path, "answers"))]
+            with (self.subTest(stage=stage), patch.object(check_original.check_checkpoint, "original"),
+                  patch.object(check_original, "checks", return_value=lines), patch.object(check_memory, "shortage", return_value=space)):
+                [(name, line)] = check_original.checkpoint_lines(self.folder, file, False, 1, example=example)
+                self.assertEqual(name, stage)
+                retry = line.details["retry"]
+                self.assertIn(retry, line.sentence)
+                self.assertEqual(shlex.split(retry), shlex.split(test_command(self.folder, file.path, gpu=stage == "opens")) + ["--example", str(example)])
+
+    def test_tune_retry_needs_another_report(self):
+        from fast import tune
+
+        a = SimpleNamespace(old=Path("old"), new=self.folder / "new.litertlm", text=None, device="cpu", threads=1,
+                            json=str(self.folder / "report.json"), no_test=False)
+        old = SimpleNamespace(container=SimpleNamespace(system={}))
+        line = check_memory.stopped(dict(available_bytes=1, runtime_bytes=100), self.folder, None, "answers")
+        with (patch.object(tune.tune_file, "fingerprint"), patch.object(tune.tune_file, "write"), patch.object(tune.tune_file, "verify"),
+              patch.object(tune, "File"), patch.object(tune, "checkpoint_lines", return_value=[("answers", line)]),
+              redirect_stdout(StringIO()) as out):
+            self.assertEqual(tune.publish(a, self, old, "digest", ({}, 1, .01)), 1)
+        check = json.loads(Path(a.json).read_text())["test"]["checks"][0]
+        for words in (out.getvalue(), check["sentence"], check["retry"]):
+            self.assertIn("--json", words)
+            self.assertIn("new report name", words)
+
+    def test_choice_has_no_final_name_yet(self):
+        write_original(self.folder, "llama")
+        with patch.object(check_memory, "parallel", SimpleNamespace(available=lambda: 0)):
+            new, result, text = self.command("child", "--context", "256", "--bits", "8", "--original-side", str(self.folder / "original"))
+        self.assertEqual(result["exit"], 1, text)
+        for line in text.splitlines():
+            if "STOPPED" in line or line.startswith("unchecked "):
+                self.assertNotIn(waiting_name(new), line)
+                self.assertIn("run the same command", line)
+        self.assertIn("STOPPED", text)
+
     def test_experts(self):
         before, author = checkpoint(self.folder)
         size = before.stat().st_size
@@ -71,6 +143,7 @@ class Memory(Folder):
             for name in ("answers", "opens"):
                 self.assertFalse(lines[name]["passed"] or lines[name]["finished"] or lines[name]["again"])
                 self.assertIn("STOPPED", next(line for line in text.splitlines() if line.startswith(name)))
+                self.assertIn(test_command(self.folder, path), lines[name]["sentence"])
             self.assertIn(test_command(self.folder, path), text.splitlines()[-1])
             self.assertNotIn("talk to it", text)
             self.assertIn("fast.check_texts", calls)

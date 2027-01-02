@@ -28,7 +28,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import bailing, bailing_file, check_expert_weights, check_nemotron, mixtures, check_checkpoint
+from . import bailing, bailing_file, classic, check_classic, check_expert_weights, check_nemotron, check_olmicro, mixtures, check_checkpoint
 from .check_sources import NUMBERS, Tensor, mapped_tensor, delta_projections
 from .check_fp8 import CheckedScales
 from .check_gains import compare_gains as _compare_gains
@@ -38,6 +38,7 @@ from .check_stopped import NotFinished
 from .check_one_block import one_block, plain_rows, text_bounds
 from .given import context_for
 from .hf_config import TYPES, settled
+from .wholes import IDEFICS, LLAVA, llava_ties
 from .product_places import BACK, by_place, first_product, stored_by_place
 from .quantize import LARGEST_BLOCK_SCALE, LEAST_BLOCK_SCALE, as_stored
 
@@ -73,10 +74,15 @@ NOT_THE_DECODER = (  # what may stand beside it in a checkpoint; the file has no
     "vision_encoder.", "vision_projection.", "visual.", "vision_tower.", "multi_modal_projector.", "merger.", "mtp.", "vpm.", "resampler.", "apm.", "audio_projection_layer.", "tts.",
 )
 FROM_ONE = "qwen3_5_text", "qwen3_5_moe_text", "qwen3_next"  # gains are stored as the excess over one
+GRANITE_EXPERTS = {
+    "router.layer.weight": "gate.weight", "router.weight": "gate.weight",
+    "input_linear.weight": "experts.gate_up_proj", "experts.gate_up_proj": "experts.gate_up_proj",
+    "output_linear.weight": "experts.down_proj", "experts.down_proj": "experts.down_proj",
+}
 GATE_IN_Q = (*FROM_ONE, "minicpm5_moe")
 FROM_ONE_NORMS = "first norm", "second norm", "qn", "kn", "last norm"
 ENDS = {"embed_tokens.weight": "table", "norm.weight": "last norm", "embedding_norm.weight": "last norm", "lm_head.weight": "head"}
-ANSWER = "channel_gate ", "head gate ", "z "  # what of the last layer only the answer needs: a prompt graph that ends with the states has no such product
+ANSWER = "channel_gate ", "head gate ", "z ", "idx_q "  # what of the last layer only the answer needs: a prompt graph that ends with the states has no such product
 
 
 def compare_with_original(file, folder, threads, by_text=None):
@@ -113,7 +119,7 @@ def compare_with_original(file, folder, threads, by_text=None):
         from .check_cache import balanced
         return compare(file, balanced(file, read_model(folder, context_for(file.decoder.slots()), file.passes)), threads, by_text)
     try:
-        original, extra, passes, groups, tied = _original(Path(folder), file.blocks)
+        original, extra, passes, groups, tied = _original(Path(folder), file.blocks, file)
     except Refused as why:
         return Line(False, str(why))
     if file.spread and not extra:
@@ -174,7 +180,7 @@ def compare_with_original(file, folder, threads, by_text=None):
                     # A cache-only prompt with separate projections stops after k and v.
                     # Require the exact pair from decode, whose q is checked too.
                     full = stored["decode"].get(place, [])
-                    if (between and "logits" not in file.decoder.ports(signature)[1]
+                    if ("logits" not in file.decoder.ports(signature)[1]
                             and [words.split()[0] for words, *_ in parts] == ["q", "k", "v"]
                             and len(full) == 3 and [m.identity for m in stack] == [m.identity for m in full[1:]]):
                         parts = parts[1:]
@@ -190,10 +196,13 @@ def compare_with_original(file, folder, threads, by_text=None):
                         stack = [*stack[:-1], router]
                 learned = trained and place not in ((count, 4), (count, 5))
                 jobs.append((signature, parts, stack, "trained" if learned else by_text))
-        faults = (check_nemotron.compare_gains(file.decoder, signature, gains) if file.blocks else
+        faults = (check_classic.vectors(file.decoder, signature, original, count) if (None, "last norm bias") in original else
+                  check_nemotron.compare_gains(file.decoder, signature, gains) if file.blocks else
                   _compare_gains(file.decoder, signature, gains, signature == "decode", bool(file.spread), groups, last_input, trained, rank_steps))
         wrong += [f"{signature}, {fault}" for fault in faults]
     last = next(reversed(wanted))
+    if (None, "last norm bias") in original:
+        gains = {key: t for key, t in original.items() if "norm" in key[1]}
     heads = {m.identity for places in stored.values() for m in places.get(last, [])}
     try:
         lookups = tables(file)
@@ -269,10 +278,28 @@ def compare_with_original(file, folder, threads, by_text=None):
     if trained and fitted:
         details["trained"] = True
         return Line(True, f"{matrices_checked} matrices in place, trained rows at most {off:.2f} times plain squared error, norms within bounds", details)
-    return Line(True, f"{text}; {len(gains)} vectors are the same to the last bit{floors}", details)
+    text += f"; {len(gains)} vectors are the same to the last bit{floors}"
+    if isinstance(original.get((None, "table")), check_olmicro.Table):
+        text += ". The Olmicro state shapes match the checkpoint."
+    return Line(True, text, details)
 
 
-def _original(folder, blocks=()):
+class MediaTable:
+    """Compare the two media placeholders with the embedding of token zero, even across row batches."""
+
+    def __init__(self, tensor, outer):
+        self.tensor, self.data = tensor, tensor.data
+        self.ids = outer.get("image_token_id", 200092), outer.get("video_token_id", 200091)
+
+    def floats(self, start, stop):
+        rows = self.tensor.floats(start, stop)
+        for token in self.ids:
+            if start <= token < stop and np.isfinite(rows[token - start]).all():
+                rows[token - start] = self.tensor.floats(0, 1)[0]
+        return rows
+
+
+def _original(folder, blocks=(), file=None):
     """The original tensors, any unknown names, the number of passes through the layers, over how many groups of channels the norms run,
     and whether the tables are tied."""
     outer = json.loads((folder / "config.json").read_text(encoding="utf-8"))
@@ -280,11 +307,25 @@ def _original(folder, blocks=()):
     if isinstance(inner, dict) and inner.get("model_type") == "nemotron_h":
         return check_nemotron.original(folder, settled(inner), blocks)
     text = check_checkpoint.decoder(outer)
+    if text["model_type"] in ("internlm2", "internlm3"):
+        from .hf_config import language_part
+        text, _ = language_part(outer)
+        return check_classic.original(check_checkpoint.tensors_of(folder, outer, text), text, file)
+    if text["model_type"] in classic.DEFAULTS:
+        return check_classic.original(check_checkpoint.tensors_of(folder, outer, text), text, file)
+    outer = llava_ties(outer)
     if text.get("model_type") in check_checkpoint.KINDS:
         c, tensors, banks = check_checkpoint.read(folder, outer, 1, text)  # Shapes need only one position.
+        if file and getattr(c, "dash", False):
+            from .check_conditions import _open
+            from .check_ocr_dash import check_marker
+            check_marker(_open(file).signature("decode"), replace(c, cache=file.decoder.slots()))
         mapped = {}
         found = {(i, part): mapped_tensor(mapped, entry) for i, _, part, _, entry in tensors}
         for (_, part), tensor in found.items():
+            if text["model_type"] == check_checkpoint.ERNIE and part in ("q", "k"):
+                from .check_sources import SelectedRows
+                tensor.data = SelectedRows(tensor.data, check_checkpoint.paired_rows(len(tensor.data), c.head_dim))
             if part == "filter":
                 tensor.data = tensor.data.T
         if c.latent:
@@ -303,6 +344,8 @@ def _original(folder, blocks=()):
     model_type = settings.get("text_model_type", settings.get("model_type"))
     tie = "tie_word_embeddings"
     said = {s[tie] for s in (outer, settings) if s.get(tie) is not None}
+    if outer.get("model_type") in IDEFICS and False in said:
+        said = {False}  # one no is enough for Transformers
     if len(said) > 1:
         raise Refused(f"config.json says both true and false for {tie}.")
     table, part = settings.get("embedding_multiplier", 1.0), settings.get("residual_multiplier", 1.0)
@@ -311,6 +354,12 @@ def _original(folder, blocks=()):
     found, extra, mapped = {}, [], {}
     ungated = settings.get("mlp_hidden_act", settings.get("hidden_act")) == "relu2"
     banks = {i: check_expert_weights.Sources(settings) for i in range(settings["num_hidden_layers"])} if model_type == "qwen3_5_moe_text" and not ungated else {}
+    granite = model_type in ("granitemoehybrid", "granitemoe")
+    seen = set()
+    if granite and settings.get("num_local_experts", 8):
+        routing = dict(hidden_size=4096, num_local_experts=8, num_experts_per_tok=2) | settings
+        routing["moe_intermediate_size"] = settings.get("intermediate_size", 11008)
+        banks = {i: check_expert_weights.Sources(routing, down_factor=part) for i in range(settings.get("num_hidden_layers", 32))}
     if model_type == "qwen3_next":
         sparse, _ = check_checkpoint.routing(settings, settings["num_hidden_layers"])
         banks = {i: check_expert_weights.Sources(settings) for i in sparse}
@@ -325,6 +374,14 @@ def _original(folder, blocks=()):
         if model_type == bailing.KIND:
             name = bailing.canonical(name)
         short = re.sub(r"^(model\.|language_model\.|llm\.)+", "", name)
+        if outer.get("model_type") in LLAVA and short == "image_newline":
+            continue
+        if model_type == "muse_glimmer_text" and short.startswith("vision_adapter."):
+            continue
+        if outer.get("model_type") in ("idefics3", "smolvlm"):
+            if short.startswith(("vision_model.", "connector.")):
+                continue
+            short = short.removeprefix("text_model.")
         if model_type == "granite_docling_text":
             if short.startswith(("vision_model.", "density_router.")):
                 continue
@@ -333,6 +390,13 @@ def _original(folder, blocks=()):
             continue
         if name.endswith("rotary_emb.inv_freq") or short.startswith(NOT_THE_DECODER):
             continue
+        if granite and ".block_sparse_moe." in short:
+            prefix, _, suffix = short.partition(".block_sparse_moe.")
+            if suffix in GRANITE_EXPERTS:
+                short = prefix + ".mlp." + GRANITE_EXPERTS[suffix]
+                if short in seen:
+                    raise Refused(f"The original gives the expert tensor {name} twice.")
+                seen.add(short)
         expert = re.fullmatch(r"layers\.(0|[1-9][0-9]*)\.mlp\.experts\.(.+)", short)
         if expert:
             i = int(expert[1])
@@ -347,6 +411,14 @@ def _original(folder, blocks=()):
             delta_projections(found, int(layer[1]), layer[2], mapped_tensor(mapped, entry), settings)
             continue
         key = (int(layer[1]), PARTS.get(layer[2])) if layer else (None, ENDS.get(short))
+        if granite and layer and layer[2].startswith("mamba."):
+            part = {"in_proj": "mamba", "out_proj": "o", "conv1d": "filter", "norm": "out_norm",
+                    "A_log": "rate", "D": "skip", "dt_bias": "dt_bias"}.get(layer[2][6:])
+            key = key[0], part
+        if model_type == "muse_glimmer_text" and layer:
+            part = {"post_attention_layernorm": "norm behind the first part", "pre_feedforward_layernorm": "second norm",
+                    "self_attn.gate_proj": "channel_gate"}.get(layer[2], key[1])
+            key = key[0], part
         if model_type == "spark2_5":
             if short == "embedding.weight":
                 key = None, "table"
@@ -354,6 +426,8 @@ def _original(folder, blocks=()):
                 key = key[0], "q k v"
         if model_type == bailing.KIND:
             key = key[0], bailing_file.part(layer, settings, key[1])
+        if model_type == check_olmicro.KIND:
+            key = key[0], check_olmicro.part(layer, short, key[1])
         if model_type == "lfm3" and layer and layer[2] == "self_attn.g_proj":
             key = key[0], "head gate"
         if ungated and layer and (layer[2] in ("mlp.gate.e_score_correction_bias", "mlp.e_score_correction_bias") or layer[2] == "mlp.gate" and layer[3] == "bias"):
@@ -365,14 +439,41 @@ def _original(folder, blocks=()):
         if key[1] is None or key in found or (kind not in NUMBERS and not isinstance(kind, CheckedScales)):
             extra.append(name)
             continue
-        found[key] = mapped_tensor(mapped, entry, factors.get(key[1], 1.0), float(model_type in FROM_ONE and key[1] in FROM_ONE_NORMS))
+        offset = model_type in FROM_ONE and key[1] in FROM_ONE_NORMS
+        if model_type == "muse_glimmer_text":
+            offset = key[1] in ("first norm", "norm behind the first part", "second norm", "third norm")
+        found[key] = mapped_tensor(mapped, entry, factors.get(key[1], 1.0), float(offset))
+        if granite and key[1] == "rate":
+            rate = found[key]
+            with np.errstate(over="ignore"):
+                rate.data = (-np.exp(rate.floats(0, len(rate.data)).astype("f8"))).astype("<f4")
+            rate.brain = False
+            if not (np.isfinite(rate.data) & (rate.data < 0)).all():
+                raise NotFinished(f"Replace the invalid Mamba rates in {name}.")
+        if outer["model_type"] == "muse_glimmer" and key == (None, "table"):
+            found[key] = MediaTable(found[key], outer)
         if key[1] == "filter":  # stored channel by channel; the file has the channels of the oldest token first
             found[key].data = found[key].data.T
         if key[1] == "q" and model_type in GATE_IN_Q:
             found[key], found[key[0], "channel_gate"] = found[key].cut(shape[0] // (2 * settings["num_attention_heads"]))
+    if model_type == "llama":
+        for key, parts in (("attention_bias", ("q", "k", "v", "o")), ("mlp_bias", ("gate", "up", "down"))):
+            wanted = settings.get(key) if settings.get(key) is not None else False
+            if type(wanted) is not bool:
+                raise Refused(f"Use true or false for {key}.")
+            for (i, part), tensor in found.items():
+                if part in parts and i is not None:
+                    bias = found.get((i, part + " bias"))
+                    if bool(wanted) != (bias is not None) or bias and bias.data.shape != (len(tensor.data), 1):
+                        raise Refused(f"Match the bias of layer {i} {part} to {key} and the number of output rows.")
     if model_type == bailing.KIND:
         bailing_file.vectors(found, settings)
         bailing_file.fold(found, settings)
+    if model_type == check_olmicro.KIND:
+        check_olmicro.fold(found, settings)
+        if file is not None:
+            from .hf_config import to_config
+            check_olmicro.states(file.decoder, to_config(settings, context_for(file.decoder.slots())))
     for i, part in found:
         if part in ("expert_router", "expert bias") and i not in banks:
             extra.append(f"an expert router without experts in layer {i}")
@@ -380,10 +481,14 @@ def _original(folder, blocks=()):
         for i, bank in banks.items():
             bank.complete(i, found.get((i, "expert bias")))
             found[i, "expert weights"] = bank
+    if outer.get("model_type") in IDEFICS and said == {False} and (None, "head") not in found:
+        raise Refused(f"config.json says false for {tie}, and the checkpoint has no output matrix.")
     kind = TYPES.get(model_type)
     tied = bool(next(iter(said), settings.get(tie, kind and kind.tied))) or (None, "head") not in found  # null means no
-    if model_type == "granite_docling_text" and (None, "head") in found:
+    if model_type == check_olmicro.KIND or model_type == "granite_docling_text" and (None, "head") in found:
         tied = False
+    if tied and outer["model_type"] == "muse_glimmer":
+        raise Refused("Give a Muse Glimmer checkpoint with an output matrix of its own.")
     if tied and (None, "table") in found:
         found[None, "head"] = Tensor.__new__(Tensor)
         found[None, "head"].__dict__ = found[None, "table"].__dict__ | {"factor": np.float32(factors["head"])}
@@ -541,7 +646,7 @@ def plain(x, block, back=False, minimum=None):
     return other.reshape(x.shape), scales
 
 
-def text_ratios(block, x, y, minimum=None, mean_energy=None, *, experts=True, stored=None):
+def text_ratios(block, x, y, minimum=None, mean_energy=None, *, experts=True, stored=None, with_scales=False):
     """Expert rows can have just one live column. Ordinary matrices also have long outliers that the text deliberately clips."""
     if stored is not None:
         minimum, silent, wrong = text_bounds(block, x, y, stored, minimum if minimum is not None else LEAST_BLOCK_SCALE)
@@ -561,7 +666,8 @@ def text_ratios(block, x, y, minimum=None, mean_energy=None, *, experts=True, st
         allowed[silent] = np.square(x[silent], dtype="f8").sum(1)
         error[wrong] = np.inf
     # An entirely silent matrix must stay silent.
-    return np.divide(error, allowed, out=np.where(error == 0, 0., np.inf), where=(allowed > 0) & np.isfinite(allowed))
+    times = np.divide(error, allowed, out=np.where(error == 0, 0., np.inf), where=(allowed > 0) & np.isfinite(allowed))
+    return (times, scales) if with_scales else times
 
 
 def _rows_by_text(block, x, y, scales):

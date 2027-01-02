@@ -6,8 +6,8 @@ import json
 from collections import Counter
 
 from .beside import by_signs
-from .questions import ARITHMETIC, kind_of
-from .right import CHANCE, COPY_ENOUGH, COPY_LOSS, ENOUGH, LOSS, _check, _complete, load
+from .questions import ARITHMETIC, effective_first, kind_of
+from .right import CHANCE, COPY_ENOUGH, COPY_LOSS, ENOUGH, LOSS, _check, _complete, load, repeat_p
 from .recall import CHATS
 from .errors import Unusable
 
@@ -19,20 +19,25 @@ def order(plan):
     return sorted(range(len(plan)), key=lambda i: not (plan[i]["set"] in ARITHMETIC and kind_of(plan[i]) == FIRST))
 
 
+def possible_win(row):
+    return "right" not in row or not row["right"] and (row["set"] != "long" or _complete(row))
+
+
 class Against:
     def __init__(self, path, sets, first, reference=None):
         about, rows = reference or load(path)
-        if about["sets"] != list(sets) or about["first"] != first:
+        if about["sets"] != list(sets) or effective_first(about) != effective_first(dict(sets=sets, first=first)):
             raise Unusable(f"Give --against the replies to the same sets and the same number of questions. {path} has others.")
         self.reference = about, rows
         self.missing, self.unanswered = set(), set()
-        self.right = {row["id"]: row.get("right") for row in rows}
+        self.before = {row["id"]: row for row in rows}
         self.counts = Counter(row["set"] for row in rows)
-        self.pool = {name: name.removesuffix("2") if name.removesuffix("2") in sets else name for name in sets if name in (*ARITHMETIC, "problems", "copies")}
+        self.pool = {name: name.removesuffix("2") if name.removesuffix("2") in sets else name for name in sets
+                     if name in (*ARITHMETIC, "problems", "copies", "long")}
         self.left, self.won, self.lost = (dict.fromkeys(self.pool.values(), 0) for _ in range(3))
         for row in rows:
             if name := self.pool.get(row["set"]):
-                self.left[name] += not row.get("right")
+                self.left[name] += possible_win(row)
 
     def check(self, header, plan):
         """Use compare's pairing rules. Later turns and unequal caps can still make a pair void."""
@@ -50,18 +55,19 @@ class Against:
     def sees(self, row, old=None):
         """An unknown reference answer counts as a possible win until both replies arrive."""
         waiting = bool(self.missing or self.unanswered)
-        if self.missing and _complete(row):
+        before = self.before.get(row["id"])
+        reference = old or before
+        answered = row["set"] != "long" or reference and _complete(reference) and _complete(row)
+        if self.missing and answered and _complete(row):
             self.missing.discard(row["set"])
         if self.unanswered and old and _complete(old):
             self.unanswered.discard(old["set"])
         name = self.pool.get(row["set"])
         if name:
-            before = self.right[row["id"]]
-            self.left[name] -= not before
-            if before is None:
-                before = old["right"]
-            self.won[name] += row["right"] and not before
-            self.lost[name] += before and not row["right"]
+            self.left[name] -= possible_win(before)
+            if answered:
+                self.won[name] += row["right"] and not reference["right"]
+                self.lost[name] += reference["right"] and not row["right"]
         if self.missing or self.unanswered:
             return None
         if waiting and self.pool:
@@ -73,16 +79,21 @@ class Against:
 
     def reason(self, name):
         won, lost = self.won[name] + self.left[name], self.lost[name]
+        if name == "long":
+            if won < lost and repeat_p(lost, won) < CHANCE:
+                return (f"NEW repeated itself on more long replies (only NEW {lost}, only reference {self.won[name]}). "
+                        f"Even with {self.left[name]} more repeats only in the reference, compare would say BELOW.")
+            return None
         n = self.counts[name]
         points = (name == "problems" and n >= ENOUGH and 100 * (lost - won) > LOSS * n
                   or name == "copies" and n >= COPY_ENOUGH and 100 * (lost - won) > COPY_LOSS * n)
         if points or won < lost and by_signs([1] * won + [-1] * lost) < CHANCE:
-            return (f"{name} lost {lost} answers of the reference and won {self.won[name]}. "
+            return (f"NEW lost {lost} answers of the reference in the set {name}, and won {self.won[name]}. "
                     f"Even with {self.left[name]} more possible wins, compare would say BELOW.")
 
 
 class Together:
-    """The two orders meet at the word problems. Exchange only durable replies, including those from an earlier start."""
+    """The two orders meet at the word problems or long replies. Exchange only durable replies, including those from an earlier start."""
     def __init__(self, reader, writer, candidate):
         self.reader, self.writer, self.candidate = reader, writer, candidate
         self.sent = None
@@ -101,7 +112,7 @@ class Together:
         return json.loads(line)
 
     def begin(self, header, plan, rows):
-        self.sent = next(i for i, row in enumerate(plan) if row["set"] == "problems")
+        self.sent = next(i for i, row in enumerate(plan) if row["set"] in ("problems", "long"))
         if not self.candidate:
             self.send([header, rows[:self.sent], plan[self.sent:], len(rows)])
             return
@@ -128,7 +139,7 @@ class Together:
         return why
 
     def check(self, header, plan, rows):
-        if not self.reader or not rows or rows[-1]["set"] != "problems":
+        if not self.reader or not rows or rows[-1]["set"] not in ("problems", "long"):
             return None
         try:
             if self.sent is None:

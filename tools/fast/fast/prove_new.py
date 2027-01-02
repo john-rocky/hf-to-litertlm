@@ -71,11 +71,19 @@ def as_the_graph_holds_it(config):
     scale = np.float32(config.q_scale)
     if config.passing_norm:  # the scale sits in a gain, and the gain is what has 32 bits
         scale = np.float32(np.float32(PASS) * scale) / np.float64(PASS)
+    if config.logit_cap:
+        # The graph stores the multiplier divided by the cap as one FLOAT32 constant.
+        cap = float(np.float32(config.logit_cap))
+        config = replace(config, logit_scale=cap * float(np.float32(config.logit_scale / config.logit_cap)), logit_cap=cap)
     return replace(config, q_scale=float(scale))
 
 
 def prove_graph(graph, config, weights, limit=LIMIT, front=None, rounded=True):
     """Shows that every signature of the graph `graph` (bytes) computes the decoder of `config`."""
+    if getattr(config, "sage", False):
+        from .sage_reference import prove
+        progress.step("comparing the new graph with the Sage-NCP reference")
+        return prove(Model(Source(graph)), config, weights)
     if getattr(config, "inkling", False):
         from .inkling_proof import prove
         progress.step("comparing the new graph with the Inkling reference")
@@ -92,13 +100,22 @@ def prove_graph(graph, config, weights, limit=LIMIT, front=None, rounded=True):
     accounted.check(Model(source), front, config=config)
     progress.step("comparing the new graph with a plain decoder")
     front = front and front.of_new(Model(source))
-    if config.blocks:
+    if config.blocks or config.mamba_heads:
         from .mamba import stand_in
 
         for name in weights.shapes:
+            if not config.blocks and name in weights.made:
+                continue  # The file reader can supply the original rates and filters.
             if name.endswith((".rate", ".dt_bias", ".filter", ".conv_bias")):
                 stand_in(weights, name)
-    if config.conv_layers and not config.mamba_heads:
+    if config.channels_apart:
+        from .mamba import stand_in
+
+        for i in config.conv_layers:
+            stand_in(weights, f"{i}.rate")  # a layer forgets, as the real ones do, or the numbers grow with every token
+    # With norms behind both residual branches, unit gains can amplify
+    # half precision errors across many layers. Use the same trials as LFM3.
+    if config.unit_qk or config.conv_layers and not config.mamba_heads:
         weights = weights.quiet(config)
     if config.mixture and config.mixture.total:
         config = replace(config, mixture=replace(config.mixture, total=float(np.float32(config.mixture.total))))

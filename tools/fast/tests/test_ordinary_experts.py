@@ -241,8 +241,8 @@ class Mixtral(Proof, Folder):
         # Simulate a writer that forgets to normalize. The checkpoint is unchanged.
         self.make()
 
-        def wrong(*args):
-            c = to_config(*args)
+        def wrong(*args, **settings):
+            c = to_config(*args, **settings)
             return replace(c, mixture=replace(c.mixture, shares="all"))
 
         with patch.object(read_hf, "to_config", wrong):

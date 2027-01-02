@@ -79,6 +79,8 @@ def parameters(c):
                  mscale=1., mscale_all_dim=1., llama_4_scaling_beta=.1, rope_theta=10000.)
     p.pop("max_position_embeddings", None)
     for key in ("rope_theta", "partial_rotary_factor", "original_max_position_embeddings"):
+        if key == "original_max_position_embeddings" and c["model_type"] == "deepseek_v2" and p.get("rope_type") == "yarn":
+            continue
         if c.get(key) is not None and p.setdefault(key, c[key]) != c[key]:
             raise Refused(f"Check the two values of {key} in the original.")
     return p
@@ -139,7 +141,9 @@ def rotation(c, p, width, context):
         return 1. + .1 * multiplier * math.log(factor) if factor > 1 else 1.
 
     gain = p.get("attention_factor")
-    if gain is None:
+    if c["model_type"] == "deepseek_v2":
+        gain = scale(p.get("mscale", 1)) / scale(p.get("mscale_all_dim", 0))
+    elif gain is None:
         gain = scale(p["mscale"]) / scale(p["mscale_all_dim"]) if p.get("mscale") and p.get("mscale_all_dim") else scale(1)
     rotary_number("attention_factor, mscale and mscale_all_dim", gain)
     if not np.all((rates >= F32_MIN) & (rates <= F32_MAX)):

@@ -153,6 +153,15 @@ class WithFront(unittest.TestCase):
         self.new.unlink(missing_ok=True)
         return rewrite.Rewrite(self.old, forms)
 
+    def test_ordered_front(self):
+        from fast.order_file import Order
+
+        plan = self.plan(("attention.two_products",))
+        plan.schedule = Order({})
+        plan.write(self.new)
+        self.assertIsNotNone(plan.schedule.before)
+        self.assertTrue(plan.compare(self.new)["same"])
+
     def test_read_again(self):
         """The new file holds the weights of the old one and every operator in front of the layers, and leaves nothing to do."""
         cases = [(norms, forms) for norms in (False, True) for forms in ((), ("attention.two_products",), ("rotation.operator",), ("rotation.written",))]

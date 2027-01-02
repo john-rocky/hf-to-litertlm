@@ -78,6 +78,7 @@ class Finished(Folder):
         self.assertEqual(c.check_hashes(), len(c.sections))
 
     def test_graph_and_tokenizer(self):
+        tiny_file.write_tiny_file(self.base, cache=2048)  # with two prompt graphs the new file is large beside a page
         with_tokenizer(self.base, self.old, packed(tokenizer()))
         before = self.old.read_bytes()
         code, text = fast("look", self.old)

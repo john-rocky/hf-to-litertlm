@@ -55,7 +55,8 @@ class Commands(Folder):
         data = json.loads(report.read_text())
         self.assertTrue(data["test"]["passed"])
         self.assertTrue(data["same_weights"]["same"])
-        self.assertIn("decode", data["steps"])
+        before, after = data["steps"]["decode"]
+        self.assertLess(after, before)
 
     def test_look(self):
         write_tiny_file(self.a)
@@ -66,6 +67,23 @@ class Commands(Folder):
         self.assertIn(f"decode {before} -> {after}", text)
         self.command("file", self.a, self.b, "--form", "order", "--no-test")
         self.assertTrue(compare(graph(self.a), graph(self.b)))
+
+    def test_look_at_order_with_attention_already_in_place(self):
+        from fast.plans import plan_for
+        from tests.test_stop_list import END, with_stops
+
+        write_tiny_file(self.a)
+        plan_for(self.a, ["attention.two_products"]).write(self.b)
+        with_stops(self.b, self.c, [END, "?" + END])
+        options = "--form", "order", "--form", "attention.two_products", "--json"
+        plan = json.loads(self.command("look", self.c, *options))
+        report = self.folder / "result.json"
+        self.command("file", self.c, self.folder / "new.litertlm", *options, report, "--no-test")
+        written = json.loads(report.read_text())
+        self.assertEqual(written["rewrite"], "whole")
+        self.assertEqual(plan["steps"]["decode"], written["steps"]["decode"])
+        for key in ("rewrite", "changed", "why_not", "asked_for", "stop_list"):
+            self.assertEqual(plan[key], written[key])
 
     def test_in_place(self):
         from tests.test_norms import Spelled, WIDTH, tiny_file

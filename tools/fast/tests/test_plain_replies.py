@@ -70,6 +70,21 @@ class Plain(Folder):
                 plain_replies.Plain("owner/model")
             source.get_weights.assert_not_called()
 
+    def test_processor_start_token(self):
+        folder = write_original(self.folder, "llama", eos_token_id=2)
+        config = read_model(folder).config
+        path = folder / "tokenizer.json"
+        path.write_text(path.read_text().replace('"word0"', '"<|im_end|>"').replace('"word1"', '"</s>"'))
+        (folder / "tokenizer_config.json").write_text(json.dumps(dict(bos_token="<|start|>", add_bos_token=True)))
+        (folder / "chat_template.jinja").write_text("{% for m in messages %}{{ m.content }}{% endfor %}")
+        for kind in ("phi3_v", "minicpmv"):
+            (folder / "config.json").write_text(json.dumps(dict(model_type=kind, version="4.0", eos_token_id=2)))
+            with self.subTest(kind=kind):
+                _, _, converted = metadata.describe(folder, config)
+                tokenizer, chat, start, _ = plain_replies.prepare_prompt(folder, config, None, False)
+                self.assertEqual(start, tokenizer.ids[converted.start])
+                self.assertEqual(chat.template, converted.template)
+
     def test_override_adds_to_the_authors_stops(self):
         folder = write_original(self.folder, "llama", eos_token_id=4)
         config = read_model(folder).config
@@ -121,6 +136,14 @@ class Plain(Folder):
                 plain_replies.Plain("owner/model")
             source.get_weights.assert_not_called()
 
+    def test_changed_chat_template_json(self):
+        folder = write_original(self.folder, "llama")
+        path = folder / "chat_template.json"
+        path.write_text(json.dumps({"chat_template": "first"}))
+        before = plain_replies.Plain(str(folder)).about["sha256"]
+        path.write_text(json.dumps({"chat_template": "other"}))
+        self.assertNotEqual(before, plain_replies.Plain(str(folder)).about["sha256"])
+
     def test_changed_local_weights_with_same_size_and_time(self):
         import os
         folder = write_original(self.folder, "llama")
@@ -131,6 +154,19 @@ class Plain(Folder):
         path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
         os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
         self.assertNotEqual(before, plain_replies.Plain(str(folder)).about)
+
+    def test_ernie_experts(self):
+        from fast.check_agreement import next_scores
+        from three_checkpoints import ERNIE, small
+
+        small(self.folder, ERNIE)
+        original = read_model(self.folder, 256)
+        texts = [[1, 2, 3], [4, 5, 6]]
+        with ThreadPoolExecutor(2) as pool:
+            batch = plain_decoder.Batch(plain_decoder.Decoder(original, pool), 2, 3)
+            actual = batch.step([0, 1], 0, texts, [0, 1])
+        expected = [next_scores(original, text, 1)[-1] for text in texts]
+        np.testing.assert_allclose(actual, expected, atol=1e-5)
 
     def test_sliding_window_inside_a_step_of_several_tokens(self):
         original = read_model(write_original(self.folder, "olmo3", weights("olmo3"), head_dim=WIDTH), 64)
@@ -189,7 +225,7 @@ class Plain(Folder):
         with mock.patch.object(questions, "fetch", return_value=problems):
             rows = questions.questions(questions.DEFAULTS, copies=questions.copies(count, 4096))
         lengths = [count(row["question"]) + ask_prompt.allowance(row, None) for row in rows]
-        self.assertEqual((len(lengths), max(lengths)), (2357, 3960))
+        self.assertEqual((len(lengths), max(lengths)), (2397, 3960))
         largest = plain_decoder.sizes(c, max(lengths))
         self.assertEqual(largest, 1038090240)
         with mock.patch.object(plain_decoder.parallel, "available", return_value=largest):

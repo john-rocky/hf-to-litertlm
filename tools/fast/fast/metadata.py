@@ -12,12 +12,14 @@ import zlib
 from litert_lm_builder.runtime.proto.executor_metadata_pb2 import ExecutorMetadata, StateBuffer
 from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
 
-from . import ocr, chat_template, line_ends, reply_channels
+from . import ocr, chat_template, line_ends, reply_channels, thought_marks
 from .errors import Refused, Unusable
 from .forms import version
 from .given import opened
+from .internlm_words import add_bos
 from .read_hf import read_json
 from .tool_calls import MINICPM5
+from .wholes import INTERNVL, LLAVA, earlier_minicpm, minicpm_text
 
 SPECIAL = "bos_token", "eos_token", "pad_token", "unk_token"
 TYPES = "generic_model", "qwen3", "qwen2p5", "minicpm5"  # what --type can name
@@ -39,11 +41,18 @@ NOT_CARRIED = {
     "begin_suppress_tokens": None,
     "sequence_bias": None,
     "guidance_scale": 1.0,
+    "stop_strings": None,
 }
 
 
 def optional(folder, name):
-    return read_json(folder, name) if (folder / name).is_file() else {}
+    if (folder / name).is_file():
+        return read_json(folder, name)
+    if name == "generation_config.json":
+        config = optional(folder, "config.json")
+        if config.get("model_type") == "gpt2":
+            return config
+    return {}
 
 
 # The tokenizer
@@ -79,13 +88,28 @@ class Tokenizer:
     """The runtime tokenizer and the names of the special tokens from the two files beside it."""
 
     def __init__(self, folder, vocab):
-        path = folder / "tokenizer.json"
+        from .byte_bpe import tokenizer_file
+
+        with tokenizer_file(folder) as path:
+            self.load(folder, vocab, path)
+
+    def load(self, folder, vocab, path):
+        self.notes = []
+        built = path != folder / "tokenizer.json"
         self.sentence_piece = not path.is_file()
+        if self.sentence_piece and optional(folder, "config.json").get("model_type") == "kimi_vl":
+            raise Refused("Give Kimi-VL a tokenizer.json or a tiktoken.model with its Python tokenizer and tokenizer_config.json.")
         self.rows = vocab
         self.settings = optional(folder, "tokenizer_config.json")
         try:
-            named = {**optional(folder, "special_tokens_map.json"), **{k: v for k, v in self.settings.items() if v is not None}}
-            self.special = {k: named[k]["content"] if isinstance(named[k], dict) else named[k] for k in SPECIAL if named.get(k)}
+            legacy = optional(folder, "special_tokens_map.json")
+            if built:
+                from .byte_bpe import defaults_of, special_tokens
+
+                named, _ = special_tokens(defaults_of(folder, optional(folder, "config.json"), self.settings), self.settings, legacy)
+            else:
+                named = legacy | {k: v for k, v in self.settings.items() if v is not None}
+            self.special = {k: named[k]["content"] if isinstance(named[k], dict) else named[k] for k in (named if built else SPECIAL) if named.get(k)}
             if not self.sentence_piece:
                 self.data = path.read_bytes()
                 self.read = json.loads(self.data)
@@ -96,22 +120,55 @@ class Tokenizer:
                 path = next((folder / name for name in SENTENCE_PIECE if (folder / name).is_file()), None)
                 if path is None:
                     raise Refused("The model has no tokenizer.json, tokenizer.model or spiece.model, so save its tokenizer with the transformers library.")
-                self.read = convert(path, named, self.special, optional(folder, "added_tokens.json"), vocab)
+                self.read = convert(path, named, self.special, optional(folder, "added_tokens.json"), vocab, self.notes)
                 self.data = None
             if self.read.get("added_tokens") is None:
                 self.read["added_tokens"] = []
             if not isinstance(self.read["added_tokens"], list):
                 raise Refused("The added tokens in tokenizer.json are not a list. Save the tokenizer again with the transformers library.")
+            self.behind = self.drop_behind(vocab)
             self.check_numbers(vocab)
         except (ValueError, KeyError, TypeError):
             raise Unusable(f"{path} is not a tokenizer. If the folder is a git clone, get the real files with `git lfs pull`.") from None
-        self.new = [] if self.data is None else self.add_missing(vocab)
+        self.new = [] if self.data is None or built else self.add_missing(vocab)
         self.added = {t["content"]: t["id"] for t in self.read["added_tokens"]}
         self.markers = {t["content"] for t in self.read["added_tokens"] if t.get("special") is True}
         self.line_reason = line_ends.mend(self.read, self.ids)
         if self.data is None or self.line_reason is None:
             self.data = json.dumps(self.read, ensure_ascii=False).encode()
-        self.check_all_there(folder)
+        self.check_all_there(folder, vocab, built=built)
+
+    def drop_behind(self, vocab):
+        """Only spare special tokens can be omitted without changing how ordinary words are split."""
+        processor = self.read.get("post_processor") or {}
+        pending = [processor]
+        while pending:
+            step = pending.pop()
+            # A processor can emit a number under another name. A sequence's type_id is not a token.
+            try:
+                pending.extend(step.get("processors", []))
+                tokens = step.get("special_tokens", {})
+                if step.get("type") == "TemplateProcessing" and ("single" in step or "pair" in step):
+                    names = {part["SpecialToken"]["id"] for key in ("single", "pair")
+                             for part in step.get(key, []) if "SpecialToken" in part}
+                    tokens = {name: tokens[name] for name in names}
+                ids = [i for token in tokens.values() for i in token["ids"]]
+                ids.extend(step[key][1] for key in ("cls", "sep") if key in step)
+            except (AttributeError, IndexError, KeyError, TypeError):
+                raise Refused("Check the token numbers in the post_processor of tokenizer.json.") from None
+            for i in ids:
+                if type(i) is not int or not 0 <= i < vocab:
+                    word = next((t["content"] for t in self.read["added_tokens"] if t["id"] == i), None)
+                    name = f" ({word!r})" if word is not None else ""
+                    raise Refused(f"The post_processor in tokenizer.json uses token {i!r}{name} outside the table of {vocab} rows.")
+        words, used = self.read["model"].get("vocab") or {}, json.dumps(processor, ensure_ascii=False)
+        behind = [t for t in self.read["added_tokens"] if type(t["id"]) is int and t["id"] >= vocab and t.get("special") is True and t["content"] not in words
+                  and json.dumps(t["content"], ensure_ascii=False) not in used]
+        if behind:
+            self.read["added_tokens"] = [t for t in self.read["added_tokens"] if t not in behind]
+            if self.data is not None:
+                self.data = json.dumps(self.read, ensure_ascii=False).encode()
+        return {t["content"]: t["id"] for t in behind}
 
     def check_numbers(self, vocab):
         if moved := line_ends.renumbered(self.read):
@@ -138,11 +195,18 @@ class Tokenizer:
         return [name for _, name in missing]
 
 
-    def check_all_there(self, folder):
+    def check_all_there(self, folder, vocab, *, built=False):
         """A mark of the chat template that is cut into letters is no mark, and the model would never stop."""
-        beside = {x["content"]: int(i) for i, x in (self.settings.get("added_tokens_decoder") or {}).items()} | optional(folder, "added_tokens.json")
+        # For split BPE the library uses these numbers for ordering. The builder already
+        # checked them and the runtime numbers above include every added word.
+        decoder = self.settings.get("added_tokens_decoder") or {}
+        beside = {} if built else {x["content"]: int(i) for i, x in decoder.items()} | optional(folder, "added_tokens.json")
         for token, i in beside.items():
-            if self.ids.get(token) != i:
+            if token not in self.ids and i >= vocab:
+                if str(i) in decoder and decoder[str(i)].get("special") is not True:
+                    raise Refused(f"The added word {token!r} has no row {i} in the model's table.")
+                self.behind[token] = i
+            elif self.ids.get(token) != i:
                 raise Refused(f"tokenizer.json does not hold {token!r} as token {i}, as the files beside it say. Save the tokenizer again with the transformers library.")
         for name in ("bos_token", "eos_token"):
             if name in self.special and self.special[name] not in self.ids:
@@ -150,7 +214,7 @@ class Tokenizer:
 
     def starts_plain_text(self):
         """True when the tokenizer itself puts the start token in front of a text."""
-        return bool(self.settings.get("add_bos_token"))
+        return bool(add_bos(self.settings))
 
     def section(self):
         """The runtime obeys the limits that are written in the file; the transformers library sets them aside, so they are taken out."""
@@ -182,7 +246,27 @@ def stop_tokens(folder, generation, tokenizer, chat, notes, own=None):
         return found if isinstance(found, list) else [] if found is None else [found]
 
     config = optional(folder, "config.json")
-    given, inner = tokens(generation) + tokens(config), tokens(config.get("text_config") or {})
+    if config.get("model_type") == ocr.DASH:
+        sp = config["sparse_attention_config"]
+        for word, key in (("<image>", "image_token_id"), ("<PAGE>", "page_token_id")):
+            ocr.require(tokenizer.added.get(word) == sp[key], key)
+        for token in tokenizer.read["added_tokens"]:
+            if token["content"] in ("<PAGE>", "<image>"):
+                ocr.require(not any(token.get(k) for k in ("lstrip", "rstrip", "single_word")),
+                            f"spacing of {token['content']} in tokenizer.json")
+        for word, expected in (("bos_token", 0), ("eos_token", 1)):
+            ocr.require(tokenizer.ids.get(tokenizer.special.get(word)) == expected, word)
+        return [1]
+    if config.get("model_type") == "got_ocr2":
+        return [ocr.got_stop(config, tokenizer)]
+    key = "llm_config" if config.get("model_type") == "internvl_chat" else "text_config"
+    given, inner = tokens(generation) + tokens(config), tokens(config.get(key) or {})
+    if (config.get(key) or config).get("model_type") in ("internlm2", "internlm3") and "<|im_end|>" in tokenizer.added:
+        given.append(tokenizer.added["<|im_end|>"])
+    if config.get("model_type") in LLAVA and not given and not inner and not (folder/"generation_config.json").is_file():
+        text = config.get("text_config") or {}
+        if text.get("model_type") in ("llama", "mistral") and "eos_token_id" not in text:
+            inner = [2]
     ids = in_the_table(dict.fromkeys(given + inner), tokenizer.rows, "a stop token", notes)
     for template in (own, chat) if own else (chat,):
         end = tokenizer.first_special(template.answer_end)
@@ -196,14 +280,30 @@ def stop_tokens(folder, generation, tokenizer, chat, notes, own=None):
         if token in ids and token not in given and not (end and tokenizer.added[end] == token):
             word = next((word for word, i in tokenizer.ids.items() if i == token), None)
             text = repr(word) if word is not None else "(no text in tokenizer.json)"
-            notes.append(f"Only text_config.eos_token_id in config.json names token {token} {text} as a stop token. It ends a reply.")
+            notes.append(f"Only {key}.eos_token_id in config.json names token {token} {text} as a stop token. It ends a reply.")
+    word = tokenizer.special.get("eos_token")
+    if config.get("model_type") == "phi3_v" and word in tokenizer.ids:
+        ids.append(tokenizer.ids[word])
+    if config.get("model_type") == "minicpmv":
+        from .minicpm_eye import TERMINATORS
+
+        for mark in TERMINATORS.get(minicpm_text(config), ()):
+            if mark not in tokenizer.ids:
+                raise Refused(f"The MiniCPM-V tokenizer needs the stop token {mark!r}.")
+            ids.append(tokenizer.ids[mark])
+    left_out = None
     if chat.text_content:
         # The thought and earlier answers share a delimiter. A generated answer has its own stop.
         delimiter = chat.text_content[1]
         token = tokenizer.ids.get(delimiter)
-        if token in ids and token != tokenizer.ids.get(end):
-            ids = [i for i in ids if i != token]
-            notes.append(f"The file leaves out stop token {token} ({delimiter!r}) because it ends the thought before the answer.")
+        if token != tokenizer.ids.get(end):
+            left_out = token
+            if token in ids:
+                ids = [i for i in ids if i != token]
+                notes.append(f"The file leaves out stop token {token} ({delimiter!r}) because it ends the thought before the answer.")
+    if not ids and word in tokenizer.ids and tokenizer.ids[word] != left_out:
+        ids = [tokenizer.ids[word]]
+        notes.append(f"The configuration names no end token, so a reply ends at the one of the tokenizer, {word!r}.")
     if not ids:
         raise Refused("Neither the configuration nor the chat template says at which token an answer ends.")
     return list(dict.fromkeys(ids))
@@ -232,6 +332,7 @@ def set_sampling(meta, generation, notes, rows, *, output=None):
 
 
 def set_thinking(meta, chat, notes, vocab, tokenizer):
+    changed = None
     if chat.thought:
         from .check_template import reply_texts
 
@@ -261,17 +362,19 @@ def set_thinking(meta, chat, notes, vocab, tokenizer):
             notes.append("Use LiteRT-LM 0.21.0 or later to hide the reply headers.")
             if any("reasoning_effort" in x for x in chat.contexts) and not chat.can_think:
                 notes.append("The template uses reasoning_effort in extra context. It has no enable_thinking switch.")
-        else:
-            for effort, marker in chat.other_thoughts().items():
-                notes.append(f"With reasoning_effort={effort}, reasoning may appear in the visible answer before its closing marker {marker!r}.")
     elif chat.can_think:
         notes.append("The chat template can turn thinking on, but has no <think> mark: the thoughts will stand in the answer.")
-    if not chat.text_content and (header := chat.stable_header(lambda date: reply_channels.unknown_header(chat, chat_template.USER, date))):
-        notes.append(f"The template writes {header!r} in front of an answer. The file does not separate that, so it can stand in the reply.")
+    if not chat.text_content:
+        changed, note = thought_marks.change(chat.template, lambda: tokenizer, meta, chat)
+        if note:
+            notes.append(note)
+        if not chat.one_question and (header := chat.stable_header(lambda date: reply_channels.unknown_header(chat, chat.user, date))):
+            notes.append(f"The template writes {header!r} in front of an answer. The file does not separate that, so it can stand in the reply.")
     if chat.wants_thoughts:
         notes.append("The chat template wants the thoughts of earlier answers. Where an application hands over a talk without them, the file writes empty ones.")
     if chat.left_open:
         notes.append("The chat template does not say whether the model thinks first when nobody asks for it. The file requests thinking off by default, though the model may still think.")
+    return changed
 
 
 def runtime_for(sections, runtime):
@@ -288,8 +391,13 @@ def runtime_for(sections, runtime):
 
 def describe_chat(chat, tokenizer, meta, notes):
     chat.check()
-    if chat.second_question_fails():
-        raise Refused("The template cannot keep the previous answer intact on the next turn, so give another one with --template FILE.")
+    if chat.one_question:
+        notes.append(chat_template.ONE_QUESTION)
+    elif chat.second_unverified:
+        notes.append("The template rejected the follow-up messages, so a second turn is not verified.")
+    elif chat.second_question_fails():
+        raise Refused("The template cannot keep the previous answer intact on the next turn. Give another one with --template FILE. "
+                      "For a guard or a translator, use --one-question.")
     meta.jinja_prompt_template = chat.template
     if chat.begins:
         meta.start_token.token_str = chat.start
@@ -382,7 +490,7 @@ def caches(config):
     # StateBuffer describes the axes only. The graph ports carry the type and scale.
     meta = ExecutorMetadata()
     meta.llm_executor_metadata.max_history_size = 0 if config.conv_layers and not config.parts else opened(config.cache)
-    for i in range(config.layers):
+    for i in range(config.writers if getattr(config, "layer_width", 0) else config.layers):
         if config.parts and config.parts[config.order[i]] == "mlp":
             continue
         if config.blocks and config.blocks[i] in "-E":
@@ -395,6 +503,13 @@ def caches(config):
             if not config.parallel_attention:
                 continue
         cache_of(meta, i, config)
+        if getattr(config, "dash", False):
+            cache_of(meta, f"idx_{i}", config)
+    if getattr(config, "sage", False):
+        for port in config.histories:
+            meta.llm_executor_metadata.state_buffers.add(
+                prefill_input_name=port, prefill_output_name=port, decode_input_name=port, decode_output_name=port, type=StateBuffer.TYPE_LINEAR_ATTENTION
+            )
     if config.place_ports:  # the extra cache for positions or the answer window
         cache_of(meta, config.layers, config)
     return meta
@@ -436,41 +551,121 @@ def cache_of(meta, i, config):
         )  # fmt: skip
 
 
-def describe(folder, config, template=None, kind=TYPES[0], media=None, *, past="prompt"):
+def processor_template(folder, outer, tokenizer):
+    # These processors tokenize the rendered string with special tokens enabled.
+    kind = outer.get("model_type")
+    if tokenizer.starts_plain_text() and (kind == "phi3_v" or kind == "minicpmv" and minicpm_text(outer) == "llama"):
+        if not tokenizer.special.get("bos_token"):
+            raise Refused("Give a bos_token for the processor's add_bos_token setting.")
+        return "{{ bos_token }}" + chat_template.read(folder)
+
+
+def describe(folder, config, template=None, kind=TYPES[0], media=None, *, past="prompt", one_question=False, example=None):
     notes, generation = [], optional(folder, "generation_config.json")
     tokenizer = Tokenizer(folder, config.vocab)
+    notes.extend(tokenizer.notes)
     if tokenizer.sentence_piece and tokenizer.read["model"]["type"] == "Unigram":
         if any(len(word) > 1 and not word.strip("▁") for word in tokenizer.ids):
             notes.append("For runs of spaces, the runtime can change the order of SentencePiece tokens without changing the text.")
-    if optional(folder, "config.json").get("model_type") in ocr.KINDS:
+    outer = optional(folder, "config.json")
+    model_type = outer.get("model_type")
+    pictures = False
+    if media:
+        from .pictures import Pictures
+
+        pictures = isinstance(media, Pictures)
+    if template is None:
+        template = processor_template(folder, outer, tokenizer)
+    if earlier_minicpm(outer) and minicpm_text(outer) == "qwen3":
+        # Both 4.5 chat methods default to direct answers. Keep a caller's explicit choice.
+        kwargs = generation.get("chat_template_kwargs", {})
+        if not isinstance(kwargs, dict) or type(kwargs.get("enable_thinking", False)) is not bool:
+            raise Refused("Give a boolean for chat_template_kwargs.enable_thinking.")
+        default = "true" if kwargs.get("enable_thinking") else "false"
+        prefix = "{% if enable_thinking is not defined %}{% set enable_thinking = " + default + " %}{% endif %}"
+        template = prefix + (template or chat_template.read(folder))
+    if model_type in ocr.KINDS:
+        if model_type == ocr.DASH:
+            if example is not None:
+                raise Refused("Omit --example for Unlimited-OCR-2. Its page checks need a picture.")
+            ocr.require(template is None or template == ocr.PAGE, "the built-in one-page template")
+            template = ocr.PAGE
         template = template or ocr.PLAIN
         for word in tokenizer.read["added_tokens"]:
             if word["content"] in ocr.MARKS:
                 word["special"] = False
         tokenizer.data = json.dumps(tokenizer.read, ensure_ascii=False).encode()
+        if outer.get("architectures") == [ocr.QUERY_CLASS]:
+            notes.append(ocr.NO_REPEATS)
     if tokenizer.line_reason == line_ends.BOUNDARIES:
         notes.append(tokenizer.line_reason)
+    if tokenizer.behind:
+        omitted = ", ".join(f"{word!r} (ID {i})" for word, i in tokenizer.behind.items())
+        notes.append(f"The file omits tokens behind the last row of the model's table. Input text can no longer select {omitted} as single tokens.")
     if tokenizer.new:
         notes.append(f"tokenizer.json lacks {len(tokenizer.new)} tokens that tokenizer_config.json names, such as {tokenizer.new[0]}. The file has them behind the others, where the transformers library puts them too.")
     try:
         given = {"front": media.front()} if media else {}
-        chat = chat_template.Chat(template or chat_template.read(folder), tokenizer.special, kind, past=past, **given)
+        template = template or chat_template.read(folder, pictures=pictures)
+        if model_type == "aion_instruct" and "strftime_now" in template:
+            from .ask_engine import on_day
+            from .text_inputs import DAY
+
+            day = DAY.date().isoformat()
+            template = on_day(template, day)
+            notes.append(f"LiteRT-LM has no clock, so the chat template takes {day} as the date unless the program passes current_date.")
+        if model_type == ocr.DASH:
+            chat = ocr.page_chat(tokenizer.special)
+        else:
+            given.update(past=past, one_question=one_question, example=example)
+            chat = chat_template.Chat(template, tokenizer.special, kind, **given)
+            if pictures and model_type in ("llava", "llava_next") and tokenizer.starts_plain_text():
+                if not chat.start:
+                    raise Refused("Give a bos_token for the processor's add_bos_token setting.")
+                if not chat.prompt([chat.user]).startswith(chat.start):
+                    chat = chat_template.Chat("{{ bos_token }}" + template, tokenizer.special, kind, **given)
+            if one_question and model_type == "kimi_vl":
+                # The generation settings name EOS but omit the end of the first reply.
+                chat.answer_end = chat.opening([chat.user, chat_template.ASSISTANT], chat_template.ANSWER) or ""
         meta = LlmMetadata(max_num_tokens=opened(config.cache))
         getattr(meta.llm_model_type, kind).SetInParent()
-        describe_chat(chat, tokenizer, meta, notes)
+        if model_type == ocr.DASH:
+            meta.start_token.token_str = chat.start
+            meta.jinja_prompt_template = chat.template
+        else:
+            describe_chat(chat, tokenizer, meta, notes)
         if past == "author" and not chat.prompt_end:
             notes.append("The template checks did not identify a removable empty thought. Keeping --past prompt.")
     except chat_template.TemplateError as e:
-        raise Refused(f"The chat template can not write a simple question ({e}). Give another one with --template FILE.") from None
+        if model_type == ocr.DASH:
+            raise Refused("Check the built-in one-page template for Unlimited-OCR-2.") from None
+        raise Refused(f"The chat template can not write a simple question ({e}). Give one accepted message with --example FILE "
+                      "or another template with --template FILE.") from None
     for i in stop_tokens(folder, generation, tokenizer, chat, notes):
         meta.stop_tokens.add().token_ids.ids.append(i)
     if media:
         media.describe(meta, chat, tokenizer)
+        if pictures and model_type == "qwen3_vl_moe":
+            for what, _, _, prompt in chat.media:
+                if prompt.count("<|vision_start|><|image_pad|><|vision_end|>") != prompt.count("<|image_pad|>"):
+                    raise Refused(f"The Qwen3-VL template must put both vision marks around each picture for {what}.")
     data = tokenizer.section()
-    set_thinking(meta, chat, notes, config.vocab, data)
+    data = set_thinking(meta, chat, notes, config.vocab, data) or data
+    if model_type in INTERNVL and not (folder/"generation_config.json").is_file():
+        # Older InternVL checkpoints save generation settings with the decoder.
+        generation = outer.get("llm_config" if model_type == "internvl_chat" else "text_config", {})
     set_sampling(meta, generation, notes, config.vocab, output=config.output if getattr(config, "inkling", False) else None)
+    record = {}
+    if chat.earlier and chat.calls:
+        for _, messages, context, original in chat.tool_cases(every=True):
+            changed = chat.tool_prompt(messages, context, original)
+            if changed != original:
+                action = "omits" if len(changed) < len(original) else "adds"
+                record["prompt_repair"] = f"The file {action} an empty thought before a tool result to keep the call unchanged on the next turn."
+                notes.append(record["prompt_repair"])
+                break
     sections = [
-        ("LlmMetadataProto", {}, meta.SerializeToString(deterministic=True)),
+        ("LlmMetadataProto", record, meta.SerializeToString(deterministic=True)),
         ("ExecutorMetadataProto", {}, caches(config).SerializeToString(deterministic=True)),
         ("HF_Tokenizer_Zlib", {}, data),
     ]

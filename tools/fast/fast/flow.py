@@ -92,6 +92,25 @@ class Flow:
         if source.type == result.type == "FLOAT32" and source.shape == result.shape and not source.place and not result.place:
             return self.number(step.inputs[1])
 
+    def logit_cap(self):
+        """Recognize the two scalar factors around a tanh at the output projection."""
+        def factor(x):
+            step = self.maker.get(x)
+            if step and step.kind == "MUL":
+                value = self.multiplier(step.inputs[0])
+                if value is not None and 0 < value < np.inf:
+                    return step.inputs[0], value
+            return x, 1.
+
+        output = next((i for i, name in self.outputs.items() if name == "logits"), None)
+        x, cap = factor(output)
+        step = self.maker.get(x)
+        if step and step.kind == "TANH":
+            y, scale = factor(step.inputs[0])
+            head = self.maker.get(y)
+            if head and head.kind == "FULLY_CONNECTED":
+                return step.index, cap, scale
+
     def in_norms(self, steps):
         """The indices of those of `steps` that take the mean of squares: from x * x up to the root. They hold numbers such as 1 / width."""
         roots = {s.index for s in self.steps if s.kind in ROOTS}

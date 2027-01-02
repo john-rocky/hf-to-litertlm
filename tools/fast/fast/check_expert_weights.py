@@ -35,9 +35,10 @@ NEARER = 0.5  # a similar row of the original is evidence only at less than half
 class Sources:
     """The locations of the expert matrices of one checkpoint layer."""
 
-    def __init__(self, settings, gate=True, mixture=None):
+    def __init__(self, settings, gate=True, mixture=None, *, down_factor=1.):
         from .mixtures import read
 
+        self.down_factor = down_factor
         self.mixture, self.layout = mixture or read(settings), None
         self.n = self.mixture.experts
         h, f = settings["hidden_size"], self.mixture.width
@@ -72,7 +73,7 @@ class Sources:
                 if expert in self.parts[part]:
                     return False
                 start = offset + size * (0 if separate else expert * len(parts) + i)
-                self.parts[part][expert] = CheckpointMatrix(path, start, kind, rows, columns)
+                self.parts[part][expert] = CheckpointMatrix(path, start, kind, rows, columns, self.down_factor if part == "down" else 1.)
         return True
 
     def complete(self, layer, bias=None):
@@ -86,6 +87,15 @@ class Sources:
 
     def append_dense(self, original, layer, count):
         self.inside, self.gated = count, (layer, "shared_gate") in original
+        # A packed input has all the gates first, then all the up rows.
+        if (layer, "gate up") in original:
+            if "gate" not in self.parts or any((layer, part) in original for part in ("gate", "up")):
+                raise Refused(f"Give layer {layer} either one packed dense input or separate gate and up matrices.")
+            packed = original.pop((layer, "gate up"))
+            rows, width = self.sizes["gate"]
+            if packed.data.shape != (2 * count * rows, width):
+                raise Refused(f"Give layer {layer} a packed dense input of size {(2 * count * rows, width)}.")
+            original[layer, "gate"], original[layer, "up"] = packed.cut(count * rows)
         for part, readings in self.parts.items():
             rows, width = self.sizes[part]
             matrix = original.pop((layer, part), None)
@@ -112,7 +122,8 @@ class DensePiece:
 
 
 class CheckpointMatrix:
-    def __init__(self, path, start, kind, rows, columns):
+    def __init__(self, path, start, kind, rows, columns, factor=1.):
+        self.factor = factor
         self.path, self.start, self.kind, self.shape = path, start, kind, (rows, columns)
 
     def read(self, files, row=None):
@@ -127,7 +138,7 @@ class CheckpointMatrix:
         data = file.read(size)
         if len(data) != size:
             raise damaged(self.path.name, "ends inside an expert matrix")
-        return Tensor(np.frombuffer(data, dtype), self.kind, (rows, self.shape[1]), 1, offset=start)
+        return Tensor(np.frombuffer(data, dtype), self.kind, (rows, self.shape[1]), self.factor, offset=start)
 
 
 class Table:
@@ -282,7 +293,7 @@ def _tables(graph, signature, rebuild, mixture, decoded=None):
                 up.shares = up.mixture.shares
         except (Refused, ValueError, RuntimeError, KeyError, IndexError) as why:
             reason = str(why).splitlines()[0].rstrip(".") if str(why) else "unknown operation"
-            raise UnsupportedRouter(f"Cannot reproduce the router in layer {layer + 1} of {signature} because {reason}.") from None
+            raise UnsupportedRouter(f"Cannot reproduce the router in layer {layer} of {signature} because {reason}.") from None
     if scheduled is not None and len(found) != len(scheduled):
         raise Refused("Use one expert operator per scheduled E block.")
     return found
@@ -349,7 +360,7 @@ def compare(graph, sources, count, own, pool, threads, statistics=None, decoded=
         for layer, parts in tables.items():
             bank = sources[layer % own]
             if layer not in decoded or any(t.block != decoded[layer][name].block for name, t in parts.items()):
-                return [f"Use the expert scales of decode in layer {layer + 1} of {signature}."], []
+                return [f"Use the expert scales of decode in layer {layer} of {signature}."], []
             up = parts["up"]
             if getattr(graph.file, "blocks", "") and not up.matches_total(bank.total):
                 return [f"{signature} has a different or repeated routing factor in layer {layer}"], []

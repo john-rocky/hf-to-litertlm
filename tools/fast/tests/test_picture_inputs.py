@@ -22,12 +22,33 @@ class Inputs(Folder):
         model.add_model_command(parser.add_subparsers())
         a = parser.parse_args(["model", str(self.folder), "out.litertlm", "--bits", "8", "--pictures", *words])
         pictures.choose(a)
-        text, _, decoder = read_hf.read_settings(self.folder, 256)
+        text, _, decoder = read_hf.read_settings(self.folder, a.context or 256)
         if a.default_cells and text["model_type"] == pictures.ocr.TEXT:
             a.picture_cells = (256,)
         eye = pictures.Pictures(self.folder)
         eye.configure(text, decoder, a)
         return eye
+
+    def test_optional_slices(self):
+        from tests.test_minicpm_pictures import SOURCES, V
+
+        for name in ("config.json", "preprocessor_config.json"):
+            (self.folder/name).write_bytes((SOURCES[V]/name).read_bytes())
+        args = "--picture-grid", "3x2", "--picture-cells", "4,64", "--context", "496"
+        eye = self.configured(*args, "--picture-default", "4")
+        # Six slices, a 2x2 or 10x7 overview, two marks per view and two row breaks.
+        self.assertEqual(eye.usual, 6*4)
+        self.assertEqual(eye.info["max_tokens"], 6*64 + 10*7 + 7*2 + 2)
+        self.assertIn("470 of 496 tokens", "\n".join(eye.words()))
+        with self.assertRaisesRegex(Unusable, "--context 512"):
+            self.configured(*args)
+
+    def test_short_deepseek_context(self):
+        ocr_model.checkpoint(self.folder, size=1024)
+        eye = self.configured("--picture-cells", "256", "--context", "300")
+        # Sixteen rows of sixteen cells and a newline, then the view separator.
+        self.assertEqual(eye.info["max_tokens"], 16*(16+1)+1)
+        self.assertIn("One page needs 273 tokens. Increase --context from 300", "\n".join(eye.words()))
 
     def test_past_replies(self):
         checkpoint(self.folder)
@@ -42,12 +63,35 @@ class Inputs(Folder):
                     self.configured(option, value)
             self.assertEqual(self.configured("--picture-default", "256").config.cells, 256)
 
+    def test_kimi_padding_advice(self):
+        from tests.moon_model import published
+
+        published(self.folder, "kimi_vl")
+        # Kimi counts full 14-pixel patches before padding to 28-pixel cells.
+        # 900 square has 64**2 patches and pads to 33x33. Even 1093 square
+        # has 78**2 patches, over the 4096 limit for a 40x40 grid.
+        for grid, pixels in (("32x32", 896), ("33x33", 924), ("40x40", 1120)):
+            eye = self.configured("--picture-grid", grid, "--context", "4096")
+            words = "\n".join(eye.words())
+            self.assertIn(f"stretches the picture to {pixels} by {pixels}", words)
+            self.assertEqual("prepare_picture" in words, grid != "40x40")
+
+    def test_one_minicpm_view(self):
+        for kind in ("minicpmv4_7", "minicpm_ocr"):
+            checkpoint(self.folder, kind)
+            # With no slices the processor sends the original view alone.
+            self.assertEqual(self.configured().config.grid, ())
+            with self.subTest(kind=kind), self.assertRaisesRegex(Refused, "Omit --picture-grid for one view"):
+                self.configured("--picture-grid", "1x1")
+
     def test_picture_help(self):
         parser = ArgumentParser()
         pictures.options(parser)
         help_text = " ".join(parser.format_help().split())
         for word in ("2 to 9 fixed slices", "64 cells at 16x or 256 at 4x", "Unlimited-SVG", "LightOn OCR"):
             self.assertIn(word, help_text)
+        self.assertIn("MiniCPM-V 4.7 and MiniCPM-OCR 1.0", help_text)
+        self.assertIn("omit --picture-grid for one view", help_text)
 
     def test_form_advice(self):
         for make in (ocr_model.checkpoint, checkpoint):

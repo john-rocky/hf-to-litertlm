@@ -17,6 +17,7 @@ from fast.errors import Refused, Unusable
 from fast.given import Open, opened
 from fast.hf_config import to_config
 from fast.rewrite import kinds
+from tiny_file import write_tiny_file
 from tests.ocr_model import checkpoint as ocr_checkpoint
 from tests.test_command_forms import cli
 from tests.test_default_context import settings
@@ -153,6 +154,37 @@ class Files(Folder):
         new = self.folder / "new.litertlm"
         self.assertRegex(cli("file", old, new, "--context", "open", "--threads", 1, "--no-test", "--no-gpu"), "up to 512 tokens.*up to 520")
         self.assertEqual(File(new).decoder.slots(), 521)
+
+    def test_default_alignment(self):
+        old, new = self.folder / "old.litertlm", self.folder / "new.litertlm"
+        for cache, args in ((256, ("--context", "open")), (257, ())):
+            write_tiny_file(old, cache=cache, asked=255)
+            for command in (("look", old), ("file", old, new, "--no-test")):
+                with self.subTest(cache=cache, command=command):
+                    self.assertRegex(cli(*command, *args, code=3), "255 slots.*multiple of 4")
+                    self.assertFalse(new.exists())
+
+    def test_unaligned_room_with_two_products(self):
+        old, new = self.folder / "old.litertlm", self.folder / "new.litertlm"
+        write_tiny_file(old, cache=257, asked=130)
+        cli("file", old, new, "--form", "attention.two_products", "--no-test", "--no-gpu")
+        self.assertEqual(File(new).decoder.slots(), 257)
+
+    def test_changed_minimum(self):
+        old = self.folder / "old.litertlm"
+        write_tiny_file(old, cache=263, asked=260, prompts=(260, 8))
+        self.assertEqual(plans.plan_for(old, lengths=[260]).report()["adjustable_room"], [260, 260])
+
+    def test_prompt_above_default(self):
+        old = self.folder / "old.litertlm"
+        for asked, shortest in ((8, 16), (256, 260)):
+            with self.subTest(asked=asked):
+                write_tiny_file(old, cache=263, asked=asked, prompts=(shortest,))
+                plan = plans.plan_for(old, lengths=[shortest])
+                self.assertEqual(plan.default_room, asked)
+                self.assertEqual(plan.report()["adjustable_room"], [shortest, 260])
+        write_tiny_file(old, cache=263, asked=256, prompts=(260, 8))
+        self.assertEqual(plans.plan_for(old, lengths=[260, 8]).default_room, 256)
 
     def test_shortest_prompt(self):
         _, told = self.model("one", "--context", "open:512", "--prompt-lengths", 256)

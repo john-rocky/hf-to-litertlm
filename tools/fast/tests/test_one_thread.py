@@ -32,7 +32,9 @@ class OneThread(unittest.TestCase):
             self.ran.append((path, used))
             return runs[path, used]
 
-        with mock.patch.object(run_inplace, "lines_of", lines_of):
+        alike = lambda a, b: a == b
+        alike.lost = ""
+        with mock.patch.object(run_inplace, "lines_of", lines_of), mock.patch("fast.stop_list.returned", lambda old, new: alike):
             return function("old", "new", threads)
 
     def test_equal_with_several(self):

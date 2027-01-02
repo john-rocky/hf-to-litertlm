@@ -130,16 +130,41 @@ class LinearCache(unittest.TestCase):
                     self.assertTrue(all(slots < room for _, _, slots in tried))
                 self.assertTrue(any(call.args[4] == room - 1 for call in calls.call_args_list))
 
-    def test_deep_rows(self):
-        """Only from layer DEEP on does a row of the state count against all rows."""
+    def test_second_draw(self):
+        """In 16 bits a deep model runs again where single rows cross the line, and the same row may not cross it twice."""
         from fast import padded
 
-        c, graph = LANGUAGE, write_graph(LANGUAGE, "max", (16, TOKENS))
-        for first, wide in ((c.layers, set()), (0, {True})):
-            with self.subTest(first=first), mock.patch.object(padded, "DEEP", first), mock.patch.object(parallel, "workers", return_value=1), \
-                    mock.patch.object(padded, "_apart", wraps=padded._apart) as calls:
-                prove_graph(graph, c, weights(c))
-                self.assertEqual({call.args[2] for call in calls.call_args_list if len(call.args) > 2 and call.args[2]}, wide)
+        c, graph, true = LANGUAGE, write_graph(LANGUAGE, "max", (16,)), padded.run
+
+        def spoiled(lost):
+            calls = []
+
+            def run(sub, *more, **names):
+                out = true(sub, *more, **names)
+                if names.get("half_width"):
+                    calls.append(sub)
+                    at = next(n for n, x in enumerate(out) if x.ndim == 4 and x.shape[1] == c.linear_heads)
+                    out[at] = out[at].copy()
+                    for row in lost(len(calls)):
+                        out[at][0, 2, row] = 0
+                return out
+
+            return run
+
+        draws = []
+        for first, lost, passes in ((c.layers, lambda call: [5], False), (0, lambda call: [5], False),  # a prompt and the token behind it = two calls a draw
+                                    (0, lambda call: [5 if call < 3 else 6], True), (0, lambda call: range(40), False)):
+            model = Model(Source(graph))
+            w = weights(c).quiet(c)
+            tried = mock.patch.object(padded, "prompt_tokens", wraps=padded.prompt_tokens)
+            with self.subTest(first=first, passes=passes), mock.patch.object(padded, "DEEP", first), mock.patch.object(padded, "run", spoiled(lost)), tried as tokens:
+                both = model.signature("prefill_16"), model.signature("decode"), c, w, stand_in_by_name(w)
+                if passes:
+                    self.assertLess(padded.prove_padded(*both)[0], 1e-11)
+                else:
+                    self.assertRaisesRegex(Refused, "running state .* 16 bits", padded.prove_padded, *both)
+                draws.append(sum(call.args[-1] == " again" for call in tokens.call_args_list))
+        self.assertEqual(draws, [0, 1, 1, 0])  # many rows at once need no second look
 
     def test_wrong_masks(self):
         right = operators.mask_rows

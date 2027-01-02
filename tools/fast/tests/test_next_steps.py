@@ -151,13 +151,14 @@ class Commands(unittest.TestCase):
         self.assertIn("it stays as it is. linear_attention.block was asked for, and this file has nothing that it could change.", errors)
 
     def test_32_bits_with_pictures_or_sound(self):
-        for kind in ("tf_lite_vision_encoder", "tf_lite_audio_encoder_hw"):
+        for kind, takes in (("tf_lite_vision_encoder", False), ("tf_lite_audio_encoder_hw", True)):
             with self.subTest(kind=kind):
                 self.copy({"prefer_activation_type": "fp32"}, [kind])
                 code, text, errors = fast("look", self.old)
                 self.old.unlink()
                 self.assertEqual(code, 0, text + errors)
-                self.assertNotIn("sixteen", text)
+                self.assertEqual("fast.py sixteen OLD" in text, takes)
+                self.assertEqual("sixteen needs a text-only file" in text, not takes)
                 self.assertIn("--form products.fp16", text)
                 self.assertIn("--form activations.fp32", text)
 

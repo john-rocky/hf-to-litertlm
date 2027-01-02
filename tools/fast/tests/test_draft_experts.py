@@ -135,7 +135,7 @@ class OtherRouters(unittest.TestCase):
         from tests import test_drafted
         from tests.original_settings import BASE, OWN
 
-        for kind in ("qwen3_moe", "mixtral", "olmoe", "qwen2_moe", "lfm2_moe", "flint"):
+        for kind in ("qwen3_moe", "qwen3_vl_moe_text", "ernie4_5_moe", "mixtral", "olmoe", "qwen2_moe", "lfm2_moe", "flint"):
             with self.subTest(kind=kind):
                 settings = BASE | {"model_type": kind, "architectures": [TYPES[kind].name]} | OWN[kind]
                 c = to_config({k: v for k, v in settings.items() if v is not None}, 128)

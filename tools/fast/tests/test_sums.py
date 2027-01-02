@@ -141,7 +141,7 @@ class Judgment(unittest.TestCase):
 
     def test_the_original_chooses_the_form(self):
         one, other = [([1, 2], 1, 2)] * 120, [([1, 1, 2], 2, 3)] * 120
-        original = SimpleNamespace(config=SimpleNamespace(cache=80, hidden=4, vocab=9))
+        original = SimpleNamespace(config=SimpleNamespace(cache=80, hidden=4, vocab=9, learned_positions=0))
         file = SimpleNamespace(sections=[], only_on_a_gpu=False, rounding="plain", decoder=SimpleNamespace(slots=lambda: 80))
         for rows, alone, whole, passes, asked in ((one + other, 30, 120, 2, "the number alone"), (one + other, 29, 120, 3, "the whole line"),
                                                   (one + other, 0, 0, 3, "the whole line"), (one + one, 0, 120, 2, "the number alone")):
@@ -169,7 +169,7 @@ class NotRun(unittest.TestCase):
     """A question that does not fit gives no evidence about arithmetic."""
 
     def read(self, cut, limit, **settings):
-        original = SimpleNamespace(config=SimpleNamespace(cache=limit, hidden=4, vocab=2))
+        original = SimpleNamespace(config=SimpleNamespace(cache=limit, hidden=4, vocab=2, learned_positions=0))
         file = SimpleNamespace(sections=[], only_on_a_gpu=False, rounding="plain", decoder=SimpleNamespace(slots=lambda: limit))
         with (patch("fast.check_original.in_own_process", return_value=(cut * len(sums.FORMS), None)), patch.object(check_texts, "tables", return_value=[None]),
               patch.object(check_texts, "chances", **settings) as read):

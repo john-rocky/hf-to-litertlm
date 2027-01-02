@@ -164,10 +164,11 @@ def config(roles, hidden):
     shapes = {"mamba": (h * p + n + h, hidden), "mo" if parallel else "o": (hidden, h * p),
               "filter": (1, 4 * n), "dt_bias": (1, h), "conv_bias": (1, n), "skip": (1, h), "rate": (1, h), "out_norm": (1, h * p)}
     d.update(conv_layers=roles.conv, parallel_attention=parallel, mamba_norm=norm)
-    step = roles.steps["0.gate"]
-    factors = roles.flow.numbers_of(roles.flow.readers[step.outputs[0]], ("MUL",))
-    if factors:
-        d["gate_scale"] = factors[0][1]
+    # A shared branch stored in the expert tables has no separate gate product.
+    if step := roles.steps.get("0.gate"):
+        factors = roles.flow.numbers_of(roles.flow.readers[step.outputs[0]], ("MUL",))
+        if factors:
+            d["gate_scale"] = factors[0][1]
     if roles.gate_factor is not None:  # in a row of factors behind the joined matrix
         d["gate_scale"] = roles.gate_factor
     return d, {f"{i}.{name}": shape for i in roles.conv for name, shape in shapes.items()}
@@ -257,7 +258,8 @@ def masked_steps(flow):
         if not step or step.kind != "MUL" or step.operator.option(0, "b"):
             continue
         dt, mask = map(flow.maker.get, step.inputs)
-        if not dt or dt.kind not in ("LOG", "SELECT", "SELECT_V2", "MAXIMUM") or not mask or mask.kind != "RESHAPE":
+        known = dt and (dt.kind in ("LOG", "SELECT", "SELECT_V2", "MAXIMUM") or small_step(flow, step.inputs[0]))
+        if not known or not mask or mask.kind != "RESHAPE":
             continue
         cast = flow.maker.get(mask.inputs[0])
         flag = cast and cast.kind == "CAST" and flow.maker.get(cast.inputs[0])
@@ -420,6 +422,36 @@ def softplus(flow, time, x):
     return x == time
 
 
+def small_step(flow, x):
+    """(the input, the numbers of the steps) where x is mamba_step.small_step of one input with the same factors, or None."""
+    from .mamba_step import SERIES
+
+    used = set()
+
+    def made(x, kind, number=None):
+        op = flow.maker.get(x)
+        if not op or op.kind != kind or number is not None and flow.number(op.inputs[1]) != np.float32(number):
+            return None
+        used.add(op.index)
+        return op.inputs
+
+    if not (whole := made(x, "ADD")) or not (linear := made(whole[0], "RELU")) or not (tail := made(whole[1], "MUL")):
+        return None
+    t, y = tail
+    square = None
+    for a in SERIES[:-1]:
+        if not (added := made(y, "ADD", a)) or not (product := made(added[0], "MUL")) or square not in (None, product[0]):
+            return None
+        square, y = product
+    if flow.number(y) != np.float32(SERIES[-1]) or made(square, "MUL") != [t, t] and made(square, "SQUARE") != [t]:
+        return None
+    if not (share := made(t, "DIV")) or (under := made(share[1], "ADD", 2)) is None or under[0] != share[0]:
+        return None
+    if not (power := made(share[0], "EXP")) or not (minus := made(power[0], "MUL", -1)) or made(minus[0], "ABS") != [linear[0]]:
+        return None
+    return linear[0], used
+
+
 def operations(flow):
     """Extra operators along the Mamba path. Only softplus may choose by a hidden value."""
     if not any(n.startswith("kv_cache_mr_") for n in flow.inputs):
@@ -450,6 +482,8 @@ def operations(flow):
             allowed.add(s.index)
         elif s.kind == "MAXIMUM" and softplus(flow, *s.inputs):
             allowed.add(s.index)
+        elif s.kind == "ADD" and (found := small_step(flow, s.outputs[0])):
+            allowed |= found[1]
         elif s.kind == "MINIMUM":
             a, limit = s.inputs
             if (flow.number(limit) == np.inf and flow.maker[a].kind == "RELU"

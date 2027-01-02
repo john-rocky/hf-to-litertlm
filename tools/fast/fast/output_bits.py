@@ -22,7 +22,7 @@ def bytes_read(matrix):
     return rows * (width * matrix.bits + width // (block or width) * scale) // 8
 
 
-def compare(weight, x, scale, targets, four, eight, pool, *, cap=None):
+def compare(weight, x, scale, targets, four, eight, pool, *, cap=None, bias=None):
     """Compare two roundings over the whole vocabulary, a few rows and tokens at a time.
 
     For original logits u and alternative v, KL = E_p[u-v] + log Z_v - log Z_u.
@@ -66,6 +66,8 @@ def compare(weight, x, scale, targets, four, eight, pool, *, cap=None):
         for start in range(0, len(x), tile.tokens):
             span = slice(start, start + tile.tokens)
             logits = np.stack([x[span] @ matrix.T for matrix in options]) * scale
+            if bias is not None:
+                logits += bias[first:first + count] * scale
             if not np.isfinite(logits).all():
                 raise Unusable("Non-finite output scores. Check the weights or specify --output-bits.")
             if cap is not None:
@@ -192,6 +194,10 @@ class Trial:
         x = spread.spread(self.hidden, original.config.norm_groups) if plan.reader else self.hidden
         targets = np.asarray(self.tokens[1:TOKENS])
         options = dict(cap=original.config.cap) if getattr(original.config, "inkling", False) else {}
+        if "head_bias" in original.vectors:
+            options["bias"] = np.frombuffer(original.vectors["head_bias"].codes(0, 1), "<f4")
+        if original.config.logit_cap:
+            options["cap"] = original.config.logit_cap
         result, self.winners = compare(weight, x, original.config.logit_scale, targets, four, eight, pool, **options)
         self.hidden = None
         if a.rounding == "plain" and not a.no_test and not captured:

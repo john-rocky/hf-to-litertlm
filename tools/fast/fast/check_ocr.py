@@ -1,11 +1,16 @@
 """Read a page with the original matrices in float64, one independent view at a time."""
 import math
+from collections import Counter
 
 import numpy as np
 
+from .check_limits import HIDE_OTHERS, NEAR
 from .check_pictures import check, compare, opened, rounded, times
+from .errors import Refused
+from .container import Source
 from .graph import erf
-from .ocr_eye import SAM, CLIP, PATCH, PROJECT, LINE, END, CLASS, POSITIONS
+from .old_graph import Model, constant
+from .ocr_eye import SAM, CLIP, PATCH, PROJECT, LINE, END, CLASS, POSITIONS, OVERVIEW, TILE, QUERY_LAYERS, QUERY_NORM, QueryVision
 
 
 def axis(x, size):
@@ -145,6 +150,11 @@ class Reader:
 
     def page(self, image):
         c = self.c
+        if not c.clip_layers:
+            # The original page processor normalizes RGB before patching.
+            pixels = (image - [.48145466, .4578275, .40821073]) / [.26862954, .26130258, .27577711]
+            features = self.sam(pixels).reshape(-1, c.text)
+            return self.linear(features, PROJECT+"layers")
         rows = []
 
         def write(grid):
@@ -163,17 +173,134 @@ class Reader:
         return np.array(rows)
 
 
+def hidden_keys(cells):
+    """Row i reads the first i + 1 rows, and in any case all the cells, which are the first half of the rows. True where it does not read a key."""
+    place = np.arange(2*cells)
+    return place >= np.maximum(cells, place+1)[:, None]
+
+
+class QueryReader(Reader):
+    """DeepSeek-OCR-2, one view after the other. The cells stand first and the learned queries behind them."""
+
+    def scaled(self, x, name):
+        return x*self.weights[name+".weight"] / np.sqrt(np.square(x).mean(-1, keepdims=True)+1e-6)
+
+    def turned(self, x):
+        """Each number of the first half of a head makes a pair with its like in the second half. The place of the row turns the pair."""
+        first, second = np.split(x, 2, axis=-1)
+        half = first.shape[-1]
+        pairs = (first + 1j*second) * np.exp(1j*np.outer(np.arange(len(x)), self.c.theta**-(np.arange(half)/half)))
+        return np.hstack([pairs.real, pairs.imag])
+
+    def read(self, x, name):
+        c, n = self.c, len(x)
+        hidden = hidden_keys(n//2)
+        # The file rounds the rows of q after it has multiplied them by the factor of the scores.
+        factor = c.head**-.5
+        matrix = self.weights[name+"q_proj.weight"]
+        matrix = matrix*np.float32(factor) if self.stored else matrix.astype("f8")*factor
+        q = (self.apply(x, matrix) + self.weights[name+"q_proj.bias"].astype("f8")*factor).reshape(n, -1, c.head)
+        k, v = (self.linear(x, name+part+"_proj").reshape(n, -1, c.head) for part in "kv")
+        result = np.empty_like(q)
+        for head in range(c.query_heads):
+            shared = head*c.key_heads // c.query_heads
+            scores = self.turned(q[:, head]) @ self.turned(k[:, shared]).T
+            self.low = min(self.low, scores[~hidden].min())
+            visible = np.where(hidden, -np.inf, scores)
+            best = visible.max(1, keepdims=True)
+            # The graph only lowers a hidden score. What is left of it must not count beside the best one that the row reads.
+            if (scores[hidden] + HIDE_OTHERS + NEAR > np.broadcast_to(best, scores.shape)[hidden]).any():
+                raise Refused(f"Leave out --pictures, because the scores of {name.rstrip('.')} lie too far apart for a mask of {HIDE_OTHERS:,.0f}.")
+            shares = np.exp(visible-best)
+            result[:, head] = shares / shares.sum(1, keepdims=True) @ v[:, shared]
+        return self.apply(result.reshape(n, -1), self.weights[name+"o_proj.weight"])
+
+    def view(self, image):
+        cells = self.sam(image*2-1)
+        table = self.weights[OVERVIEW if image.shape[0] == self.c.size else TILE]
+        x = np.vstack([cells.reshape(table.shape), table])
+        for i in range(self.c.query_layers):
+            p = QUERY_LAYERS + f"{i}."
+            x = x + self.read(self.scaled(x, p+"input_layernorm"), p+"self_attn.")
+            y = self.scaled(x, p+"post_attention_layernorm")
+            gate, up = (self.apply(y, self.weights[p+f"mlp.{part}_proj.weight"]) for part in ("gate", "up"))
+            x = x + self.apply(gate/(1+np.exp(-gate))*up, self.weights[p+"mlp.down_proj.weight"])
+        return self.linear(self.scaled(x[len(table):], QUERY_NORM.removesuffix(".weight")), PROJECT+"layers")
+
+    def page(self, image):
+        c = self.c
+        (h, w), t = c.grid, c.tile
+        views = [self.view(image[t*i:t*(i+1), t*j:t*(j+1)]) for i in range(h) for j in range(w)]
+        if h:
+            image = image[h*t:, :c.size] if c.prepared else overview(image, c.size)
+        return np.vstack([*views, self.view(image), self.weights[END]])
+
+
+def compare_masks(c, model):
+    """Every entry of every mask in a packed encoder. One wrong entry can change the numbers of a page by less than rounding does."""
+    graph = model.signature("serving_default").graph
+    found, maker = Counter(), {t: op for op in graph.operators for t in op.outputs}
+    for softmax in (op for op in graph.operators if op.kind == "SOFTMAX"):
+        before = maker.get(softmax.inputs[0])
+        masks = [t for t in before.inputs if constant(graph, t)] if before and before.kind == "ADD" else []
+        for mask in masks:
+            keys = mask.shape[-1]
+            hidden = np.tile(hidden_keys(keys//2), (c.query_heads//c.key_heads, 1))
+            check(mask.shape == (1, 1, *hidden.shape) and np.array_equal(mask.values()[0, 0], np.where(hidden, HIDE_OTHERS, 0)),
+                  "the mask of the learned queries", f"{keys//2} cells")
+            scores = before.inputs[1] if before.inputs[0] is mask else before.inputs[0]
+            product = maker.get(scores)
+            shape = softmax.outputs[0].shape
+            check(product and product.kind == "BATCH_MATMUL" and not product.option(0, "?") and product.option(1, "?")
+                  and scores.shape == shape and not before.option(0, "b")
+                  and product.inputs[0].shape == (*shape[:2], hidden.shape[0], c.head)
+                  and product.inputs[1].shape == (*shape[:2], keys, c.head),
+                  "the query-key product before the mask", f"{keys//2} cells")
+            found[keys] += shape[1]
+    # Each product counts with the key heads that it holds.
+    wanted = Counter({2*n: c.views.count(n)*c.key_heads*c.query_layers for n in c.views})
+    check(found == wanted, "the number of masks of the learned queries", f"{c.cells} cells")
+
+
+def compare_views(c, weights, got, pool, image, label):
+    """One result for each tile, and one for the overview behind them."""
+    plain = QueryReader(c, weights, pool=pool).page(image)
+    stored = QueryReader(c, weights, True, pool)
+    predicted = stored.page(image)
+    results, start = [], 0
+    for i, count in enumerate(c.views):
+        part = slice(start, start+count)
+        start += count
+        what = f"cells of tile {i}" if start < c.slots-1 else "cells of the overview"
+        change, gap = compare(got[part], plain[part], predicted[part], label, what, c.bits)
+        results.append(dict(row=i//max(c.grid[1], 1), column=i % max(c.grid[1], 1), width=math.isqrt(count), tokens=c.slots,
+                            encoder=change, unexplained=gap, lowest_score=float(stored.low)))
+    return results
+
+
 def verify(c, weights, paths, threads):
+    if isinstance(c, QueryVision):
+        for path in paths:
+            compare_masks(c, Model(Source(path)))
+
     def checked(pool, encode):
         label = f"{c.image[1]} by {c.image[0]} pixels"
         rgb = np.random.default_rng(42).integers(256, size=(*c.image, 3), dtype="u1")
         image = rgb.astype("f8") / 255
         got = encode(images=image[None].astype("f4"))["features"]
         check(got.dtype == np.float32 and got.shape == (1, c.slots, c.text) and np.isfinite(got).all(), "picture rows", label)
-        check(np.array_equal(got[0, -1], weights[END]), "view separator", label)
+        queries = isinstance(c, QueryVision)
+        if c.clip_layers or queries:
+            check(np.array_equal(got[0, -1], weights[END]), "view separator", label)
+        if queries:
+            return compare_views(c, weights, got[0], pool, image, label)
         plain = Reader(c, weights, pool=pool).page(image)
         stored = Reader(c, weights, True, pool)
         predicted = stored.page(image)
+        if not c.clip_layers:
+            change, gap = compare(got[0], plain, predicted, label, "page cells", c.bits)
+            return [dict(row=0, column=0, width=c.size//64, tokens=c.slots, encoder=change,
+                         unexplained=gap, lowest_score=float(stored.low))]
         h, w = c.grid
         n, m = c.size//64, c.tile//64
         start = 0

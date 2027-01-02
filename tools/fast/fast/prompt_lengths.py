@@ -9,8 +9,9 @@ A file that is written from an original model gets all of them. A file that has 
 graphs keeps them, and gets each of these lengths where none of its own lies in the range that stands beside it, but LONGEST_ADDED in place of a
 longer one:
 
-    - One for 32 does in place of 16. A question of up to 16 tokens takes longer with it (35 against 20 ms for MiniCPM5-2B on a Mac), and that
-      alone is no reason for one graph more.
+    - Short ones, for 16 to 64 tokens, are only written when --prompt-lengths names them. With them the first word of a short question comes sooner on
+      a computer, but the file opens more slowly, most of all on a processor. And on a GPU where a call costs the same whatever it holds, two calls
+      of a graph for 16 take longer than one of a graph for 128.
     - A file that ends at 128 gets one for 512 and none for 1,024. On a GPU the runtime takes a graph as soon as half of it is filled, and with one
       for 1,024 a prompt of 512 tokens took longer than its four calls of 128 did (1,063 against 806 ms for Nanbeige 4.3 3B on a Mac). With one for
       512 it took 572, and 1,024 tokens take nearly as long with either (1,162 and 1,119, against 1,630).
@@ -25,11 +26,12 @@ import argparse
 import os
 
 from .errors import Refused, Unusable
-from .given import opened
+from .given import largest_room, opened
 from .record import ExpertMixedConfig
 
 FORM = "prompt.lengths"
-LENGTHS = {1024: range(129, 1 << 31), 128: range(65, 129), 64: range(33, 65), 16: range(9, 33)}  # the default, from the longest to the shortest
+LENGTHS = {1024: range(129, 1 << 31), 128: range(65, 129)}  # the default, from the longest to the shortest
+SMALL = 64, 16  # of a new file whose cache has no room for a default length
 LONGEST_ADDED = 512  # beside the graphs that a file has
 PICTURES = 512  # beside the default, in a new file whose prompts bring pictures
 COUNTED = 2048  # above this a sum of ones in 16 bits is no longer exact
@@ -39,9 +41,10 @@ DORY_DRAFT = (
     "Keep the same --bits and --passes. Give each output a new name."
 )
 TRADEOFF = (
+    "With graphs for 32 and 64 tokens the first word of a short question can come sooner on a computer, and the file opens more slowly. "
     "Fewer graphs can save memory on a phone. With one long graph a short question costs as much as a full one. "
     "With one short graph a long prompt takes many calls. The last call needs room for a whole graph in the cache. "
-    "Phone memory savings were not measured. These choices were not timed on a phone or CPU."
+    "Phone memory savings were not measured."
 )
 
 
@@ -78,9 +81,9 @@ def add_to(parser):
                              "Use distinct positive lengths that fit the cache. Primes from 11 on are runtime placeholders. " + TRADEOFF)
 
 
-def attention_size(lengths, c):
+def attention_size(lengths, c, slots):
     """Both products and the body of the joined operator form a score for every head and slot."""
-    slots, longest = opened(c.cache), max(map(opened, lengths))
+    longest = max(map(opened, lengths))
     # A regular prompt stops at the last cache. Dory computes every full attention layer.
     if blocks := getattr(c, "blocks", ()):
         states = [block for block in blocks if block in "M*"]
@@ -101,8 +104,15 @@ def attention_size(lengths, c):
                          f"The largest prompt length that fits is {maximum:,}.")
 
 
+def minimum_context(lengths, room):
+    """The shortest prompt graph must fit, and a GPU takes four slots at a time."""
+    least = (min(map(opened, lengths)) + 3) // 4 * 4
+    if room < least:
+        raise Refused(f"The shortest prompt graph needs at least {least:,} slots, and the context has {room:,}.")
+
+
 def check(lengths, c, old=None):
-    longest, slots = max(lengths), opened(c.cache)
+    longest, slots = max(lengths), largest_room(c.cache) if old else opened(c.cache)
     if longest > slots:
         raise BadLengths(f"--prompt-lengths asks for {longest:,} tokens in a cache of {slots:,} slots.")
     if longest * slots > MAX_ELEMENTS:
@@ -112,7 +122,9 @@ def check(lengths, c, old=None):
     if c.conv_layers and not c.blocks and longest > COUNTED:
         kind = "linear attention" if c.linear_heads else "Mamba" if c.mamba_heads else "a short convolution"
         raise BadLengths(f"The state of {kind} needs an exact token count, which 16 bits can give only up to {COUNTED:,}.")
-    attention_size(lengths, c)
+    attention_size(lengths, c, slots)
+    if old and getattr(c, "layer_width", 0) and set(lengths) - old.embedder_lengths:
+        raise BadLengths("Use only lengths with both embedder graphs in the old file.")
     if old and (old.experts or old.front):
         what = "expert routers" if old.experts else "operators in front of the layers"
         for n in lengths:
@@ -162,7 +174,7 @@ def pairs(old, new):
 
 def resized(port, shape, before, after):
     """Only the token axis of a prompt input may change."""
-    axes = {"tokens": 1, "embeddings": 1, "input_pos": 0, "mask": 2}
+    axes = {"tokens": 1, "embeddings": 1, "per_layer_embeddings": 1, "input_pos": 0, "mask": 2}
     if before == after or port not in axes:
         return shape
     axis = axes[port]
@@ -174,7 +186,7 @@ def resized(port, shape, before, after):
 def of_a_new_file(config, lengths=LENGTHS):
     """The prompt graphs of a file that is written from the original model, from the longest to the shortest."""
     more = [PICTURES] if config.prefill_input == "embeddings" else []
-    return sorted((n for n in {*lengths, *more} if n < opened(config.cache) and fits(n, config)), reverse=True) or [min(lengths)]
+    return sorted((n for n in {*lengths, *more} if n < opened(config.cache) and fits(n, config)), reverse=True) or [n for n in SMALL if n < opened(config.cache)] or [min(SMALL)]
 
 
 def lacking(old, cache):

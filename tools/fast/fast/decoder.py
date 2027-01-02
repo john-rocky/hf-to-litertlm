@@ -8,8 +8,8 @@ from dataclasses import replace
 
 import numpy as np
 
-from . import (basis, convolutions, delta_block, half_products, mamba_step, moe_layer, awake,
-               head_gate, latent, places, kimi_delta, sinks)
+from . import (alibi, basis, convolutions, delta_block, half_products, mamba_step, moe_layer, awake,
+               head_gate, latent, places, kimi_delta, olmicro, sinks)
 from .decoder_shapes import known
 from .graph import BOOL, FLOAT32, INT32, OP, Model
 from .decoder_limits import close_rotations, stretched_layers
@@ -24,6 +24,9 @@ STILL = [1.0, 0.0, 0.0, 0.0]  # a number that does not turn: once itself, and no
 def write_graph(config, form="published", lengths=(1024, 256, 64, 16, 4, 1), front=None, experts=None):
     """`form` says how the parts of the graph are written: a name, or a dictionary as in parts.py. `front` holds the operators of an old graph that
     stand in front of its layers (front.py), for a Config that speaks of them."""
+    if getattr(config, "sage", False):
+        from .sage_graph import write
+        return write(config, lengths)
     if getattr(config, "inkling", False):
         from .inkling_graph import write
         return write(config, lengths)
@@ -73,7 +76,7 @@ class Call:
 
     def __init__(self, graph, config, form, tokens=None, front=None):
         self.g, self.c, self.form, self.decode, self.t, self.front, self.padded_cache = graph, config, form, tokens is None, tokens or 1, front, False
-        if config.sinks and form.attention != "written":
+        if (config.sinks or config.alibi) and form.attention != "written":
             self.form = replace(form, attention="two_products")
         self.short = bool(config.blocks and self.decode and form.steps == "short")
         self.inputs, self.outputs, self.allowed, self.transformed = {}, {}, {}, {}
@@ -96,6 +99,10 @@ class Call:
 
             return layers(self, h)
         end = c.layers
+        if c.layer_width:
+            groups = self.layer_inputs(h)
+            if not self.decode and self.form.end == "cache":
+                end = c.writers
         if c.blocks and not self.decode and self.form.end == "cache":
             end = max((i + 1 for i, block in enumerate(c.blocks) if block in "M*"), default=c.layers)
         chains = awake.Chains(self) if self.form.awake == "awake" and self.t >= awake.MIN_TOKENS else None
@@ -108,11 +115,15 @@ class Call:
                 self.live = self.inputs["param_tensor"] if modes[layer] == "two_products" else self.live_with_count
             name = f"{layer}."
             self.c = replace(c, heads=c.heads_at(layer), heads_per_layer=()) if c.heads_per_layer else c
+            if c.layer_width:
+                self.c = replace(c, head_dim=c.width_at(layer))
             self.rotation = self.c
             if self.partial and layer in c.frequency_layers:
                 self.rotation = replace(self.c, frequency_layers=(), max_timescale=self.partial[0])
             self.rotated = layer not in c.unrotated
             self.q_scale = c.q_scale if self.rotated else (c.unrotated_q_scale or c.q_scale)
+            if c.inverse_layer_scale:
+                self.q_scale = float(np.float32(self.q_scale)) / (layer + 1)
             self.stretched = self.rotated and layer in self.stretched_layers
             last = layer == end - 1 and not self.decode and self.form.end == "cache"
             x = self.norm_in_front(h, name + "in_norm")
@@ -138,6 +149,13 @@ class Call:
                 y = self.state_layer(layer, x)
             elif layer in c.conv_layers and not c.mamba_heads:
                 y = self.convolution(layer, x)
+            elif c.layer_width and c.owners[layer] != layer:
+                q = self.query(x, name)
+                k, v = (self.outputs[f"kv_cache_{part}_{c.owners[layer]}"] for part in "kv")
+                y = self.attend(q, k, v, None, layer in c.window_layers)
+            elif getattr(c, "dash", False):
+                from .ocr_dash import attention
+                y = attention(self, layer, x, last)
             elif parallel or layer not in c.conv_layers:
                 q, k, v = latent.project(self, x, name, not last) if c.latent or c.query_rank else self.project(x, name, with_q=not last)
                 k, v = self.remember(layer, k, v)
@@ -149,17 +167,23 @@ class Call:
                 return None
             if c.latent or c.query_rank and layer not in c.conv_layers:
                 y = latent.contents(self, y)
-            y = self.linear(y, name + "o", c.hidden)
+            y = self.linear(y, name + "o", c.hidden, c.o_bias)
+            incoming = h
             h = g.add(h, self.norm_behind(g.add(other, y) if parallel else y, name + "attn_post_norm"))
             if c.blocks:
                 self.passed(layer, h)
                 continue
-            x = x if c.side_by_side else self.norm_in_front(h, name + "post_norm")
+            x = x if c.side_by_side else self.norm_in_front(incoming if c.parallel_mlp else h, name + "post_norm")
             if layer in c.expert_layers:
                 y = moe_layer.with_dense(self, layer, x, chains)
             else:
                 y = self.feed_forward(x, name)
             h = g.add(h, self.norm_behind(y, name + "ffn_post_norm"))
+            if c.layer_width:
+                part = g.slice(groups, [0, 0, layer * c.layer_width], [1, self.t, c.layer_width])
+                gate = activated(g, self.linear(h, name + "layer_gate", c.layer_width), c.activation)
+                out = self.linear(g.multiply(gate, part), name + "layer_out", c.hidden)
+                h = g.multiply(g.add(h, self.stream_norm(out, name + "layer_norm")), g.number(c.factors[layer]))
             if layer in c.norms_between:
                 h = self.stream_norm(h, "norm")
                 if c.back_between:
@@ -181,7 +205,7 @@ class Call:
         return mamba_step.layer(self, layer, x, last)
 
     def state_layer(self, layer, x):
-        return (kimi_delta if self.c.query_rank else delta_block).layer(self, layer, x)
+        return (kimi_delta if self.c.query_rank else olmicro if self.c.channels_apart else delta_block).layer(self, layer, x)
 
     def passed(self, layer, h):
         """`h` stands behind `layer` now. A graph with a draft model inside keeps some of these: see drafted.py."""
@@ -194,7 +218,28 @@ class Call:
             h = g.slice(h, [0, self.t - 1, 0], [1, 1, c.hidden])
         if c.back_at_head:
             h = g.add(h, self.linear(h, "back", c.hidden))
-        return self.scaled(self.linear(h, "head", c.vocab), c.logit_scale)
+        scores = self.linear(h, "head", c.vocab, c.head_bias)
+        if getattr(c, "dash", False):
+            from .ocr_dash import guard
+            return guard(self, scores)
+        if c.logit_cap:
+            # Combine the output multiplier and the division before tanh.
+            reduced = self.scaled(scores, c.logit_scale / c.logit_cap)
+            return self.scaled(g.each(OP.TANH, reduced), c.logit_cap)
+        scores = self.scaled(scores, c.logit_scale)
+        if c.layer_width and c.cap:
+            scores = g.multiply(g.each(OP.TANH, g.multiply(scores, g.number(1 / c.cap))), g.number(c.cap))
+        return scores
+
+    def layer_inputs(self, h):
+        g, c = self.g, self.c
+        size = [1, self.t, c.layers, c.layer_width]
+        width = c.layers * c.layer_width
+        projected = self.linear(h, "layer_projection", width)
+        groups = g.reshape(g.multiply(projected, g.number(c.projection_scale)), size)
+        groups = rms_norm(g, groups, g.weight("projection_norm", [c.layer_width]), c)
+        mixed = g.add(groups, self.inputs["per_layer_embeddings"])
+        return g.reshape(g.multiply(mixed, g.number(c.group_scale)), [1, self.t, width])
 
     def port(self, name, shape, type=FLOAT32):
         self.inputs[name] = self.g.tensor(shape, type, name)
@@ -245,6 +290,10 @@ class Call:
         if c.input_width and not vectors:
             raise ValueError("the input `embeddings` holds more than the vector of a token, so a graph can not look it up by itself")
         h = self.port("embeddings", [1, t, places.width(c)]) if vectors else self.port("tokens", [1, t], INT32)
+        if c.layer_width:
+            if not vectors or self.form.rotation == "written":
+                raise ValueError("use both embedding inputs and rotary operators for per-layer embeddings")
+            self.port("per_layer_embeddings", [1, t, c.layers, c.layer_width])
         self.input_pos = self.port("input_pos", [t], INT32)
         self.mask = self.port("mask", [1, 1, t, c.cache], BOOL if self.form.mask == "bool" else FLOAT32)
         if self.form.cache == "operator" and not getattr(c, "hybrid", None):
@@ -259,8 +308,17 @@ class Call:
             rows = self.token_rows(g.reshape(h, [t]), t, target=True)
             h = g.reshape(rows, [1, t, c.hidden])
             self.looked_up[h] = rows
+        if c.learned_positions:
+            table = g.weight("position", [c.learned_positions, c.hidden])
+            rows = g.op(OP.EMBEDDING_LOOKUP, [self.input_pos, table], [t, c.hidden])
+            h = g.add(h, g.reshape(rows, [1, t, c.hidden]))
         # Cosine and sine, once for all layers of a kind: False for those that turn by theta, True for the stretched ones.
         self.waves = {}
+        if getattr(c, "dash", False):
+            from .ocr_dash import begin
+            begin(self)
+            self.vectors_in = h
+            return h
         h = self.vectors_in = places.begin(self, h)
         if self.front:
             self.copied = self.front.copy(g.sub.name, g, self.inputs)
@@ -268,10 +326,16 @@ class Call:
             h = self.copied.hidden
         if vectors or not c.token_lift or not c.token_lift[1]:
             h = self.scaled(h, c.embed_scale)
-        if self.decode and c.mamba_heads and c.unrotated:
+        if c.embed_norm:
+            h = rms_norm(g, h, g.constant(np.ones(c.hidden), [c.hidden]), c)
+        if c.table_norm:
+            h = self.stream_norm(h, "table_norm")
+        if c.alibi:
+            self.position_bias = g.constant(alibi.rows(c, np.arange(c.cache)), [1, c.heads, 1, c.cache], name="alibi")
+        if self.decode and c.unrotated and (c.alibi or c.mamba_heads or c.channels_apart and not self.fuses):
             # Even without rotation the runtime writes the next position on the GPU.
             h = g.add(h, g.cast(g.op(OP.MINIMUM, [self.input_pos, g.integers([0])], [1], INT32)))  # no position is below 0
-        if self.form.rotation == "written" and not c.blocks and len(self.stretched_layers) < c.layers:
+        if self.form.rotation == "written" and not c.blocks and not c.learned_positions and not c.alibi and len(self.stretched_layers) < c.layers:
             self.waves[False] = self.compute_waves(own_frequencies(c))
         if self.stretched_layers and not self.told:
             if c.given_rotation and (self.front.table is None or self.form.rotation == "computed"):
@@ -359,6 +423,8 @@ class Call:
         return x if self.c.norms_behind else self.stream_norm(x, name)
 
     def norm_behind(self, x, name):
+        if self.c.post_norm_eps:
+            return rms_norm(self.g, x, self.g.weight(name, [self.c.hidden]), self.c, epsilon=self.c.post_norm_eps)
         return self.stream_norm(x, name) if self.c.norms_behind or self.c.extra_norms else x
 
     def stream_norm(self, x, name):
@@ -366,7 +432,8 @@ class Call:
         gain of ones, and the gain of all channels follows."""
         g, c = self.g, self.c
         if c.centered_norms:
-            return layer_norm(g, x, g.weight(name, [1, 1, c.hidden]), c.norm_eps)
+            y = layer_norm(g, x, g.weight(name, [1, 1, c.hidden]), c.norm_eps)
+            return g.add(y, g.weight(name + "_bias", [1, 1, c.hidden])) if c.layer_norm_bias else y
         if c.norm_groups == 1:
             return rms_norm(g, x, g.weight(name, [c.hidden]), c)
         width = c.hidden // c.norm_groups
@@ -376,11 +443,20 @@ class Call:
 
     # q, k and v: q and k leave this part turned, as [1, n, T, D], and v as the cache takes it
 
+    def query(self, x, name):
+        g, c = self.g, self.c
+        self.q_has_scale = False
+        row = self.linear(x, name + "q", c.heads * c.head_dim)
+        if self.fuses:
+            gain = g.weight(name + "qn", [c.head_dim])
+            return qkv_norm_rope(g, row, self.positions, self.rotation, 1., True, [gain], query_only=True)[0]
+        return self.finished(heads_first(g, row, c.head_dim), name + "qn")
+
     def project(self, x, name, with_q):
         """`with_q` is False in the last layer of a prompt that ends at the cache."""
         g, c, d = self.g, self.c, self.c.head_dim
         self.q_has_scale = False
-        if self.form.projection == "apart":
+        if self.form.projection == "apart" or c.layer_width and not with_q:
             return self.project_apart(x, name, with_q)
         row = self.linear(x, name + "qkv", c.joined, c.qkv_bias)
         if self.stretched and self.turns_rows:
@@ -394,7 +470,7 @@ class Call:
             # Only the first part of the head turns, and its pairs do not span the whole head.
             q, k, v = self.project_fused(row, name, turn=False)
             return self.turn(q), self.turn(k), v
-        if self.fuses and with_q and (c.given_rotation or self.told) and fits and c.qk_norm != "after":
+        if self.fuses and with_q and (c.given_rotation or self.told or getattr(c, "dash", False)) and fits and c.qk_norm != "after":
             q, k, v = self.project_fused(row, name, turn=False)  # it only cuts the row and puts the norms on q and k
             return self.turn(q), self.turn(k), v
         *pair, v = cut(g, row, c, with_q)
@@ -409,7 +485,7 @@ class Call:
     def project_fused(self, row, name, turn=None):
         g, c = self.g, self.c
         self.q_has_scale = c.qk_norm == "none"
-        gains = None if self.q_has_scale else [g.weight(name + n, [c.head_dim]) for n in ("qn", "kn")]
+        gains = None if self.q_has_scale else [self.head_gain(name + n) for n in ("qn", "kn")]
         q, k, v = qkv_norm_rope(g, row, self.positions, self.rotation, self.q_scale, self.rotated if turn is None else turn, gains)
         return (g.multiply(q, gains[0]), g.multiply(k, gains[1]), v) if c.qk_norm == "after" else (q, k, v)
 
@@ -435,11 +511,23 @@ class Call:
         """[1, J, T, D] for the operator of the cache, [1, J, D, T] for a slice update."""
         g, d = self.g, self.c.head_dim
         if self.form.cache == "operator":
-            return heads_first(g, v, d)
+            v = heads_first(g, v, d)
+            if self.c.layer_width:
+                v = rms_norm(g, v, g.constant(np.ones(d), [d]), self.c)
+            return v
         return g.reshape(v, [1, self.c.kv_heads, d, 1]) if self.t == 1 else g.transpose(heads_last(g, v, d), [0, 2, 3, 1])
 
+    def head_gain(self, name):
+        d = self.c.head_dim
+        if self.c.unit_qk:
+            # With no learned gain the composite can carry the entire query scale.
+            query = name.endswith(".qn")
+            self.q_has_scale |= query
+            return self.g.constant(np.full(d, self.q_scale if query else 1.), [d])
+        return self.g.weight(name, [d])
+
     def head_norm(self, x, name):
-        return rms_norm(self.g, x, self.g.weight(name, [self.c.head_dim]), self.c)
+        return rms_norm(self.g, x, self.head_gain(name), self.c)
 
     def whole_norm(self, x, name):
         """One norm over all heads of q, or of k, at once, where the model has such."""
@@ -538,14 +626,20 @@ class Call:
 
         if kind == "written":
             scores = g.product(g.reshape(q, [1, j, h // j * t, d]), k)
+            if c.alibi:
+                scores = alibi.add(self, scores)
             y = g.product(normalize(g.add(scores, allowed)), v)
         elif kind == "two_products":
             scores = runtime_bmm(g, g.reshape(q, [1, j, h // j * t, d]), k, self.live, values=False)
             # The mask selects. A mask that is added right behind the product would be merged into it on a GPU, and the slots behind
             # the last used one, which the product leaves out, would keep whatever they held.
+            if c.alibi:
+                scores = alibi.add(self, scores)
             y = runtime_bmm(g, normalize(g.select(allowed, scores, g.number(HIDDEN_16))), v, self.live, values=True)
         elif kind == "rows":
             y = sdpa(g, g.reshape(q, [1, j, h // j, d]), k, v, allowed, self.live, causal=False)
+        elif c.layer_width and t == 1:
+            return sdpa(g, q, k, v, allowed, self.live, causal=False, flat=True)
         else:  # told that it is causal, a GPU drops the mask, and the window with it
             y = sdpa(g, q, k, v, allowed, self.live, causal=not near and (c.decode_causal if t == 1 else c.prefill_causal))
         if t == 1:  # a norm behind the attention wants the axis of the tokens
@@ -601,16 +695,18 @@ class Call:
         g, c = self.g, self.c
         width = width or c.ffn
         factor = c.gate_scale if c.mamba_heads else 1
-        if c.activation == "relu2":
+        if c.ungated:
+            y = activated(g, self.linear(x, name + "up", width, c.mlp_bias), c.activation)
+        elif c.activation == "relu2":
             up = self.linear(x, name + "up", width)
             y = g.each(OP.SQUARE, g.each(OP.RELU, up))
-        elif self.form.feed_forward == "joined" and c.activation == "silu":
-            row = self.linear(x, name + "gu", 2 * width)
+        elif self.form.feed_forward == "joined" and c.activation in ("silu", "gelu_tanh"):
+            row = self.linear(x, name + "gu", 2 * width, c.mlp_bias)
             if factor != 1:  # only the gate has it
                 row = g.multiply(row, g.constant(np.repeat([factor, 1], width), [2 * width]))
-            y = swiglu(g, row)
+            y = swiglu(g, row, gelu=c.activation == "gelu_tanh")
         else:
-            gate = activated(g, self.scaled(self.linear(x, name + "gate", width), factor), c.activation)
-            y = g.multiply(gate, self.linear(x, name + "up", width))
-        out = self.linear(y, name + "down", c.hidden)
+            gate = activated(g, self.scaled(self.linear(x, name + "gate", width, c.mlp_bias), factor), c.activation)
+            y = g.multiply(gate, self.linear(x, name + "up", width, c.mlp_bias))
+        out = self.linear(y, name + "down", c.hidden, c.mlp_bias)
         return self.scaled(out, c.down_scale)

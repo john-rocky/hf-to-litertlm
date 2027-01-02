@@ -2,7 +2,7 @@
 
 weights   every matrix of the old file is in the new one, with its scales, in the same layer
 pictures  for a model that reads pictures: the operators that place a picture among the tokens are those of the old file
-media     for a file whose picture or sound graph got its weights outside: both files answer about a drawn picture or a tone on a CPU
+media     for a file whose picture or sound graph got its weights outside: both files answer about a drawn picture or a tone
 kernels   a GPU can open the operators of the new file, and what they tell it is what they compute on a CPU
 logits    both files compute the same on a CPU, with every prompt graph and in every part of the cache
 control   a copy of the new graph with one wrong scale is refused by the line above
@@ -47,7 +47,7 @@ _worker = local()
 
 def add_test_command(parsers):
     """Adds `test` to the commands of fast.py. `run(arguments)` returns the exit code."""
-    p = parsers.add_parser("test", help="compare a new file with the old file or the original model", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = parsers.add_parser("test", aliases=["check"], help="compare a new file with the old file or the original model", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     from .arguments import above_zero, add_original
 
     p.add_argument("--form", choices=["head.int4"], action="append", default=[], help="compare an INT4 output matrix with the original")
@@ -55,6 +55,7 @@ def add_test_command(parsers):
     p.add_argument("old", type=Path, metavar="OLD", help="old file or original checkpoint folder")
     p.add_argument("new", type=Path, metavar="NEW")
     add_gpu_options(p)
+    p.add_argument("--example", type=Path, metavar="FILE", help="use the same UTF-8 message as model when checking a checkpoint folder")
     p.add_argument("--no-sums", action="store_true", help=NO_SUMS)
     p.add_argument("--threads", type=above_zero, default=min(8, os.cpu_count() or 1), help="threads of the processor; default here: %(default)s")
     p.add_argument("--json", action="store_true", help="print a report for programs")
@@ -77,7 +78,7 @@ def _run(arguments):
 
     a = arguments
     tell = (lambda line: None) if a.json else functools.partial(print, flush=True)
-    report = test_report(a.old, a.new, a.gpu, a.threads, change=a.change, tell=tell, no_gpu=a.no_gpu, no_sums=a.no_sums)
+    report = test_report(a.old, a.new, a.gpu, a.threads, change=a.change, tell=tell, no_gpu=a.no_gpu, no_sums=a.no_sums, example=a.example)
     if a.json:
         print(json.dumps(report, indent=1))
     elif report["passed"] and not report.get("gpu_skipped"):
@@ -86,7 +87,7 @@ def _run(arguments):
     return report["exit"]
 
 
-def test_report(old, new, gpu=False, threads=8, tell=print, change=None, *, output_name=None, no_gpu=False, answers_only=False, no_sums=False):
+def test_report(old, new, gpu=False, threads=8, tell=print, change=None, *, output_name=None, no_gpu=False, answers_only=False, no_sums=False, example=None):
     """Compares the files, tells each line as soon as it is known, and returns all of it as data: {"exit", "passed", "finished", "verdict", "gpu", "checks": [{"name", "passed", "sentence", "seconds", numbers}]}.
     An unsupported or interrupted comparison has "finished" false. When only a GPU can finish, "needs_gpu" is true,
     "passed" and "finished" are false and "exit" is 1. Other reports omit "needs_gpu".
@@ -96,12 +97,17 @@ def test_report(old, new, gpu=False, threads=8, tell=print, change=None, *, outp
     def named(text):
         return text if output_name is None else text.replace(str(new), str(output_name))
 
-    code, verdict = _test(old, new, gpu, threads, lambda line: tell(named(line)), report["checks"], change, output_name=output_name, no_gpu=no_gpu, answers_only=answers_only, no_sums=no_sums)
+    code, verdict = _test(old, new, gpu, threads, lambda line: tell(named(line)), report["checks"], change, output_name=output_name, no_gpu=no_gpu, answers_only=answers_only, no_sums=no_sums, example=example)
     needs_gpu = code == NEEDS_GPU
     # A file that was edited in place has no line "weights", and all of it was compared; the line "pictures" may have asked at every position.
     if checks := report["checks"]:
         if checks[-1].get("gpu_skipped"):
             report["gpu_skipped"] = True
+    if code == PASSED:
+        for row in checks:
+            if row["name"] == "media" and "backend" in row:
+                row["compared"] = "Compared " + " and ".join(row["rounded"]) + " on " + row.get("device", row["backend"].upper())
+                verdict += f" {row['compared']}."
     if code == PASSED and not report.get("gpu_skipped") and not Path(old).is_dir() and report["checks"][0]["name"] == "weights" and not any(check.get("every_position") for check in report["checks"]) and output_name is None:
         verdict += f" {NOT_ASKED}"
     from .check_sums import summary
@@ -131,14 +137,14 @@ def test_report(old, new, gpu=False, threads=8, tell=print, change=None, *, outp
     return report
 
 
-def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None, no_gpu=False, answers_only=False, no_sums=False):
+def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None, no_gpu=False, answers_only=False, no_sums=False, example=None):
     """(exit code, verdict). Every line goes to `tell` and to `checks`."""
     if missing := [package for module, package in NEEDS.items() if importlib.util.find_spec(module) is None]:
         return UNUSABLE, f"The test needs the released runtime: pip install {' '.join(missing)}"
     from . import copy_file, draft_file, precision, awake, gate
     from .check_advice import advised, for_test
     from .check_file import File, Refused, Unusable
-    from .check_opens import NOW, OPENED, ran_on_gpu
+    from .check_opens import OPENED, now, ran_on_gpu
     from .check_pair import edited_pair
     from .check_stopped import NotFinished, resource_issue
     from .container import Container
@@ -148,6 +154,8 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
     files, pending, begin = None, None, time.monotonic()
     try:
         from_checkpoint = change is None and Path(old).is_dir()
+        if example is not None and not from_checkpoint:
+            raise Unusable("Use --example when comparing a checkpoint folder with a finished file.")
         # A matching edit can copy the very same fault of a gate into both files.
         files = tuple(File(path, check_gates=True) for path in ((new,) if from_checkpoint else (change.reference if change else old, new)))
         from .pass_file import warning
@@ -186,7 +194,7 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
         if from_checkpoint:
             from .check_original import checkpoint_lines
 
-            lines, only_a_gpu = functools.partial(checkpoint_lines, old, files[0], no_sums=no_sums), files[0].only_on_a_gpu
+            lines, only_a_gpu = functools.partial(checkpoint_lines, old, files[0], no_sums=no_sums, example=example), files[0].only_on_a_gpu
         elif answers_only:
             # The writer has already compared every copied section, including the graphs.
             lines, only_a_gpu = functools.partial(_answer_lines, *files), files[1].only_on_a_gpu
@@ -248,7 +256,7 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
                 return FAILED, f"Not finished, and nothing is known about {name_in_verdict}: start the test again."
             if line.passed is False:
                 if name == "opens":
-                    return FAILED, f'Refused by the line "opens". {NOW}'
+                    return FAILED, f'Refused by the line "opens". {now(line)}'
                 return FAILED, f'Refused by the line "{name}": do not use {name_in_verdict}{" on a GPU" if name == "limits" or line.sentence.startswith("a GPU ") else ""}.'
     except BrokenPipeError:
         raise
@@ -349,7 +357,7 @@ def _after_weights(old, new, gpu, threads, original, no_gpu):
     progress.step("checking the picture inputs")
     if line := _pictures(old.path, new.path):
         yield "pictures", line
-    if line := _media(old.path, new.path, threads):
+    if line := _media(old.path, new.path, threads, gpu=gpu):
         yield "media", line
     paths = Path(old.path).absolute(), Path(new.path).absolute()
 
@@ -466,11 +474,12 @@ def _pictures(old, new):
     return Line(True, "; ".join(said), {"operators": found, "every_position": front.looks_up})
 
 
-def _media(old, new, threads):
+def _media(old, new, threads, *, gpu=False):
     """For two files of which one holds the matrices of its picture or sound graph outside: do both say the same? None for any other file, where that graph is a copy."""
     from .check_file import Line, Refused
     from .check_media import compare
     from .check_stopped import NotFinished, not_finished
+    from .coverage import device
     from .outside_weights import kinds
 
     moved = kinds(old, new)
@@ -478,12 +487,23 @@ def _media(old, new, threads):
         moved[kind] = moved.get(kind, False) or rounds
     if not moved:
         return None
+    adapters = _worker.media_adapters = []
     try:
-        return Line(True, compare(old, new, threads, [kind for kind, rounds in moved.items() if rounds]).rstrip("."), {"rounded": moved})
+        details = {"rounded": moved}
+        text = compare(old, new, threads, moved, gpu=gpu, details=details).rstrip(".")
+        if details.get("backend") == "gpu":
+            before, after = adapters or (None, None)
+            details.update(old_adapter=before, adapter=after)
+            a, b = [device("gpu", d) + (f" ({d['name']})" if d else "") for d in (before, after)]
+            details["device"] = a if a == b else f"{a} for OLD and {b} for NEW"
+            text += ". Compared on " + details["device"]
+        return Line(True, text, details)
     except NotFinished as why:
         return not_finished(str(why), why.again)
     except Refused as why:
         return Line(False, str(why).rstrip("."), {})
+    finally:
+        del _worker.media_adapters
 
 
 @contextmanager

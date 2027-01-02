@@ -116,6 +116,23 @@ class Edited(Folder):
 
 
 class Fields(Folder):
+    def test_adjustable_cache(self):
+        write_tiny_file(self.old, cache=4099, asked=512, prompts=(32, 8))
+        code, text = fast("look", self.old)
+        self.assertEqual(code, 0, text)
+        self.assertIn("512 tokens by default", text)
+        self.assertIn("8 to 4,096 tokens in multiples of four", text)
+        self.assertNotIn("a cache of 4096", text)
+
+    def test_rotation_limits_context(self):
+        from tests.test_computed_waves import THETA
+
+        write_tiny_file(self.old, cache=4099, theta=THETA)
+        code, text = fast("look", self.old)
+        self.assertEqual(code, 0, text)
+        self.assertIn("context expansion in the new file ends at the last row of its rotation table", text)
+        self.assertNotIn("--allow_context_length_expansion", text)
+
     def test_check_only_report(self):
         from test_experts import write as write_experts
 

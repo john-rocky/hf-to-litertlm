@@ -17,14 +17,14 @@ from .experts import Experts, branches
 from .fields import open_graph
 from .flow import Flow
 from .front import Front, vectors_between
-from .kinds import check_notes, check_ports, check_signatures, compiled, decoder_ports, no_decoder, section_names, unrolled
+from .kinds import check_notes, check_ports, check_signatures, compiled, decoder_ports, layer_inputs, OtherModel, no_decoder, section_names, unrolled
 from .layers import Layer, alike, chooses_slots
 from .lengths import SHORT, NotAlike, ProofLengths, Unsure, free, holds_numbers, len_of, rename, short_cache, short_sizes, with_own_sizes
 from .old_graph import OUTSIDE, Model
 from .padded import prove_padded
 from .plain_experts import stand_ins as expert_stand_ins
 from .prove import LIMIT, PASSING, References, Weights, prove
-from .record import Config, ExpertConfig, ExpertLinearConfig, ExpertMixedConfig, LinearConfig, MambaConfig, MixedConfig, expected
+from .record import Config, GlimmerConfig, ExpertConfig, ExpertLinearConfig, ExpertMambaConfig, ExpertMixedConfig, LinearConfig, MambaConfig, MixedConfig, expected
 from .roles import Roles
 from .rotation import in_config, in_pieces, partial
 from .simulate import Stacked
@@ -41,6 +41,7 @@ class OldFile:
 
     def __init__(self, where, before_layers=None, original=None, *, for_draft=False):
         self.container = where if isinstance(where, Container) else Container(where)
+        identified = layer_inputs(self.container)
         self.section, self.model = self._decoder()
         self.restored = None
         if for_draft:
@@ -57,11 +58,17 @@ class OldFile:
                              for t in self.decode.graph.tensors if t.name in original.vectors or t.name in original.weights}
             return
         self.decode = decoder_ports(self.model, self.container)
-        check_ports(self.decode)
+        self.groups = "per_layer_embeddings" in self.decode.inputs
+        if self.groups and not identified:
+            raise OtherModel("The file with per_layer_embeddings does not identify the supported decoder.")
+        check_ports(self.decode, self.groups)
+        kind = unrolled(self.decode.inputs, (t.name for t in self.decode.graph.tensors))
+        if kind == "Olmicro":
+            raise recurrent.NeedsOriginal("To change an Olmicro decoder, run `model` again from the original checkpoint.")
         try:
             self._layers(before_layers)
         except Refused:
-            if kind := unrolled(self.decode.inputs, (t.name for t in self.decode.graph.tensors)):
+            if kind:
                 raise recurrent.NeedsOriginal(f"The {kind} state update needs the original checkpoint to rebuild the decoder.") from None
             raise
 
@@ -70,7 +77,7 @@ class OldFile:
             before_layers(self.decode)
         self.lengths = check_signatures(self.model.signature_names)
         for tokens in self.lengths:
-            check_ports(self.model.signature(f"prefill_{tokens}"))
+            check_ports(self.model.signature(f"prefill_{tokens}"), self.groups)
         self.counted = {}
         for name in self.model.signature_names:
             call = self.model.signature(name)
@@ -78,6 +85,11 @@ class OldFile:
                 self.counted[name] = found
                 call.graph.counted = found
                 linear_counts.share_products(call.graph, found)
+        if self.groups:
+            from .layer_inputs import load
+
+            load(self)
+            return
         from .kv_cache import configuration
         if "nemotron_h" in self.section.items:
             from .nemotron_file import load
@@ -141,7 +153,7 @@ class OldFile:
         return self.container.weights_of(other.lower() or own.model_type) if name == OUTSIDE else None
 
     def _stored(self, name, value, runs=None):
-        kind = StoredRow if name.endswith(ROWS) or name.startswith("signs_") else StoredMatrix
+        kind = StoredRow if name == "position" or name.endswith(ROWS) or name.startswith("signs_") else StoredMatrix
         tensor = self.roles.flow.tensors[value]
         if name.endswith(".down") and value in self.roles.split:
             return JoinedRows(self.decode.graph, [self.roles.flow.tensors[s.inputs[1]] for s in self.roles.split[value]])
@@ -162,13 +174,24 @@ class OldFile:
         rotated = [x for x in layers if x.rotations]
         extra = sinks.read(layers, self._stored) if roles.experts and not roles.linear else {}
         m.update(extra)
-        if not rotated and not roles.mamba and not extra:
+        position = m["position"].tensor.shape[0] if "position" in m else 0
+        inverse = position and any(x.q_scale != layers[0].q_scale for x in layers)
+        if inverse and not all(np.isclose(x.q_scale * (x.layer + 1), layers[0].q_scale) for x in layers):
+            raise Refused("Use the same attention scale or divide it by each layer number.")
+        bias = ""
+        if roles.ungated and not rotated and not position:
+            bias = "bloom" if "table_norm" in m else "falcon"
+            for layer in layers:
+                if not any(s.kind == "ADD" and any(x in roles.flow.fixed and roles.flow.tensors[x].shape[-2:] == (1, roles.cache)
+                                                   for x in s.inputs) for s in layer.scores):
+                    raise Refused("Each unrotated layer needs an ALiBi table or a learned position lookup.")
+        if not rotated and not position and not roles.mamba and not extra and not roles.cap and not bias:
             raise Refused("The heads are not turned by their positions; this tool takes models with rotary positions.")
         unrotated = [x for x in layers if not x.rotations]
         shared = {
             field: alike(some, field, words)
             for some, field, words in (
-                (rotated or layers, "q_scale", "scales its attention in another way"),
+                (layers[:1] if inverse else rotated or layers, "q_scale", "scales its attention in another way"),
                 (rotated or layers, "given", "gets the cosine and sine of its rotation in another way"),
                 (layers, "epsilon", "has another epsilon in its norms"),
                 (layers, "norm_groups", "has norms of another width"),
@@ -176,11 +199,13 @@ class OldFile:
                 (rotated or layers, "qk_norm", "has its norms on q and k in another place"),
             )
         }
+        if position or bias:
+            shared["activation_note"] = self.section.items.get("prefer_activation_type")
         if extra:
             shared["sinks"] = True
         if unrotated:
             shared["unrotated"] = tuple(x.layer for x in unrotated)
-            scale = alike(unrotated, "q_scale", "scales its attention in another way")
+            scale = alike(unrotated[:1] if inverse else unrotated, "q_scale", "scales its attention in another way")
             shared["unrotated_q_scale"] = 0.0 if scale == shared["q_scale"] else scale
         self.passes, d = any(x.passes for x in layers), roles.head_dim
         self.in_pieces = any(in_pieces(roles.flow, x._angles) for x in rotated)
@@ -214,7 +239,9 @@ class OldFile:
             size = widths.get(name.partition(".")[0], ffn)
             query = queries.get(name.partition(".")[0], m[roles.first + "o"].shape[1])
             want = expected(name.split(".")[-1], hidden, roles, query, size, vocab, shared["qk_norm"], shared.get("latent"))
-            if name == "basis":
+            if name == "position":
+                want = 1, position * hidden
+            elif name == "basis":
                 want = (shared["basis"],) * 2
             elif name.startswith("signs_"):
                 want = (1, int(name.split("_")[1]))
@@ -237,13 +264,20 @@ class OldFile:
             shared |= dict(conv_layers=roles.conv, conv_length=self.length, extra_norms=roles.extra_norms)
             shared["position_window"] = any(x.window and roles.flow.inputs["mask"] not in roles.flow.backward(x.mask)[2] for x in layers)
         kind = MambaConfig if roles.mamba else LinearConfig if roles.linear else MixedConfig if roles.conv else Config
+        if roles.cap:
+            kind = GlimmerConfig
+            shared.update(qk_norm="before", post_norm_eps=alike(layers, "post_norm_eps", "has another post norm epsilon"))
         if roles.experts:
-            kind = ExpertLinearConfig if roles.linear else ExpertMixedConfig if roles.conv else ExpertConfig
+            kind = ExpertMambaConfig if roles.mamba else ExpertLinearConfig if roles.linear else ExpertMixedConfig if roles.conv else ExpertConfig
             if roles.activation == "relu2":
                 from .mixtures import UngatedConfig
                 kind = UngatedConfig
         if len(roles.head_functions) > 1:
             raise Refused("Use the same function for every head gate.")
+        parallel_mlp = False
+        if roles.ungated and not roles.side_by_side and "0.post_norm" in m:
+            _, sources, _ = roles.flow.backward(roles.steps["0.post_norm"].inputs, roles.stop)
+            parallel_mlp = roles.steps["0.o"] not in sources
         return kind(
             head_activation=next(iter(roles.head_functions), "sigmoid"),
             layers=roles.layers,
@@ -256,6 +290,9 @@ class OldFile:
             cache=roles.cache,
             norm_eps=shared.pop("epsilon"),
             qkv_bias=roles.first + "q_bias" in m,
+            o_bias="0.o_bias" in m, mlp_bias="0.up_bias" in m, head_bias="head_bias" in m,
+            layer_norm_bias="norm_bias" in m, learned_positions=position, inverse_layer_scale=bool(inverse),
+            ungated=roles.ungated, parallel_mlp=parallel_mlp, alibi=bias, table_norm="table_norm" in m,
             head_gates=roles.first + "head_gate" in m,
             window=max(windows, default=0),
             window_layers=tuple(x.layer for x in layers if x.window),
@@ -302,9 +339,12 @@ class OldFile:
             "embed_scale": product([s for s in front if s.index not in inside], 2**self.token_lift[0] if self.token_lift else 1.),
             "logit_scale": product(flow.forward(roles.steps["norm"].outputs)[0]),
         }
+        if roles.cap:
+            _, cap, factor = roles.cap
+            found.update(logit_cap=cap, logit_scale=cap * factor)
         if not roles.experts:
             found["down_scale"] = product([s for s in flow.readers[roles.steps["0.down"].outputs[0]] if s.kind == "MUL"])
-        return {field: scale for field, scale in found.items() if scale != 1.0} | dict(token_lift=self.token_lift)
+        return {field: scale for field, scale in found.items() if scale != 1.0 or field == "logit_cap"} | dict(token_lift=self.token_lift)
 
     def _ways(self, theta):
         """What the old graph says that does not change the numbers: its inputs, and the attributes of its composites."""
@@ -335,6 +375,11 @@ class OldFile:
             key = (x.at, x.tensor.shape, x.tensor.type) if self.experts and name in self.experts.matrices else (x.at, x.runs)
             same[name] = by_place.setdefault(key, name)
         weights = Weights({n: x.shape for n, x in self.matrices.items()}, same, min(1, self.config.head_dim**-0.5 / self.config.q_scale))
+        if self.config.layer_width:
+            weights.low = {name: .02 for name in self.matrices if name.endswith(("ffn_post_norm", "layer_norm", ".qn"))}
+            for name, m in self.matrices.items():
+                if m.at in self.unit_gains:
+                    weights.made[same[name]] = np.ones(m.shape[1])
         if self.config.token_lift:
             weights.lookup_power = self.config.token_lift[0]
         for name in {"cos", "sin"} & set(self.matrices):  # the tables of the rotation stand for themselves
@@ -388,6 +433,9 @@ class OldFile:
                                 if (other.shape, other.bits, other.block, other.scale_bits, other.scales_at) != (m.shape, m.bits, m.block, m.scale_bits, scales):
                                     raise Refused("A prompt reads a part of a joined matrix with different sizes or scales.")
                                 parts[at] = [(0, name, 0, rows)]
+        if self.config.layer_width:
+            for at, name in self.prompt_rows.items():
+                parts[at] = [(0, name, 0, self.matrices[name].shape[0])]
         inside = {(m.at, m.tensor.shape, m.tensor.type): weights(n) for n, m in self.experts.matrices.items()} if self.experts else {}
 
         def stand_in(tensor):
@@ -424,7 +472,7 @@ class OldFile:
         Some exporters give a slot that may not be read the score -10,000, which a real score can fall below. If a graph does just that, it
         is taken, and `hides` keeps the number: the new graph, which hides for any score, is the more exact one of the two. Decode and the
         prompt graphs may hide in different ways, so each is measured with its own number."""
-        accounted.check(self.model, self.front, self.container, self.config if self.config.place_ports else None)
+        accounted.check(self.model, self.front, self.container, self.config if self.config.place_ports or self.config.layer_width or self.config.logit_cap else None)
         if self.front:
             self.front.prove()
         limit, refusals = (half_products.LIMIT if self.section.items.get("products") == "fp16" else PASSING if self.passes else LIMIT), []
@@ -496,6 +544,9 @@ def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT
     if config.sinks:
         open_model = sinks.shortened(open_model, config.cache)
     model = open_model({})
+    if config.alibi:
+        from .check_classic import check_alibi
+        check_alibi(model, config)
     if not model.copy_casts and half_products.mixed(model.signature("decode").graph, config):
         prove_model(half_products.copies(open_model), config, weights, stand_in, kernels, LIMIT, hidden, old, front, rounded)
         limit = half_products.LIMIT
@@ -514,6 +565,8 @@ def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT
     lengths, short_prompt = ProofLengths(model, c, old), free(c, 11)
 
     def run(signature, start, few):
+        if c.learned_positions:
+            start = min(start, c.learned_positions - len_of(signature))
         one = lambda at, used: prove(signature, few, weights, stand_in, at, kernels, limit, hides[signature.name], used, front=front,
                                      references=references, prefix=signature.name in prefixes)
         try:
@@ -575,7 +628,7 @@ def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT
         for others in peers:
             signature = open_model(sizes).signature(name)
             try:
-                rename(signature.graph, open_model(sizes).signature(f"prefill_{others}").graph, tokens, others, short_prompt, max(c.conv_length - 1, 0))
+                rename(signature.graph, open_model(sizes).signature(f"prefill_{others}").graph, tokens, others, short_prompt, max(c.conv_length - 1, 0), rotary_tail=bool(c.layer_width))
                 return run_it(signature, sizes)
             except (NotAlike, Refused):
                 continue
@@ -606,6 +659,18 @@ def prove_model(open_model, config, weights, stand_in, kernels=None, limit=LIMIT
     # An odd cache length can expand. A table or a window still needs the actual slots.
     beyond = [FAR] if c.cache % 2 and rows is None and not c.window else []
     token = with_own_sizes(run_decode, short_cache(lengths.short, 1))
+    if getattr(c, "dash", False):
+        decode = model.signature("decode")
+
+        def page(at, mark, previous=None):
+            return prove(decode, c, weights, stand_in, at, kernels, limit, hides["decode"],
+                         full=True, follow_up=mark, previous_mark=previous)
+
+        # The marker cache checked on the first step is the input to the second.
+        last = c.cache-1
+        for at in (0, c.cache//2, *range(275, 281), (275+last)//2, last-1):
+            token = max(token, page(at, True), page(at+1, False, at))
+        token = max(token, page(last, True), page(last, False, 280), page(last, True, 280))
     if getattr(c, "answer_window", None) and c.cache >= c.answer_window + 4:
         token = max(token, prove(model.signature("decode"), c, weights, stand_in, c.cache-2, kernels, limit, hides["decode"], full=True, follow_up=True))
     count = 1 if front or kernels or model.source.address else parallel.workers(c, max(prompts, default=0))

@@ -40,24 +40,23 @@ def kept():
 class Lengths(unittest.TestCase):
     def test_what_is_added(self):
         for old, cache, more in (
-            ([128, 1024], 4096, [64, 16]),
-            ([1024, 128, 64, 32], 4096, []),  # the graph for 32 stays, and stands where the one for 16 would
-            ([128], 4096, [512, 64, 16]),
-            ([64], 4096, [512, 128, 16]),
-            ([128], 1024, [64, 16]),  # a prompt of 1,024 tokens has no room there
-            ([128], 1031, [64, 16]),  # a prime: the runtime opens this cache with 1,024 places
-            ([256], 4099, [128, 64, 16]),  # its own calls are long enough
-            ([128, 16], 4096, [512, 64]),
-            ([256, 16], 1280, [128, 64]),
-            ([1024], 4096, [128, 64, 16]),
-            ([512, 128], 4096, [64, 16]),
-            ([512, 128, 64, 32], 4096, []),
-            ([1280, 512, 128, 32], 4096, [64]),
-            ([1024, 8], 4096, [128, 64, 16]),
+            ([128, 1024], 4096, []),
+            ([1024, 128, 64, 32], 4096, []),
+            ([128], 4096, [512]),
+            ([64], 4096, [512, 128]),
+            ([128], 1024, []),  # a prompt of 1,024 tokens has no room there
+            ([128], 1031, []),  # a prime: the runtime opens this cache with 1,024 places
+            ([256], 4099, [128]),  # its own calls are long enough
+            ([128, 16], 4096, [512]),
+            ([256, 16], 1280, [128]),
+            ([1024], 4096, [128]),
+            ([512, 128], 4096, []),
+            ([1280, 512, 128, 32], 4096, []),
+            ([1024, 8], 4096, [128]),
             ([1024, 256, 64, 16, 4, 1], 4096, [128]),
             ([1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1], 4096, []),
-            ([1031, 131, 37], 32771, [64]),  # primes: the runtime opens them as 1,024, 128 and 32
-            ([131], 4099, [512, 64, 16]),
+            ([1031, 131, 37], 32771, []),  # primes: the runtime opens them as 1,024, 128 and 32
+            ([131], 4099, [512]),
         ):
             with self.subTest(old=old, cache=cache):
                 new = lengths_for(old, cache)
@@ -70,12 +69,12 @@ class Lengths(unittest.TestCase):
             for cache in 4096, 1024, 512, 100:
                 with self.subTest(given, cache=cache):
                     found = of_a_new_file(SimpleNamespace(prefill_input=given, cache=cache, conv_layers=(), blocks=(), parts=(), heads=4))
-                    self.assertEqual(found, sorted((n for n in ALL + more if n < cache), reverse=True))
+                    self.assertEqual(found, sorted((n for n in ALL + more if n < cache), reverse=True) or [64, 16])
 
     def test_the_ranges(self):
-        """They lie side by side from 9 tokens on, and each has its own length in it."""
-        self.assertEqual([[n for n, near in LENGTHS.items() if m in near] for m in range(1, 2050)], [[]] * 8 + [[16]] * 24 + [[64]] * 32 + [[128]] * 64 + [[1024]] * 1921)
-        self.assertEqual((ALL, [n for n, near in LENGTHS.items() if n not in near]), ([1024, 128, 64, 16], []))
+        """They lie side by side from 65 tokens on, and each has its own length in it. A shorter graph stands for none of them."""
+        self.assertEqual([[n for n, near in LENGTHS.items() if m in near] for m in range(1, 2050)], [[]] * 64 + [[128]] * 64 + [[1024]] * 1921)
+        self.assertEqual((ALL, [n for n, near in LENGTHS.items() if n not in near]), ([1024, 128], []))
 
 
 class Written(Folder):
@@ -95,12 +94,13 @@ class Written(Folder):
         for sizes in (dict(prompts=(128,), cache=2048), dict(prompts=(128, 16), cache=2048, bits=4, vectors=True)):
             with self.subTest(**sizes):
                 more = [n for n in ENDS_AT_128 if n not in sizes["prompts"]]
+                lengths = sorted({*ENDS_AT_128, *sizes["prompts"]}, reverse=True)
                 write_tiny_file(self.old, **sizes)
                 code, text, report = self.write()
                 self.assertEqual((code, report["exit"], report["rewrite"], report["test"]["passed"]), (0, 0, "whole", True), text)
-                self.assertEqual((report["prompt_lengths"], report["new_prompt_lengths"]), ([*sizes["prompts"]], ENDS_AT_128))
+                self.assertEqual((report["prompt_lengths"], report["new_prompt_lengths"]), ([*sizes["prompts"]], lengths))
                 self.assertIn(f"for {', '.join(f'{n:,}' for n in more)} too", text)
-                self.assertEqual("a short question computes all places" in text, len(sizes["prompts"]) == 1, text)
+                self.assertNotIn("a short question computes all places", text)  # the new file has no shorter graph by itself
                 ran = next(line for line in report["test"]["checks"] if line["name"] == "logits")
                 self.assertEqual({q["tokens"] for q in ran["questions"]}, {1, *sizes["prompts"], *more})
                 self.assertEqual(next(line for line in report["test"]["checks"] if line["name"] == "answers")["graphs_not_called"], [])
@@ -118,7 +118,7 @@ class Written(Folder):
                 self.new.unlink(), self.report.unlink(), plain.unlink()
 
     def test_a_file_that_has_a_graph_for_32(self):
-        """It keeps its lengths and gets no 16. Once it is in the fast form, there is nothing left to do."""
+        """It keeps its lengths. Once it is in the fast form, there is nothing left to do."""
         write_tiny_file(self.old, prompts=(1024, 128, 64, 32), cache=2048)
         code, text, report = self.write("--no-test")
         self.assertEqual((code, report["changed"], report["prompt_lengths"], report["new_prompt_lengths"]), (0, True, [1024, 128, 64, 32], [1024, 128, 64, 32]), text)
@@ -133,17 +133,18 @@ class Written(Folder):
                 look = json.loads(fast("look", self.old, "--json")[1])
                 self.assertEqual((look["prompt_lengths"], look["new_prompt_lengths"]), ([ends], new))
                 self.assertEqual("a long prompt takes many calls" in look["slow"], ends == 128)
+                self.assertEqual("a short question computes all places of a longer prompt graph" in look["slow"], ends == 256)  # it gets one for 128
                 self.assertEqual("so it gets one for 512 and none for 1,024" in fast("look", self.old, "--why")[1], ends == 128)
 
     def test_a_fast_file_gets_them(self):
         """From a file that is in the fast form but for these graphs, with the content that its old file gives."""
-        write_tiny_file(self.old, prompts=(1024, 128), cache=2048)
+        write_tiny_file(self.old, prompts=(128,), cache=2048)
         fast_one, other = self.folder / "fast.litertlm", self.folder / "other.litertlm"
         with kept():
             Rewrite(self.old).write(fast_one)
             self.assertTrue(Rewrite(fast_one).stays)
         look = json.loads(fast("look", fast_one, "--json")[1])
-        self.assertEqual((look["changed"], look["new_prompt_lengths"], look["slow"]), (True, ALL, ["a short question computes all places of a longer prompt graph"]))
+        self.assertEqual((look["changed"], look["new_prompt_lengths"], look["slow"]), (True, ENDS_AT_128, ["a long prompt takes many calls"]))
         self.assertEqual((look["form_before"]["prompt"].pop("prompt"), look["form"]["prompt"].pop("prompt"), look["form_before"]), (None, "lengths", look["form"]))
         for old, new in ((self.old, self.new), (fast_one, other)):
             self.assertEqual(fast("file", old, new, "--no-test")[0], 0)
@@ -151,22 +152,23 @@ class Written(Folder):
 
     def test_with_another_attention(self):
         """The second round of a model with very low scores has them too, and a file of that round that lacks them keeps its attention without a test."""
-        write_tiny_file(self.old, 8, far=-12000, prompts=(128,), cache=1024)
+        write_tiny_file(self.old, 8, far=-12000, prompts=(256,), cache=1024)
         code, text, report = self.write()
-        self.assertEqual((code, report["test"]["passed"], report["new_prompt_lengths"]), (0, True, ALL[1:]), text)
+        self.assertEqual((code, report["test"]["passed"], report["new_prompt_lengths"]), (0, True, [256, *ALL[1:]]), text)
         self.assertEqual(report["form"]["prompt"]["attention"], "two_products")
         earlier, later = self.folder / "earlier.litertlm", self.folder / "later.litertlm"
         with kept():
             Rewrite(self.old, ["prompt:attention.two_products"]).write(earlier)
-        self.assertEqual(plan_for(earlier).lengths, ALL[1:])
+        self.assertEqual(plan_for(earlier).lengths, [256, *ALL[1:]])
         self.assertEqual(fast("file", earlier, later, "--no-test")[0], 0)
         self.assertTrue(behind_the_header(self.new) == behind_the_header(later))
 
     def test_a_fault_in_an_added_graph(self):
         """Only one of the added graphs is written wrongly. The proof runs it and says so."""
-        write_tiny_file(self.old, prompts=(128,), cache=2048)
         right = decoder.Call.feed_forward
-        for tokens in (16, LONGEST_ADDED):
+        for ends, tokens in (256, 128), (128, LONGEST_ADDED):
+            self.old.unlink(missing_ok=True)
+            write_tiny_file(self.old, prompts=(ends,), cache=2048)
             wrong = lambda call, x, name: call.scaled(right(call, x, name), 1.001 if call.t == tokens else 1)
             with self.subTest(tokens=tokens), mock.patch.object(decoder.Call, "feed_forward", wrong):
                 self.assertRaisesRegex(Refused, f"does not pass its own proof.*prefill_{tokens}", Rewrite, self.old)
@@ -181,9 +183,9 @@ class NotWritten(Folder):
             write_tiny_file(self.old, prompts=ALL[1:], **WIDE)
             for switches in ([], [FORM]):  # it lacks none
                 self.assertFalse([text for text in Rewrite(self.old, switches).reasons if f"{FORM} is left out" in text])
-            write_tiny_file(self.old, prompts=(128,), **WIDE)
+            write_tiny_file(self.old, prompts=(256,), **WIDE)
         plan = Rewrite(self.old)
-        self.assertEqual((plan.lengths, "prompt" in plan.form["prompt"]), ([128], False))
+        self.assertEqual((plan.lengths, "prompt" in plan.form["prompt"]), ([256], False))
         self.assertEqual([text.partition(":")[0] for text in plan.reasons if FORM in text], [f"{FORM} is left out"])
         self.assertRaisesRegex(Refused, "copied from each prompt graph", Rewrite, self.old, [FORM])
 

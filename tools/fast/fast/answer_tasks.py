@@ -24,6 +24,7 @@ SENTENCES = (
     ("One, two, three, four, five, six,", "seven"),
     ("The opposite of hot is", "cold"),
 )
+EXAMPLE = "a nonempty reply to --example"
 CHAT = "What is the capital of Italy? Answer with one word.", "Rome"
 ROME = re.compile(r"\b(rome|roma)\b", re.I)  # some models answer in Italian
 NUMBER = "The serial number of the device is"
@@ -45,11 +46,21 @@ SPARE = 16  # places of the context that stay free behind the text of chances
 def main(path, context, backend, threads, tasks, graphs="[]"):
     import litert_lm as lm
 
+    example = None
+    if tasks == "example":
+        tasks, example = json.load(sys.stdin)
     context, graphs, prompts = int(context), json.loads(graphs), []
-    sizes, slots = sizes_of(path) if graphs != [] else ({}, None)
-    room = room_for(sizes, slots, context)
+    sizes, slots = sizes_of(path)
+    least = (min(sizes.values(), default=0) + 3) // 4 * 4
+    room = max(context, least)
+    if graphs is None:
+        room = room_for(sizes, slots, room)
+    if graphs == []:
+        sizes = {}  # A retry needs room for a prompt but no report on the graphs.
     if graphs:
-        room = min(slots or room, max(room, *(high + AFTER for *_, high in graphs)))
+        room = max(room, *(high + AFTER for *_, high in graphs))
+    if slots:
+        room = min(slots, room)
     greedy = lm.SamplerConfig(top_k=1, top_p=1.0, temperature=0.0, seed=1)
     where, more = lm.Backend.GPU(), {}
     if backend == "cpu":
@@ -144,10 +155,16 @@ def main(path, context, backend, threads, tasks, graphs="[]"):
                 reply = go_on(task, 8) if fits(task, 8) else None
             elif n == len(SENTENCES):
                 task, answer = CHAT
+                if example is not None:
+                    task, answer = EXAMPLE, None
                 try:
-                    reply = in_a_chat(task)
+                    reply = in_a_chat(example or task)
                 except PromptError as error:  # A failure after rendering is a failed run, even if a plain question works.
-                    reply, more = go_on(task, 48), {"message": " ".join(str(error).split())[:200]}
+                    from .ocr import ONE_PAGE, page_template
+                    from .check_template import stored_template
+                    reply = go_on(example or task, 48)
+                    if ONE_PAGE not in str(error) or stored_template(path)[0] != page_template():
+                        more = {"message": " ".join(str(error).split())[:200]}
             else:
                 place = n - len(SENTENCES) - 1
                 answer = "".join(random.Random(place).choices("0123456789", k=24))
@@ -164,7 +181,10 @@ def main(path, context, backend, threads, tasks, graphs="[]"):
             if reply is None:
                 print(json.dumps({TOO_LONG: str(n)}), flush=True)
                 continue
-            right = bool(ROME.search(reply)) if task == CHAT[0] else answer.lower() in reply.lower()
+            if answer is None:
+                right = bool(reply.strip()) and reply != UNFINISHED
+            else:
+                right = bool(ROME.search(reply)) if task == CHAT[0] else answer.lower() in reply.lower()
             print(json.dumps({"task": task, "right": right, "text": reply} | more), flush=True)
         asked, left = [], left_out(sizes, prompts, room) if graphs is None else graphs
         count = tokens_with(engine) if left else None

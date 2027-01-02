@@ -5,6 +5,7 @@ it goes by the attributes and never reads the body. The proof runs the bodies. S
 bodies gives other answers on another machine, and nobody can say which of them the author meant: it is refused.
 """
 import math
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -34,7 +35,7 @@ def turned_by(body, c):
     return ways[0]
 
 
-def wanted(o, c):
+def wanted(o, c, value_caches):
     """{attribute: (whether it is right, what the body computes with)} for one operator and the Config that its graph was read as."""
     a, out = o.attributes, {}
 
@@ -78,6 +79,8 @@ def wanted(o, c):
         if not isinstance(a.get("epsilon"), float):
             raise Refused("The operator odml.rms_norm needs a floating point epsilon.")
         eps = 1e-6 if getattr(c, "latent", None) and o.inputs[1].name.endswith((".qn", ".kn")) else c.norm_eps
+        if getattr(c, "post_norm_eps", 0.) and o.inputs[1].name.endswith((".attn_post_norm", ".ffn_post_norm")):
+            eps = c.post_norm_eps
         if getattr(c, "query_rank", 0):
             shape = o.inputs[0].shape
             prompt_head = (len(shape) == 4 and shape[0] == 1 and shape[1] > 1 and shape[2:] == (c.linear_heads, c.linear_value)
@@ -85,6 +88,8 @@ def wanted(o, c):
             if prompt_head or shape == (1, 2 * c.linear_heads, 1, c.linear_value):
                 # Kimi heads use a sum of squares. An RMS kernel takes the mean.
                 eps /= c.linear_value
+        if getattr(c, "channels_apart", False):
+            eps = c.epsilon_of(o.inputs[1].name)
         say("epsilon", lambda x: 0 < x and np.float32(x) == np.float32(eps), eps)
     elif o.kind == "odml.rope":
         rotation()
@@ -105,21 +110,25 @@ def wanted(o, c):
                     or c.qk_norm != "before"):
                 raise Refused(f"A single rotated projection needs query or key heads of width {c.head_dim}. Use output shape [batch, heads, tokens, width], input shape [1, tokens, heads * width], a gain of that width, and normalization before rotation.")
             heads, kv = shape[1], 0
-        for name, value in (("num_heads", heads), ("num_kv_heads", kv), ("head_dim", c.head_dim), ("has_v_norm", False)):
+        for name, value in (("num_heads", heads), ("num_kv_heads", kv), ("head_dim", c.head_dim)):
             equal(name, value)
+        if a.get("has_v_norm", False) != bool(getattr(c, "layer_width", 0) and kv):
+            raise Refused("The has_v_norm setting of odml.qkv_norm_rope disagrees with its body. A GPU takes it as false when it is missing.")
         if c.qk_norm == "none":  # the kernel's norm has to let the numbers pass, and the gains hold the scale of q
             say("epsilon", lambda x: x > 1e6, "none, for the model has no norm on q and k")
         else:
             epsilon()
     elif o.kind == "odml.swiglu":
         width = o.outputs[0].shape[-1]
+        if getattr(c, "layer_width", 0) and a.get("activation") != c.activation:
+            raise Refused("Use approximate GELU for the joined gate.")
         equal("gate_size", width if c.shared_layers and width == c.shared_width else c.ffn)
     elif o.kind == "odml.cache_update":
         heads, width = places.cache_heads(o.inputs[3], c)
         for name, value in (("cache_size", c.cache), ("head_size", width), ("kv_cache_batch_size", heads), ("is_ring_buffer", False)):
             equal(name, value)
     elif o.kind == "odml.runtime_bmm":
-        equal("is_src", o.inputs[1].shape == (1, *places.cache_heads(o.inputs[1], c), c.cache))
+        equal("is_src", o.inputs[1] in value_caches)
     elif o.kind == "odml.sdpa_transposed":
         equal("k_ts_idx", 2)
         equal("v_ts_idx", 3)
@@ -135,12 +144,15 @@ def passing_gains(o, c):
     if len(rows) != 2:
         return False
     q, k = rows
+    if c.inverse_layer_scale:
+        scales = {c.q_scale / (i + 1) for i in range(c.layers)}
     return any(np.allclose(q, s, rtol=1e-3, atol=0) for s in scales) and np.allclose(k, 1, rtol=1e-3, atol=0)
 
 
 def compare(signature, config, owners=None):
     """Raises Refused for the first operator whose attributes and body disagree."""
     ops = signature.graph.operators
+    value_caches = {t for name, t in signature.outputs.items() if name.startswith("kv_cache_v_")}
     # The kernel uses sums of squares. Its two head norms use means, with epsilon divided by the width.
     inner = {i for layer in getattr(signature.graph, "counted", {}).values() for i in layer.head_norms}
     for o in ops:
@@ -149,7 +161,13 @@ def compare(signature, config, owners=None):
         if o.kind == "odml.rms_norm" and o.outputs[0].index in inner:
             continue  # Both epsilons are checked against the kernel in recurrent.ports.
         c = owners.get(o, config) if owners else config
-        for name, (right, value) in wanted(o, c).items():
+        if getattr(c, "layer_width", 0) and o.kind in (contract.FUSED, contract.TURN, contract.WRITE):
+            width = o.outputs[0].shape[-1]
+            if width == c.full_width:
+                c = replace(c, head_dim=width, frequency_layers=())
+            else:
+                c = replace(c, frequencies=(), frequency_layers=())
+        for name, (right, value) in wanted(o, c, value_caches).items():
             if not right:
                 raise Refused(
                     f"The file contradicts itself: an operator {o.kind} in {signature.name} says {name} = {o.attributes[name]}, and its body "

@@ -10,7 +10,7 @@ from .errors import Refused
 from .experts import Inside
 from .graph import WEIGHT
 from .reading import numbers_of
-from .stored import StoredMatrix, StoredRow
+from .stored import BLOCKWISE, StoredMatrix, StoredRow
 
 
 def settings(old, original):
@@ -52,6 +52,7 @@ def rows(m):
 def places(old, changes):
     """{byte position: bytes}. Joined matrices and graphs that share codes but have scales of their own."""
     patches, seen = {}, set()
+    frozen = set()
 
     def add(at, size, names, which):
         start = at
@@ -66,6 +67,15 @@ def places(old, changes):
     for signature in old.model.signature_names:
         graph = old.model.signature(signature).graph
         for t in graph.tensors:
+            if t.type == "INT8" and t.place:
+                frozen.add(t.place[:2])
+                if q := t.quantization:
+                    if q.number(4, "B") == BLOCKWISE:
+                        frozen.add(graph.tensors[q.table(5).number(0)].place[:2])
+                    for field, width in ((2, 4), (3, 8)):
+                        at, count = q.vector(field)
+                        if count:
+                            frozen.add((at, count * width))
             layer, _, role = (own := t.name.removeprefix(WEIGHT)).rpartition(".")
             names = [f"{layer}.{part}" for part in pack.JOINED[role]] if role in pack.JOINED else [own]
             if not any(n in changes for n in names):
@@ -78,7 +88,19 @@ def places(old, changes):
                 add(m.scales_at, values(m).nbytes, names, 1)
     if seen != set(changes):
         raise Refused("The graph lacks a weight that was tuned.")
-    return sorted(patches.items())
+    ordered = sorted(patches.items())
+    i = 0
+    for at, size in sorted(frozen):
+        while i < len(ordered) and ordered[i][0] + len(ordered[i][1]) <= at:
+            i += 1
+        for j in range(i, len(ordered)):
+            start, data = ordered[j]
+            if start >= at + size:
+                break
+            lo, hi = max(start, at), min(start + len(data), at + size)
+            if data[lo - start:hi - start] != old.container.source.read(lo, hi - lo):
+                raise Refused("Tuning would change the codes or scales of an 8-bit weight.")
+    return ordered
 
 
 def fingerprint(changes):

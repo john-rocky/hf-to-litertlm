@@ -513,7 +513,12 @@ class Experts:
                             raise Refused("A prompt router must use the same scales as decode.")
 
         self.routing = None
-        if scale and scale[2] == 1e-6:
+        if scale and scale[0] == "corrected":
+            part = next(iter(self.parts["decode"].values()))
+            attrs = part.moe.attributes
+            self.routing = Mixture(part.n, attrs["num_active_experts"] - part.inside, attrs["hidden_dim"],
+                                   "corrected", bias=True, minimum=scale[1])
+        elif scale and scale[2] == 1e-6:
             # The extra softmax entry identifies the denominator even without the checkpoint.
             part = next(iter(self.parts["decode"].values()))
             attrs = part.moe.attributes

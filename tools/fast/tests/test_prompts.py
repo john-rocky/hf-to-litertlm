@@ -369,6 +369,43 @@ class Media(unittest.TestCase):
 
 
 class Template(unittest.TestCase):
+    def test_methods_leave_quoted_text_alone(self):
+        from fast.template_render import in_words_of_the_runtime, render
+
+        literal = """help role.upper() x.find('z') x.split(',')[2] role.title() }} role.lower()"""
+        body = """{% set role = 'user' %}{{ role.upper() }}{{ role.find('s') }}"""
+        template = body + '{{ "' + literal + '" }}' + r"{{ 'it\'s role.capitalize()' }}"
+        changed = in_words_of_the_runtime(template)
+        self.assertIn("(role | upper)", changed)
+        self.assertIn("role.split('s')", changed)
+        self.assertEqual(render(changed, []), "USER1" + literal + "it's role.capitalize()")
+        self.assertEqual(in_words_of_the_runtime("{{ 'a.find(\"x\")' }}"), "{{ 'a.find(\"x\")' }}")
+
+    def test_line_breaks_inside_quotes(self):
+        from fast.template_render import in_words_of_the_runtime, render
+
+        body = "{% for m in messages %}{{ '\n\nUser: ' + m['content'].strip().replace('\n\n', '\n') }}\n{% endfor %}"
+        changed = in_words_of_the_runtime(body)
+        self.assertEqual(changed.count("\n"), 1)  # the one that is text
+        talk = [dict(role="user", content=" a\n\nb "), dict(role="user", content="c")]
+        self.assertEqual(render(changed, talk), render(body, talk))
+
+    def test_raw_blocks(self):
+        from fast.template_render import in_words_of_the_runtime
+
+        raw = """{% raw %}{{ role.upper() }}{% endraw %}{%- raw -%}{{ role.find('s') }}{%- endraw -%}"""
+        self.assertEqual(in_words_of_the_runtime(raw + "{{ role.lower() }}"), raw + "{{ (role | lower) }}")
+
+    def test_empty_find(self):
+        from fast.template_render import in_words_of_the_runtime, render
+
+        text = """{{ role.find('') }} {{ role.find("") }} {{ role.find('s') }} {{ messages[0].content.find('') }}"""
+        changed = in_words_of_the_runtime(text)
+        self.assertNotIn(".find", changed)
+        for role in ("", "user"):
+            talk = [dict(content=role)]
+            self.assertEqual(render(changed, talk, role=role), render(text, talk, role=role))
+
     def test_what_stands_behind_the_mark_goes_in_front_of_the_next_message(self):
         """Later questions have the author's form too."""
         chat = chat_template.Chat(LINES, {})

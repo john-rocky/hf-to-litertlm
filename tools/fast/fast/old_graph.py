@@ -233,11 +233,21 @@ class Model:
             self._graphs[index] = Graph(self, self._subgraphs[index])
         return self._graphs[index]
 
+    def operators(self, index):
+        """Read both option unions, including lists. Skip the casts added by packing."""
+        from .fields import content
+
+        sub = tfl.Model.GetRootAs(self.source.data, self.base).Subgraphs(index)
+        return [(op.kind, content(sub.Operators(op.at), omit=("opcodeIndex",)))
+                for op in self.graph(index).operators if not op.added]
+
     def check_constants(self, proved):
         """Packing binds weights and appends scales. Constants keep their tensor numbers, even in composite bodies."""
         if len(self._subgraphs) != len(proved._subgraphs):
             raise Refused("The file has a different number of graphs than the proof.")
         for i in range(len(self._subgraphs)):
+            if self.operators(i) != proved.operators(i):
+                raise Refused(f"The operators of graph {i} changed during packing.")
             written = self.graph(i).tensors
             for t in proved.graph(i).tensors:
                 if not t.place:

@@ -15,7 +15,7 @@ from . import pieces, progress, questions
 from .choose_steps import NoComparison, read_json, reply_header, too_large_to_check, working
 from .container import Container
 from .errors import Refused, Unusable
-from .find_model import SENTENCE_PIECE, TEXT_FILES, find_model
+from .find_model import SENTENCE_PIECE, TEXT_FILES, find_model, rank_files
 from .read_hf import INDEX
 from .text_inputs import SAMPLE
 
@@ -45,19 +45,69 @@ def benchmark(file, out, backend, threads):
                        "prompt_tokens": info.last_prefill_token_count, "reply_tokens": info.last_decode_token_count}, stream, allow_nan=False)
 
 
+def original_score(worker, rows, device, threads):
+    """Use the same prompts and limits. Keep unfinished replies, which tuning usually leaves out."""
+    from . import metadata, right, tensor_writing, tune_model
+
+    groups = {}
+    for i, (row, plan) in enumerate(zip(rows, worker.ready["ready"], strict=True)):
+        if any(row[k] != plan[k] for k in ("id", "prompt_sha256", "prompt_tokens")) or row["limit"] > plan["limit"]:
+            raise Unusable(f"The original has another prompt or too little room for {row['id']}.")
+        groups.setdefault(row["limit"], []).append(i)
+    model = tune_model.Original(worker.original, device, tune_model.prepare(device, threads))
+    if suppressed := getattr(worker, "suppressed", None):
+        ids = metadata.in_the_table(suppressed, model.head.shape[0], "a suppressed token", [])
+        if len(set(ids)) == model.head.shape[0]:
+            raise Unusable("Leave at least one output token unsuppressed.")
+        scores = model.scores
+
+        def allowed(h):
+            values = scores(h)
+            values[..., ids] = -math.inf
+            return values
+
+        model.scores = allowed
+    pairs = []
+    for limit, indices in groups.items():
+        prompts = [worker.prompts[i] for i in indices]
+        replies = tensor_writing.replies(model, prompts, limit, worker.stops)
+        for i, (text, ended) in zip(indices, replies, strict=True):
+            tokens = text[len(worker.prompts[i]):]
+            old = worker.reply(i, tokens, not ended or len(tokens) == limit) | {"set": "long", "limit": limit}
+            pairs.append((old | right.grade(old), rows[i]))
+    return right.long_score(pairs)
+
+
+def original(folder, replies, out, device, threads, template=None):
+    from . import metadata, plain_replies, read_hf, right
+    from .ask_prompt import template_of
+    from .new_file import whole_or_none
+
+    header, rows = right.load(replies)
+    settings = header | dict(chat_template=template_of(template)[0], fixed={"long": questions.questions("long", header["first"])})
+    folder = Path(folder)
+    source = read_hf.read_model(folder)
+    with plain_replies.prompt_reader(folder, source.config, settings) as reader:
+        generation = metadata.optional(folder, "generation_config.json")
+        worker = plain_replies.Replies(source, *reader, settings, generation.get("suppress_tokens"))
+        score = original_score(worker, rows, device, int(threads))
+    with whole_or_none(out) as stream:
+        json.dump(score, stream)
+
+
 def recipes(a):
     return a.forms or (["fit", "row", "down"] if a.cpu else ["row", "down", "fit"])
 
 
 def settings(a, name):
-    words = ["--bits", "4", "--threads", a.threads, "--quick", "--no-draft-file", *getattr(a, "more", ())]
+    words = ["--bits", "8" if name == "eight" else "4", "--threads", a.threads, "--quick", "--no-draft-file", *getattr(a, "more", ())]
     if a.kv_cache:
         words += ["--kv-cache", a.kv_cache]
     if a.cpu:
         words += ["--path", "cpu", "--no-gpu"]
     if name == AGAIN:
         words += ["--rounding", "text", "--scales", "32"]
-    elif name != "careful":
+    elif name not in ("careful", "eight"):
         words += ["--rounding", "text", "--scales", SCALES[name]]
         if name != "fit":
             changes = []
@@ -69,7 +119,7 @@ def settings(a, name):
                 if getattr(a, "rows", True):
                     words += ["--form", "attention.rows"]
                 else:
-                    changes.append("with one operator instead of rows")
+                    changes.append("without attention.rows")
             if changes:
                 progress.say(f"Writing {name} {' and '.join(changes)} for this model.")
     return words
@@ -83,8 +133,11 @@ def arguments(a):
         raise Unusable("Give a finite number of hours, at least zero.")
     if a.kinds == []:
         raise Unusable("Give at least one kind of text.")
-    if a.kinds:
-        pieces.files_of(a.kinds, pieces.sources())
+    if a.kinds and ("sums" in a.kinds) != ("only" in a.kinds):
+        raise Unusable("Give both wordings together with --kinds sums,only.")
+    texts = [k for k in a.kinds or () if k not in questions.DEFAULTS]
+    if texts:
+        pieces.files_of(texts, pieces.sources())
     a.new = a.new.absolute()
     a.work = (a.work or Path(str(a.new) + ".work")).absolute()
     if a.old:
@@ -95,7 +148,10 @@ def arguments(a):
         a.json = a.json.absolute()
         if a.json.resolve() == a.new.resolve():
             raise Unusable("Give the report and the model different names.")
-    return {k: str(v) if isinstance(v, Path) else v for k, v in vars(a).items() if k != "run"} | {"cwd": os.getcwd()}
+    words = {k: str(v) if isinstance(v, Path) else v for k, v in vars(a).items() if k != "run"} | {"cwd": os.getcwd()}
+    a.sets = [k for k in questions.DEFAULTS if k in (a.kinds or ())] or questions.DEFAULTS
+    a.kinds = texts or None
+    return words
 
 
 def free_gpu():
@@ -158,11 +214,15 @@ class Cost:
         self.size = self.download + sum(p.stat().st_size for _, p in weights if p.exists())
         self.file = a.old.stat().st_size if a.old else math.ceil(self.size * .4)
         self.memory = 2 * self.size + 3_000_000_000
-        self.count = sum(min(a.first or questions.SIZES[k], questions.SIZES[k]) for k in questions.DEFAULTS)
-        self.questions = self.count + (0 if partial(a) else sum(questions.SIZES[k] for k in questions.EXTRA))
+        sets = getattr(a, "sets", questions.DEFAULTS)
+        counts = {k: min(a.first or questions.SIZES[k], questions.SIZES[k]) for k in sets}
+        self.long = counts.pop("long", 0)
+        self.count = sum(counts.values())
+        self.questions = self.count + (sum(questions.SIZES[k] for k in questions.EXTRA) if "sums" in sets and not partial(a) else 0)
         self.texts = len(a.kinds or pieces.names(pieces.DEFAULT_KINDS)) * pieces.PIECES
         self.left = recipes(a).copy()
         self.careful = None if a.old else "careful"  # the yardstick that is still to be written
+        self.eight = work.automatic
         self.saving = getattr(a, "for_another_gpu", False)
         self.copies = len(recipes(a)) + (not a.old) if a.keep_all or self.saving else 1
         self.deliver = len(recipes(a)) + 1 if self.saving else 1
@@ -185,7 +245,7 @@ class Cost:
         timed = {s["key"]: s["seconds"] for s in done}
         base = timed.get("careful", max(1, self.size / 1e9 * 100))
         gpu = getattr(self.a, "device", "cpu") != "cpu"  # rounds in about the time of the careful file
-        light = [s["seconds"] for s in done if s["words"][0] == "model" and s["key"] != "careful"]
+        light = [s["seconds"] for s in done if s["words"][0] == "model" and s["key"] not in ("careful", "eight")]
         write = median(light) if light else base * (1.5 if gpu else 4)
         speeds = [read_json(Path(s["report"])) for s in done if s["words"][0] == "benchmark"]
         reply = median(x["reply"] for x in speeds) if speeds else (20 if self.a.cpu else 100) / max(.25, self.size / 5e9)
@@ -195,10 +255,17 @@ class Cost:
         if self.saving:
             timing = 0
         read = timed.get("read-careful-1", self.texts * 250 / prompt)
-        each = timed.get("ask-careful-1", self.count * (100 / prompt + (THINK if self.a.think else 80) / reply)) / self.count
-        form = write + 2 * (LAUNCHES * timing + pieces.SETS * read + self.questions * each)
+        role = "eight" if self.eight else "careful"
+        each = timed.get(f"ask-{role}-1", self.count * (100 / prompt + (THINK if self.a.think else 80) / reply)) / max(1, self.count)
+        self.long_time = timed.get(f"ask-{role}-long", self.long * (100 / prompt + 1024 / reply))
+        form = write + 2 * (LAUNCHES * timing + pieces.SETS * read + self.questions * each + self.long_time)
         first = {self.careful: base if self.careful == "careful" else write} if self.careful else {}
         pending, soon = dict(first), None
+        if self.eight:
+            first.update(eight=base)
+            pending.update(eight=base)
+            first.update(self.replies("careful", each, short=True))
+            pending.update(self.replies("careful", each))
         for name in self.left:
             if name not in self.work.data["dropped"]:
                 pending.update(self.plan(name, write, timing, read, each))
@@ -222,20 +289,37 @@ class Cost:
                 break
             if short and not (step and step["done"]):
                 break
+        yield from self.replies(name, each, short)
+
+    def replies(self, name, each, short=False):
+        roles = ("eight" if self.eight else "careful", name)
         for number, count in enumerate((self.count, self.questions - self.count), 1):
-            for role in ("careful", name):
+            if not count:
+                break
+            for role in roles:
                 yield f"ask-{role}-{number}", count * each
             step = self.work.latest.get(f"questions-{name}-{number}")
-            if not numbers(step).get("next_sets") if step and step["done"] else short:
+            result = numbers(step) if step and step["done"] else None
+            if self.eight and result and result["word"] in ("BELOW", "VOID"):
+                return
+            if not result.get("next_sets") if result else short:
                 break
+        if self.long:
+            for role in roles:
+                yield f"ask-{role}-long", self.long_time
+
+    def eight_space(self):
+        return 2 * self.file + 1024 * (self.questions + 8 * self.long)
 
     def show(self):
         remaining, form = self.estimate()
         disk = self.download + self.file * (1 + self.copies + self.deliver)
+        if self.eight:
+            disk += self.eight_space()
         soon = "" if self.saving else f"about {max(0, self.soon) / 3600:.2f} h left if the first form passes, "
         progress.say(f"estimate  download {self.download / 1e9:.2f} GB, disk {disk / 1e9:.2f} GB, memory {self.memory / 1e9:.2f} GB, "
                      f"without overlap, {soon}{max(0, remaining) / 3600:.2f} h if all forms run ({form / 3600:.2f} h per form, "
-                     f"up to {self.texts * pieces.SETS} pieces and {self.questions} questions per file)")
+                     f"up to {self.texts * pieces.SETS} pieces and {self.questions + self.long} questions per file)")
 
     def fits(self):
         return self.a.hours is None or self.work.elapsed() + self.estimate()[1] <= self.a.hours * 3600
@@ -246,7 +330,7 @@ def no_questions_for(settings):
     from .ocr import KINDS
     from .wholes import kind_of
 
-    return kind_of(settings) in ("granite_docling", "paddleocr_vl", "lighton_ocr", "minicpm_ocr", "inkling2_loop", *KINDS)
+    return kind_of(settings) in ("granite_docling", "got_ocr2", "paddleocr_vl", "lighton_ocr", "minicpm_ocr", "inkling2_loop", "sage_ncp", *KINDS)
 
 
 def stopped(path):
@@ -273,7 +357,7 @@ def check_stops(reference, new):
 
 
 def partial(a):
-    return a.first is not None and a.first < max(questions.SIZES.values())
+    return a.first is not None and a.first < max(questions.SIZES[k] for k in getattr(a, "sets", questions.DEFAULTS))
 
 
 def numbers(step):
@@ -281,10 +365,47 @@ def numbers(step):
 
 
 def quality(row, comparison, side):
-    sets = {name: {k: s[f"{side}_{k}"] for k in ("right", "cut", "broken")} | {"questions": s["questions"]}
-            for name, s in comparison["sets"].items() if "questions" in s}
-    if sets:
-        row["sets"] = sets
+    sets = {}
+    for name, s in comparison["sets"].items():
+        if "questions" in s:
+            fields = ("repeated", "ended", "limit") if name == "long" else ("right", "cut", "broken")
+            sets[name] = {k: s[f"{side}_{k}"] for k in fields} | {"questions": s["questions"]}
+    row["sets"] = sets
+
+
+def check_eight(result, number):
+    """The 8-bit file is the measure only if it answered. A 4-bit file that did not answer has lost."""
+    scores = result["sets"]
+    if number == "long" and scores.get("long", {}).get("questions") != questions.SIZES["long"]:
+        raise NoAnswers("The 8-bit file did not answer all the long questions.")
+    for name, score in scores.items():
+        few_missing(name, score.get("missing", score.get("errors", {})).get("REFERENCE", 0), score.get("questions", 0))
+        if "REFERENCE" in score.get("silent", ()):
+            raise NoAnswers(f"The 8-bit file gave no complete reply in {name}.")
+    if result["word"] == "VOID" and not any(score.get("silent") for score in scores.values()):
+        raise NoAnswers(result.get("why", "The answers could not be compared."))
+
+
+def few_missing(name, missing, asked):
+    """Allow one missing reply in 100, as for the runtime errors of a new file."""
+    if 100 * missing > asked:
+        raise NoAnswers(f"The 8-bit file gave no reply to {missing} of {asked} questions in {name}.")
+
+
+def check_stopped(path, number):
+    """The 8-bit file ran to the end, but a pair that stopped early has no comparison report."""
+    from .right import _complete, no_reply
+
+    with path.open(encoding="utf-8") as replies:
+        next(replies)
+        rows = [r for r in map(json.loads, replies) if "set" in r]
+    if number == "long" and len(rows) != questions.SIZES["long"]:
+        raise NoAnswers("The 8-bit file did not answer all the long questions.")
+    for name in dict.fromkeys(r["set"] for r in rows):
+        group = [r for r in rows if r["set"] == name]
+        few_missing(name, sum(map(no_reply, group)), len(group))
+        if not any(map(_complete, group)):
+            raise NoAnswers(f"The 8-bit file gave no complete reply in {name}.")
 
 
 class Timing:
@@ -312,6 +433,7 @@ class Timing:
 
     def time_pair(self, name, path, row):
         runs = [[], []]
+        adapters = []
         for index in range(LAUNCHES):
             for group, file, role in zip(runs, (self.base, path), ("careful", name)):
                 key = f"time-{name}-{index + 1}-{role}"
@@ -320,6 +442,10 @@ class Timing:
                     row["reason"] = f"{self.backend.upper()} benchmark failed twice"
                     return False
                 group.append(result)
+                if self.backend == "gpu":
+                    adapters.append(self.work.latest[key].get("gpu", result.get("gpu")))
+        if any(adapter != adapters[0] for adapter in adapters):
+            raise Unusable(f"The benchmarks for {name} and the careful file used different GPUs.")
         counts = {(x.get("prompt_tokens"), x.get("reply_tokens")) for group in runs for x in group}
         if len(counts) != 1:
             raise Unusable(f"The benchmarks for {name} and the careful file used different token counts.")
@@ -366,8 +492,14 @@ def turns(folder, a):
         return True
 
 
+class NoAnswers(NoComparison):
+    """The separate file for the questions could not answer them."""
+
+
 class Choice(Timing):
     saving = False
+    answer_file = None  # by default the file used for timing and reading also answers the questions
+    answer_row = None
     slowest = None  # the share of the careful file's speeds that a smaller form has to reach, if any
 
     def __init__(self, a, work, source=None):
@@ -395,13 +527,13 @@ class Choice(Timing):
     def inputs(self, name):
         folder = self.source.folder.absolute()
         paths = [folder / f for f in self.source.read]
-        paths += sorted(p for p in folder.iterdir() if p.name in (*TEXT_FILES, INDEX, "README.md", "vocab.json") or p.suffix == ".jinja")
+        paths += sorted(p for p in folder.iterdir() if p.name in (*TEXT_FILES, INDEX, "README.md", "vocab.json", "merges.txt") or p.suffix == ".jinja")
         if not (folder / "tokenizer.json").is_file():
-            paths.extend(folder / name for name in SENTENCE_PIECE if (folder / name).is_file())
+            paths.extend(folder / name for name in SENTENCE_PIECE + rank_files(folder) if (folder / name).is_file())
         named = [Path(p) for p in getattr(self.a, "files", ())]
         self.work.sums(named)
         paths.extend(named)
-        if name != "careful" or self.a.kv_cache:
+        if name not in ("careful", "eight") or self.a.kv_cache:
             paths.append(SAMPLE.absolute())
         return paths
 
@@ -409,7 +541,7 @@ class Choice(Timing):
         paths = self.inputs(name)
         missing = [p for p in paths if not p.exists()]
         words = ["model", self.model, "MODEL", *settings(self.a, name), "--original-side", "ORIGINAL", "--json", "OUTPUT"]
-        if name != AGAIN:  # after its loss another form comes, so nobody needs the other checks
+        if name not in (AGAIN, "eight"):  # after its loss another form comes, so nobody needs the other checks
             words.insert(-2, "--sums-first")
         step = self.work.step(name, words, paths)
         report = numbers(step)
@@ -459,10 +591,22 @@ class Choice(Timing):
         raise Unusable(f"The GPU could not run the careful file at {self.base}. {why} "
                        f"Repeat the command with --cpu or use --from {self.base} on another machine.")
 
-    def texts(self, number):
+    def opened(self, report):
+        checks = report.get("test", {}).get("checks", [])
+        opens = next((c for c in checks if c.get("name") == "opens"), {})
+        opened = opens.get("opened")
+        unfinished = self.work.automatic and opened is None and bool(opens.get("seconds"))  # a skipped probe takes zero seconds
+        if opened is False or opens.get("software") or unfinished:
+            self.gpu_refused(opens.get("sentence", "The GPU open check did not finish."))
+        return opened
+
+    def announce_downloads(self):
         if self.work.automatic and not getattr(self, "announced", False) and not pieces.offline():
             print("Each test set downloads about 30 MB of text and code from GitHub and WMT24++ from Hugging Face, plus about 1 MB per GSM8K download from GitHub.", flush=True)
             self.announced = True
+
+    def texts(self, number):
+        self.announce_downloads()
         words = ["pieces", "OUTPUT", "--set", number]
         if self.a.kinds:
             words += ["--kinds", ",".join(self.a.kinds)]
@@ -472,24 +616,27 @@ class Choice(Timing):
         return self.work.plan(f"read-{role}-{number}", ["read", file, given, "OUTPUT", *self.runtime], [file, given])
 
     def asking(self, number, role, file, sets):
+        self.announce_downloads()
         words = ["ask", file, "OUTPUT", *self.runtime]
         if self.a.think:
             words += ["--think", "--tokens", THINK]
         if self.a.first:
             words += ["--first", self.a.first]
-        if sets:
-            words += ["--sets", ",".join(sets)]
-        return self.work.plan(f"ask-{role}-{number}", words, [file], "answers.replies")
+        key = f"ask-{role}-{number}"
+        return self.work.plan(key, [*words, "--sets", ",".join(sets)], [file], "answers.replies")
 
     def batch(self, name, path, text, number, sets):
-        files = (("careful", self.base), (name, path))
-        live = not text and number == 1
+        against = ("careful", self.base) if text or not self.answer_file else ("eight", self.answer_file)
+        files = (against, (name, path))
+        live = not text and number in (1, "long")
         if text:
             given = self.texts(number)
             jobs = [self.reading(number, role, file, given) for role, file in files]
         else:
             jobs = [self.asking(number, role, file, sets) for role, file in files]
         reference, new = jobs
+        if not text and self.work.automatic:
+            new.spec["candidate"] = True
         if self.saving and new.done:
             # A later form may have run careful again on another GPU.
             label = "text" if text else "questions"
@@ -501,11 +648,16 @@ class Choice(Timing):
                         break
         if live:
             check_stops(reference, new)
-        if not self.a.cpu and all(not job.last or job.last.get("interrupted") for job in jobs) and both_fit((self.base, path)):
+        if not self.a.cpu and (text or not self.answer_file) and all(not job.last or job.last.get("interrupted") for job in jobs) and both_fit((self.base, path)):
             self.work.pair(jobs, live)
             if live:
                 check_stops(reference, new)
-        old = self.work.run(reference)
+        try:
+            old = self.work.run(reference)
+        except NoComparison as why:
+            if not text and self.answer_file:
+                raise NoAnswers(str(why)) from why
+            raise
         yield old
         if live and not new.done:
             new.words = [*new.words, "--against", old["report"]]
@@ -517,27 +669,35 @@ class Choice(Timing):
         dates = any(h.get("dated") for h in headers.values()) and len({h.get("day") for h in headers.values()}) > 1
         return [key for key, h in headers.items() if h.get("gpu") != gpu or dates and h.get("day") != self.work.day]
 
-    def compare(self, name, path, row, text):
-        label, number, sets, inputs = "text" if text else "questions", 1, None, []
-        headers, retried = {}, False
+    def compare(self, name, path, row, text, *, long_only=False):
+        label = "text" if text else "questions"
+        wanted = ("long",) if long_only else getattr(self.a, "sets", questions.DEFAULTS)
+        short = [k for k in wanted if k != "long"]
+        first = (1, short) if text or short else ("long", ["long"])
+        number, sets = first
+        inputs, headers, retried = [], {}, set()
         while True:
-            for role, step in zip(("careful", name), self.batch(name, path, text, number, sets)):
+            for index, step in enumerate(self.batch(name, path, text, number, sets)):
                 inputs.append(Path(step["report"]))
                 header = {"gpu": numbers(step).get("gpu")} if text else reply_header(inputs[-1])
                 headers[step["key"]] = header
-                if (self.saving or text and self.work.automatic) and isinstance(gpu := header.get("gpu"), dict):
+                if (self.saving or self.work.automatic) and isinstance(gpu := header.get("gpu"), dict):
+                    if not text and self.answer_file and not index and gpu.get("software"):
+                        raise NoAnswers("The 8-bit file used a software driver.")
                     if gpu.get("software"):  # the check that looks for one is left out for a large file
                         raise NoComparison("The GPU of this computer is a software driver, which says nothing about speed.")
-                    (self.reference if role == "careful" else row)["ran_on_gpu"] = True
+                    reference = self.reference if text or not self.answer_row else self.answer_row
+                    (row if index else reference)["ran_on_gpu"] = True
             if stale := self.stale(headers):
-                if retried:
+                if retried.intersection(stale):
                     if text:
                         raise NoComparison("The files were read on different GPUs, so the readings could not be compared.")
                     raise NoComparison("The questions used different dates or GPUs, so the answers could not be compared.")
-                retried = True
+                retried.update(stale)
                 for key in stale:
                     self.work.latest.pop(key)
-                number, sets, inputs, headers = 1, None, [], {}
+                number, sets = first
+                inputs, headers = [], {}
                 row.pop(label + "_history", None)
                 continue
             if self.saving and headers:
@@ -546,7 +706,14 @@ class Choice(Timing):
                 row["gpu"] = next(iter(headers.values())).get("gpu")
                 row["day"] = next((h["day"] for h in headers.values() if h.get("dated")), None)
             if not text and (stop := stopped(inputs[-1])):
-                row.update(questions="BELOW", stopped=stop, reason=f"questions BELOW after {stop['stopped']} of {stop['of']}. {stop['why']}")
+                from .right import template_notes
+
+                if self.answer_file:
+                    check_stopped(inputs[-2], number)
+                for note in template_notes(*list(headers.values())[-2:]):
+                    print(f"look at   {note}")
+                reason = stop["why"] if number == "long" else f"questions BELOW after {stop['stopped']} of {stop['of']}. {stop['why']}"
+                row.update(questions="BELOW", stopped=stop, reason=reason)
                 row.setdefault("questions_history", []).append("BELOW")
                 return False
             result = numbers(self.work.step(f"{label}-{name}-{number}", ["compare", *inputs, "--json", "OUTPUT"], inputs))
@@ -555,14 +722,33 @@ class Choice(Timing):
             word = row[label] = result["word"]
             row.setdefault(label + "_history", []).append(word)
             if not text:
-                reference = {} if self.saving else self.reference
+                row.pop("totals", None)
+                if self.answer_file:
+                    row.pop("sets", None)
+                    row.pop("reference_sets", None)
+                    if name == "learned" and word == "VOID" and not result["sets"]:
+                        check_stopped(inputs[-2], number)
+                    else:
+                        check_eight(result, number)
+                reference = {} if self.saving or self.answer_row else self.reference
                 quality(reference, result, "reference")
                 quality(row, result, "new")
                 row["reference_sets"] = reference.get("sets", {})
-                if self.work.automatic and (loss := self.question_loss(result, row)):
+                if self.answer_row:
+                    self.answer_row.setdefault("sets", {}).update(row["reference_sets"])
+                if (score := result["sets"].get("long", {})).get("word") == "BELOW":
+                    row["reason"] = score["why"]
+                    if self.work.automatic:
+                        row["sets"]["long"].update({k: score[k] for k in ("only_new_repeated", "only_reference_repeated")})
+                    return False
+                if (word != "VOID" or self.answer_file) and self.work.automatic and (loss := self.question_loss(result, row, inputs)):
                     row.update(questions="BELOW", reason=loss)
                     row["questions_history"][-1] = "BELOW"
                     return False
+            if not text and number != "long" and "long" in wanted and (word == "CLEAR" or word == "OPEN" and partial(self.a)):
+                row["questions_history"].pop()
+                number, sets = "long", ["long"]
+                continue
             if word == "CLEAR":
                 if not text and partial(self.a):
                     if self.saving:
@@ -590,32 +776,68 @@ class Choice(Timing):
             row["reason"] = "both comparisons CLEAR" if self.saving else row["gain"] + ", both comparisons CLEAR"
             return path
 
+    def check_original(self):
+        from .device_choice import usable
+
+        requested = getattr(self.a, "original_side", False)
+        if "long" not in self.a.sets or not (requested or self.work.automatic):
+            return
+        if not (device := usable()):
+            if requested:
+                progress.say("look at   The original needs a GPU that PyTorch can use. Its long replies were not checked.")
+            return
+        count = min(self.a.first or questions.SIZES["long"], questions.SIZES["long"])
+        progress.say(f"extra     Checking {count} long replies against the original on {device}.")
+        job = self.asking("long", "careful", self.base, ["long"])
+        if job.done and stopped(Path(job.last["report"])):
+            job.resume()
+        try:
+            replies = Path(self.work.run(job)["report"])
+        except NoComparison as why:
+            progress.say(f"look at   Skipped the original. {why}")
+            return
+        words = ["original", self.source.folder.absolute(), replies, "OUTPUT", device, self.a.threads]
+        if self.work.automatic and self.parent.template:
+            words.append(self.parent.template.absolute())
+        step = self.work.step("original-long", words, [replies, *self.inputs("careful")])
+        if not step["done"]:
+            progress.say("look at   The original ran out of time." if step.get("timeout") else "look at   The original could not answer the long questions on this GPU.")
+            return
+        score = self.reference["original_long"] = numbers(step)
+        if errors := score.get("errors"):
+            progress.say(f"long      {score['word']}, missing replies from the original {errors['REFERENCE']}, "
+                         f"from the careful file {errors['NEW']}.")
+        if score["word"] == "VOID":
+            return
+        label = "warning" if score["word"] == "BELOW" else "long"
+        progress.say(f"{label:<9} The careful file repeated itself on {score['new_repeated']} of {score['questions']} long replies, "
+                     f"the original on {score['reference_repeated']} (one-sided p {score['p']:.6g}).")
+
     def choose(self):
         self.base = self.a.old or self.yardstick()
         if not self.base:
             progress.say("The checks of the careful file need more memory than this computer has free, so no faster form is tried."
                          if self.reference.get("unchecked") else f"The careful file did not pass: {self.reference['reason']}")
             return self.reference["model_exit"]
-        opened, opens = self.a.cpu, {}
+        opened = self.a.cpu
         if not self.a.cpu and not self.a.old:
             step = self.work.latest[AGAIN if "rounding" in self.reference else "careful"]
             report = numbers(step)
             if self.work.automatic:
                 context = report.get("config", {}).get("cache") or self.a.context
                 context = getattr(context, "most", context)
-                if context and context < 400:
+                if context and context < 400 and "copies" in self.a.sets:
                     raise NoComparison("The context is too short for the copy questions.")
-                if self.cost.tight or shutil.disk_usage(self.work.folder).free < self.base.stat().st_size:
+                # On restart the files can already occupy the space allowed for them.
+                if self.cost.tight or "eight" not in self.work.latest and shutil.disk_usage(self.work.folder).free < self.base.stat().st_size:
                     raise NoComparison("The disk has too little space for the comparison.")
-            checks = report.get("test", {}).get("checks", [])
-            opens = next((c for c in checks if c.get("name") == "opens"), {})
-            opened = opens.get("opened")
-            unfinished = self.work.automatic and opened is None and bool(opens.get("seconds"))  # a skipped probe takes zero seconds
-            if opened is False or opens.get("software") or unfinished:  # a software driver says nothing about speed
-                self.gpu_refused(opens.get("sentence", "The GPU open check did not finish."))
+            opened = self.opened(report)
         self.reference.update(bytes=self.base.stat().st_size, sha256=self.work.digest(self.base))
         self.work.sums([self.base])
         self.cost.file, self.cost.careful = self.reference["bytes"], None
+        return self.select(opened)
+
+    def select(self, opened):
         kept = {"careful": self.base}
         for name in recipes(self.a):
             self.cost.show()
@@ -623,17 +845,20 @@ class Choice(Timing):
             self.rows.append(row)
             if best := self.try_form(name, row):
                 if not self.saving:
+                    self.check_original()
                     return self.result(best, row)
                 kept[name] = best
             else:
                 progress.say(f"dropped   {name} {row['reason']}")
             self.cost.left.remove(name)
+        self.check_original()
         if self.saving:
             from .form_folder import save
 
             self.check_inputs()
             return save(self, kept)
-        self.reference["reason"] = "no light form qualified"
+        if not self.answer_file:
+            self.reference["reason"] = "no light form qualified"
         if not opened:  # a file from elsewhere, or a check that was left out
             if not self.timed(self.base, self.reference["sha256"]):
                 self.timing("time-careful", self.base)
@@ -652,9 +877,11 @@ class Choice(Timing):
         dropped = self.work.data["dropped"]
         before = dropped.get(name)
         same = written and written["inputs"] == self.work.checkpoint(self.inputs(name))
-        if same and before and before["base"] == self.reference["sha256"] and before.get("sources") == self.work.digest(pieces.SOURCES):
+        answers = self.answer_row and self.answer_row["sha256"]
+        if same and before and before["base"] == self.reference["sha256"] and before.get("answers") == answers and before.get("sources") == self.work.digest(pieces.SOURCES):
             row.update(before["row"])
-            self.reference.update(before["reference"])
+            if not self.answer_file:
+                self.reference.update(before["reference"])
             self.discard(written)
             return
         if (not same or before) and not self.cost.fits():
@@ -665,7 +892,7 @@ class Choice(Timing):
             self.work.latest.pop(name)
         if best := self.attempt(name, row):
             return best
-        dropped[name] = {"row": row, "reference": dict(self.reference), "base": self.reference["sha256"], "sources": self.work.digest(pieces.SOURCES)}
+        dropped[name] = {"row": row, "reference": dict(self.reference), "base": self.reference["sha256"], "answers": answers, "sources": self.work.digest(pieces.SOURCES)}
         self.work.save()
         self.discard(self.work.latest[name])
 
@@ -692,32 +919,38 @@ class Choice(Timing):
             self.work.publish(self.a.json, report=report)
         if not self.work.automatic:
             self.work.save()
-        progress.say(f"finished  {self.work.elapsed() / 3600:.2f} h of work")
-        table(paired(self.rows))
-        if not self.work.automatic:
+            self.finished()
             chosen = "the file you gave" if file == self.a.old else row["form"]
             print(f"Chose {chosen} for {self.a.new} ({row['reason']}).")
         return 0
 
+    def finished(self):
+        progress.say(f"finished  {self.work.elapsed() / 3600:.2f} h of work")
+        table(paired(self.rows, self.answer_row))
 
-def paired(rows):
+
+def paired(rows, answers=None):
+    result = [answers] if answers else []
     if sum("reference" in r for r in rows) < 2:
-        return rows
-    result = []
+        return result + rows
     for row in rows[1:]:
         if "reference" in row:
-            result.append(rows[0] | row["reference"] | {"sets": row.get("reference_sets", {}), "reason": "paired with " + row["form"]})
+            sets = rows[0].get("sets", {}) if answers else row.get("reference_sets", {})
+            result.append(rows[0] | row["reference"] | {"sets": sets, "reason": "paired with " + row["form"]})
         result.append(row)
     return result
 
 
 def table(rows):
     sets = list(dict.fromkeys(name for row in rows for name in row.get("sets", {})))
-    lines = [["form", "bytes", "reply/s", "prompt/s", "text", "questions", *sets, "cut", "broken", "reason"]]
+    long = ["repeated", "ended", "limit"] if "long" in sets else []
+    sets = [name for name in sets if name != "long"]
+    lines = [["form", "bytes", "reply/s", "prompt/s", "text", "questions", *sets, "cut", "broken", *long, "reason"]]
     for row in rows:
         groups = row.get("sets", {})
         scores = [f"{groups[k]['right']}/{groups[k]['questions']}" if k in groups else "-" for k in sets]
-        totals = [str(sum(s[k] for s in groups.values())) if groups else "-" for k in ("cut", "broken")]
+        totals = [str(sum(s[k] for name, s in groups.items() if name != "long")) if groups else "-" for k in ("cut", "broken")]
+        totals.extend(str(groups.get("long", {}).get(k, "-")) for k in long)
         rates = [f"{row[k]:.1f}" if k in row else "-" for k in ("reply", "prompt")]
         words = [row.get(k, "-") for k in ("text", "questions")]
         lines.append([row["form"], str(row.get("bytes", "-")), *rates, *words, *scores, *totals, row["reason"]])
@@ -763,3 +996,5 @@ def run(a):
 if __name__ == "__main__":
     if sys.argv[1] == "benchmark":
         benchmark(*sys.argv[2:])
+    elif sys.argv[1] == "original":
+        original(*sys.argv[2:])

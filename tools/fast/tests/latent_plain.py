@@ -8,14 +8,14 @@ def softmax(x):
 
 
 def angles(c, t):
-    cfg = c.get("rope_parameters", {})
+    cfg = c.get("rope_parameters") or c.get("rope_scaling") or {}
     width = c["qk_rope_head_dim"]
     theta = cfg.get("rope_theta", c.get("rope_theta"))
     indices = np.arange(width // 2)
     freq = theta ** (-2 * indices / width)
     scale = 1 / np.sqrt(width + c["qk_nope_head_dim"])
     gain = 1
-    if cfg.get("rope_type") == "yarn":
+    if cfg.get("rope_type", cfg.get("type")) == "yarn":
         length = cfg["original_max_position_embeddings"]
         ratio = cfg["factor"]
 
@@ -76,19 +76,24 @@ def logits(c, w, tokens):
             z = row @ gate.T
             return (z / (1 + np.exp(-z)) * (row @ up.T)) @ down.T
 
-        if layer < c["first_k_dense_replace"]:
+        if layer < c["first_k_dense_replace"] or layer % c.get("moe_layer_freq", 1):
             h += feed(x)
             continue
         scores = x @ w[m + "gate.weight"].T
-        if c["model_type"] == "mistral4":
+        if c["model_type"] in ("mistral4", "deepseek_v2"):
             rank = shares = softmax(scores)
         else:
             shares = 1 / (1 + np.exp(-scores))
-            rank = shares + w[m + "gate.e_score_correction_bias"]
-        y = feed(x, "shared_experts.")
+            rank = shares + w.get(m + "gate.e_score_correction_bias", 0)
+        y = np.zeros_like(x) if c["n_shared_experts"] is None else feed(x, "shared_experts.")
         for t, ids in enumerate(np.argsort(-rank)[:, :c["num_experts_per_tok"]]):
             prob = shares[t, ids]
-            for i, fraction in zip(ids, prob / prob.sum()):
-                y[t] += fraction * c["routed_scaling_factor"] * feed(x[t], f"experts.{i}.", i)
+            normalize = len(ids) > 1 and c.get("norm_topk_prob", True)
+            if normalize:
+                prob = prob / (prob.sum() + 1e-20)
+            if c["model_type"] != "deepseek_v2" or not normalize:
+                prob = prob * c["routed_scaling_factor"]
+            for i, fraction in zip(ids, prob):
+                y[t] += fraction * feed(x[t], f"experts.{i}.", i)
         h += y
     return norm(h, "model.norm") @ w["lm_head.weight"].T

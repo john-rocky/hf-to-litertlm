@@ -64,8 +64,13 @@ def fields(a):
 
 def sentence(a):
     """What the user reads. `a`: the arguments of the command."""
-    if a.command == "ask" and os.path.exists(a.replies + ".part"):
-        return f"Stopped. Run the same command with the original name {a.replies}. It resumes from {a.replies}.part and skips saved errors."
+    if a.command == "ask":
+        if folder := getattr(a, "reply_folder", None):
+            return f"Stopped. Run the same command to continue from {folder}."
+        if not a.replies or a.replies.endswith(".litertlm"):
+            return "Stopped. Run the same command to continue."
+        if os.path.exists(a.replies + ".part"):
+            return f"Stopped. Run the same command with the original name {a.replies}. It resumes from {a.replies}.part and skips saved errors."
     if a.command == "model" and hasattr(a, "selection"):
         if a.selection and a.selection.path.is_file():
             return f"Repeat the same command to continue from {a.selection.folder}."

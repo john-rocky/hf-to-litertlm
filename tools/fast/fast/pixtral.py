@@ -6,6 +6,7 @@ import numpy as np
 
 from . import read_hf
 from .errors import Refused
+from .library_names import REMARKS
 
 TOWER = "vision_tower."
 PROJECTOR = "multi_modal_projector."
@@ -102,7 +103,7 @@ def fixed(source, **supported):
 
 
 def known(source, names):
-    if extra := set(source) - set(names.split()):
+    if extra := set(source) - REMARKS - set(names.split()):
         raise Refused(f"The Pixtral encoder does not support the setting {min(extra)}.")
 
 

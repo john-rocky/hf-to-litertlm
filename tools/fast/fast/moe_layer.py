@@ -58,8 +58,8 @@ def choose(call, layer, x):
         ranked = g.softmax(scores) if m.shares == "all" else scores
     # Keep the original gated graph, which takes the sigmoid after TOPK.
     late = m.shares == "sigmoid" and m.gate and not (m.bias or m.total)
-    if m.shares == "sigmoid" and not late:
-        probabilities = g.each(OP.LOGISTIC, scores)
+    if m.shares == "corrected" or m.shares == "sigmoid" and not late:
+        probabilities = g.softmax(scores) if m.shares == "corrected" else g.each(OP.LOGISTIC, scores)
         ranked = g.add(probabilities, g.weight(p + "bias", [1, 1, n])) if m.bias else probabilities
     reuse = t == 1 and getattr(call.form, "kimi_router", None) == "reuse"
     compact = reuse or getattr(call.form, "kimi_groups", None) == "compact"
@@ -111,14 +111,16 @@ def choose(call, layer, x):
         else:
             shares = g.softmax(log_scores)
         shares = g.multiply(shares, g.number(m.total))
-    elif m.total and (getattr(call.c, "blocks", ()) or m.gate):
+    elif m.minimum or m.total and (getattr(call.c, "blocks", ()) or m.gate):
         options = filled(tfl.ReducerOptionsT(), keepDims=True)
         total = g.op(OP.SUM, [shares, g.integers([-1])], [1, t, 1], options=options)
-        if m.epsilon:
+        if m.minimum:
+            total = g.op(OP.MAXIMUM, [total, g.number(m.minimum)], [1, t, 1])
+        elif m.epsilon:
             total = g.add(total, g.number(m.epsilon))
         normalized = g.op(OP.DIV, [shares, total], [1, t, k], options=tfl.DivOptionsT())
         unit = m.total == 1 and getattr(call.form, "flint_router", None) == "unit"
-        shares = normalized if short or unit or getattr(call.c, "inkling", False) else g.multiply(normalized, g.number(m.total))
+        shares = normalized if m.minimum or short or unit or getattr(call.c, "inkling", False) else g.multiply(normalized, g.number(m.total))
     elif m.total:
         positive = g.op(OP.MAXIMUM, [shares, g.number(2**-14)], [1, t, k])
         shares = g.multiply(g.softmax(g.each(OP.LOG, positive)), g.number(m.total))

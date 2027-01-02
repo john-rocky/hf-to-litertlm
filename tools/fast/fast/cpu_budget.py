@@ -52,7 +52,7 @@ class Plan:
                 scale = 2 * (width // block) * (2 if not m.gate and role == "expert_up" else 1)
                 self.bank = max(self.bank, rows * (m.padded + m.inside) * (width * bits // 8 + scale))
                 continue
-            if len(shape) != 2 or role == "filter":
+            if len(shape) != 2 or role in ("filter", "position"):
                 self.vectors += prod(shape) * 4
                 continue
             rows, width = shape

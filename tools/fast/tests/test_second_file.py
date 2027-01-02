@@ -100,8 +100,9 @@ class SecondFile(unittest.TestCase):
         """The short open check leaves a large file out. The file that won the comparison has answered there all the same."""
         self.rows = [row("Maker/Model-3B-DFlash2")]
         forms = [{"form": "careful", "ran_on_gpu": True}, {"form": "row"}, {"form": "down", "ran_on_gpu": True}]
-        for selected, last in (("row", "--no-gpu"), ("down", "--gpu")):
-            self.a.report = {"test": {"checks": [dict(name="opens", passed=True, opened=None, software=None)]}, "choice": {"selected": selected, "forms": forms}}
+        for selected, last in (("row", "--no-gpu"), ("down", "--gpu"), ("eight", "--gpu")):
+            choice = dict(selected=selected, forms=forms, eight=dict(form="eight", ran_on_gpu=True))
+            self.a.report = {"test": {"checks": [dict(name="opens", passed=True, opened=None, software=None)]}, "choice": choice}
             self.assertIn("which one", self.said())
             self.assertEqual(self.asked[-1][-1], last)
         self.assertEqual(self.parsed.auto_settings, {"block_size": 8})

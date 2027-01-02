@@ -327,12 +327,17 @@ def found(fault):
     return "not found", "", None
 
 
+EARLIER = ("learned_positions", "consecutive_places", "alibi", "layer_norm_bias", "o_bias", "mlp_bias", "head_bias", "ungated", "parallel_mlp", "table_norm",
+           "inverse_layer_scale")
+
+
 class Writer(unittest.TestCase):
     def test_every_setting_is_in_the_search(self):
         listed = {name for values in MODELS.values() for settings in values for name in settings}
         # activation_note tells a GPU how to compute. Without experts no operator depends on it. Attention with compressed keys and values has tests of
-        # its own (test_latent_logits.py), and so have the places of a picture's tokens (test_places.py) and a raised token table (test_table_lift.py).
-        self.assertEqual({f.name for f in fields(Config)}, {*SIZES, *listed, *BYTE_CACHE, "down_scale", "max_timescale", "activation_note", "latent", "places", "token_lift"})
+        # its own (test_latent_logits.py), so have the decoders of EARLIER (test_classic.py, test_earlier.py), and so have the places of a picture's tokens (test_places.py) and a raised token table (test_table_lift.py).
+        self.assertEqual({f.name for f in fields(Config)}, {*SIZES, *listed, *BYTE_CACHE, "down_scale", "max_timescale", "activation_note", "latent", "places", "token_lift",
+                                                          *EARLIER})
         self.assertEqual({f.name for f in fields(Form)}, set(CHOICES))
 
     def test_down_scale(self):

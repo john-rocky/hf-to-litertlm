@@ -328,7 +328,9 @@ class Decisions(unittest.TestCase):
         check.size = 1
         check.last, check.exchanged, check.layer = 3, 0, 0
         check.reach = check.slots = {"file": 4}
+        check.programs = {"file": {"decode": SimpleNamespace(inputs={})}}
         check.places, check.counts = [(0, "prefill_1")], {"file": {"prefill_1": 1}}
+        check.programs = {"file": {"decode": SimpleNamespace(inputs={})}}
         check.questions, check.wrong, check.prompt_fallback, check.score_fallback = [q], wrong, False, False
         config = SimpleNamespace(layers=0, conv_length=0)
         numbers = SimpleNamespace(original=SimpleNamespace(config=config))
@@ -475,3 +477,16 @@ class Decisions(unittest.TestCase):
         values[1] = np.inf
         result = judge(check, LIMIT, numbers, iter([values]), [0])
         self.assertIsNotNone(result.fault)
+
+
+class VeryLowScores(unittest.TestCase):
+    def test_limit_below_the_digits(self):
+        """Phi-2 has scores down to -134,000. Two right graphs agree far better than that promises, and the planted fault has to count."""
+        def limit(gap, bent, digits):
+            stand_in = SimpleNamespace(questions=[SimpleNamespace(gaps={"scores": gap})], wrong=SimpleNamespace(gaps={"scores": bent}), _digits=lambda: digits)
+            return check_logits.Comparison._limit(stand_in)[0]
+
+        self.assertEqual(limit(2.7e-4, 4.7e-3, 8e-3), 4.7e-3 / 2)
+        self.assertEqual(limit(2.4e-3, 4.7e-3, 8e-3), 8e-3)  # they do not agree well enough to lower it
+        self.assertEqual(limit(2.7e-4, 9e-3, 8e-3), 8e-3)  # the fault is noticed as it is
+        self.assertEqual(limit(1e-7, 1.5e-6, 1e-9), check_logits.LIMIT)  # no more than rounding

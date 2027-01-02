@@ -21,6 +21,13 @@ def trial_scores(router, m):
     rows = np.arange(n)[:, None]
     chosen = order[(rows + np.arange(k)) % n]
     spread = 1 + rows / n
+    if m.minimum:
+        # Set the corrected order first. Subtract the same total correction from every row.
+        correction = np.linspace(0., 1., n)
+        p = np.full((n, n), 1.1)
+        p[rows, chosen] = np.linspace(2.5, 1.5, k)
+        p -= correction
+        return np.log(p), correction[None, None] / p[0].sum()
     if m.bias:
         # Set the corrected probabilities first. Without the correction a
         # runner-up sometimes displaces the last of the chosen experts.
@@ -131,6 +138,11 @@ def prove(graph, sub, made, op, product, selection, attrs, up, mixture, layer):
     def batches():
         for start in range(0, len(scores), h):
             yield scores[start:start + h], bias
+        if m.minimum and k < n:
+            # Give a losing expert almost all the mass. Only the denominator sees the floor.
+            low = np.linspace(0., -1., n)
+            low[-1] = max(4., np.log(k / m.minimum) + 1.)
+            yield low[None], np.linspace(2., 1.5, n)[None, None] * (np.arange(n) != n - 1)
         # A tie must survive both the group cutoff and the final expert choice.
         yield np.zeros((1, n)), None if bias is None else np.zeros_like(bias)
 

@@ -19,7 +19,7 @@ import tempfile
 import zlib
 from pathlib import Path
 
-from .answer_tasks import ALL, ALL_TASKS, CHANCES, CHAT, COPY_NUMBERS, COUNTS, GRAPHS, NUMBERS, SCORE_NUMBERS, SPARE, TEMPLATE, THROUGH, TOO_LONG, TOO_SLOW
+from .answer_tasks import ALL, ALL_TASKS, CHANCES, CHAT, COPY_NUMBERS, COUNTS, EXAMPLE, GRAPHS, NUMBERS, SCORE_NUMBERS, SPARE, TEMPLATE, THROUGH, TOO_LONG, TOO_SLOW
 from .check import _own_process
 from .check_file import File, Line
 from .check_stopped import LIMIT, NotFinished, Stopped, decoded, not_finished, raise_own_fault, reason, resource_issue, retry, twice
@@ -45,11 +45,12 @@ def common_room(old, new):
     return min(opened(file.decoder.slots()) for file in (old, new))
 
 
-def answers(path, backend="cpu", threads=8):
+def answers(path, backend="cpu", threads=8, *, example=None):
     """([(task, what the file says, whether that is right)], [prompt graphs that did not run], [tasks that it has no room for],
     ([tasks], [prompt graphs]) that this machine is too slow for, what ran it) for a single file, such as one that was made from the original model."""
     context = min(opened(File(path).decoder.slots()), CONTEXT[backend])
-    found, error, adapter = _ask(path, context, backend, threads, ALL, None if backend == "cpu" else ())
+    extra = (False, example) if example is not None else ()
+    found, error, adapter = _ask(path, context, backend, threads, ALL, None if backend == "cpu" else (), *extra)
     if isinstance(error, Stopped):
         raise NotFinished(*twice(f"The run of {path}", error))
     if error:
@@ -60,7 +61,7 @@ def answers(path, backend="cpu", threads=8):
     slow = [ALL_TASKS[n] for n in found.pop(TOO_SLOW, [])], graphs.get(TOO_SLOW, [])
     if message := found.pop(TEMPLATE, None):
         raise Unusable(f"The released runtime can not use the chat template of {path}: {message}")
-    too_long = [ALL_TASKS[n] for n in found.pop(TOO_LONG, [])]
+    too_long = [EXAMPLE if example is not None and ALL_TASKS[n] == CHAT[0] else ALL_TASKS[n] for n in found.pop(TOO_LONG, [])]
     return [(task, text, right) for task, (right, text) in found.items()], graphs["not_reached"], too_long, slow, adapter
 
 
@@ -441,15 +442,20 @@ def _ask(*arguments):
     return retry(_ask_once, *arguments)
 
 
-def _ask_once(path, context, backend, threads, tasks=ALL, graphs=(), copy=False):
+def _ask_once(path, context, backend, threads, tasks=ALL, graphs=(), copy=False, example=None):
     """`graphs`: [(prompt graph, low, high)] for numbers of so many tokens, or None for one through each graph that the tasks leave out.
     `tasks`: task digits to answer, or {task: (text, target)} to score or copy again.
 
     ({task: (right, text)}, None, adapter), or (None, why it did not work, adapter)."""
     mode = COPY_NUMBERS if copy else SCORE_NUMBERS if isinstance(tasks, dict) else tasks
+    if example is not None:
+        mode = "example"
+        data = json.dumps([tasks, example])
+    else:
+        data = json.dumps(tasks) if isinstance(tasks, dict) else None
     command = [sys.executable, "-m", f"{__package__}.answer_tasks", str(Path(path).absolute()), str(context), backend, str(threads), mode]
     command += [json.dumps(graphs)] if graphs is None or graphs else []
-    done = _run_process(command, input=json.dumps(tasks) if isinstance(tasks, dict) else None)
+    done = _run_process(command, input=data)
     raise_own_fault(done.returncode, done.stderr)
     adapter = _adapter(done.stderr)
     if fault := broken_kernel(done.stderr):

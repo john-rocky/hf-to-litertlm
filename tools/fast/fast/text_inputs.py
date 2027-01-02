@@ -52,8 +52,11 @@ def projection_groups(original):
     if not getattr(original, "config", None) or not original.config.parts:
         c = getattr(original, "config", None)
         query = {"q": "query"} if getattr(c, "latent", None) and c.latent.query else {}
-        gates = dict.fromkeys(("b", "a"), GROUPS["z"]) if getattr(c, "gate_groups", ()) == ("zba",) else {}
-        return GROUPS | query | gates, WATCH
+        first = "qkv" if getattr(c, "channels_apart", False) else GROUPS["z"]  # the group of the matrices that read what z reads
+        gates = dict.fromkeys(("b", "a"), first) if getattr(c, "gate_groups", ()) == ("zba",) else {}
+        if getattr(c, "mamba_heads", 0) and not c.blocks:
+            return GROUPS | {"mamba": "mamba"}, WATCH | {"mamba"}
+        return GROUPS | query | {"z": first} | gates, WATCH
     # The three input projections of a linear layer all see the same rows.
     first = "qkv vkq out o up down reduce expand update head".split()
     return {name: name for name in first} | {"ab": "vkq", "z": "vkq"}, set(first)
@@ -119,12 +122,14 @@ def most_pieces(config):
     return MANY if config.mixture else MOST
 
 
-def in_pieces(talks, most=None):
+def in_pieces(talks, most=None, positions=0):
     """The tokens of the talks behind each other, with the conversation opener at the start of every piece."""
     tokens = [token for n in chosen(talks, most) for token in talks[n]][: 1 + (most or PIECES) * (LONG - 1)]
-    pieces = [[tokens[0], *tokens[at : at + LONG - 1]] for at in range(1, len(tokens) - LONG + 2, LONG - 1)]
+    # Keep the sample but start a new piece before a learned position table runs out.
+    length = min(LONG, positions or LONG)
+    pieces = [[tokens[0], *tokens[at : at + length - 1]] for at in range(1, len(tokens) - length + 2, length - 1)]
     if len(pieces) < FEWEST:
-        raise Unusable(f"The text for the rounding has only {len(tokens):,} tokens with this tokenizer, and {1 + FEWEST * (LONG - 1):,} are needed. "
+        raise Unusable(f"The text for the rounding has only {len(tokens):,} tokens with this tokenizer, and {1 + FEWEST * (length - 1):,} are needed. "
                        "Give more talks with --text, or take --rounding plain.")
     return pieces
 

@@ -118,9 +118,9 @@ class Experts(Folder):
         self.pieces = np.random.default_rng(117).integers(3, 98, (9, 256))
         self.pieces[:, 0] = 1
 
-    def write(self, tag, scales=None, threads=1):
+    def write(self, tag, scales=None, threads=1, lengths=None):
         path = self.folder / (tag + ".litertlm")
-        more = ["--scales", scales] if scales else []
+        more = [*(["--scales", scales] if scales else []), *(["--prompt-lengths", lengths] if lengths else [])]
         report = path.with_suffix(".json")
         with (patch.object(model, "text_pieces", return_value=self.pieces.tolist()), patch.object(model, "prove_graph", return_value=0),
               patch.object(model, "check_template", return_value=("", True, None))):
@@ -221,7 +221,7 @@ class Experts(Folder):
     def test_mixture_bytes(self):
         checkpoint(self.folder, fused=False, whole=True, sharded=True, dtype="BF16")
         self.pieces = self.pieces[:, :32]
-        file = Container(self.write("mixture"))
+        file = Container(self.write("mixture", lengths="128,64,16"))
         found = {s.kind: hashlib.sha256(file.data(s)).hexdigest() for s in file.sections if s.kind.startswith("TFLite")}
         self.assertEqual(found, {"TFLiteModel": "8260713e60d0673e899c5d039a606ee956aa2e7ab1d7d38d9cab5cde19df9de8",
                                  "TFLiteWeights": "2eb2ad98f351761e676b3d85b7c27f6fc34e56abe70884bc2e2e9bf53fc7f8e8"})
@@ -348,7 +348,7 @@ class Experts(Folder):
         write_original(self.folder, "llama")
         path = self.folder / "dense.litertlm"
         with patch.object(model, "text_pieces", return_value=[[3, 4, 7, 8], [3, 6, 8, 5]]):
-            code, told = run_model(self.folder, path, "--rounding", "text", "--scales", "row", "--bits", 4, "--threads", 1, "--context", 256)
+            code, told = run_model(self.folder, path, "--rounding", "text", "--scales", "row", "--bits", 4, "--threads", 1, "--context", 256, "--prompt-lengths", "128,64,16")
         self.assertEqual(code, 0, told)
         file = Container(path)
         found = {s.kind: hashlib.sha256(bytes(file.data(s))).hexdigest() for s in file.sections if s.kind.startswith("TFLite")}

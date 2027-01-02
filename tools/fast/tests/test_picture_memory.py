@@ -56,7 +56,7 @@ class Memory(Folder):
             self.assertEqual([m.bits for m in tables(file)], [8])
             self.assertEqual(any(graph.name(op) == "EMBEDDING_LOOKUP" for op in graph.subgraph("decode").operators),
                              port == "tokens")
-            self.assertIn("embeddings", graph.ports("prefill_16")[0])
+            self.assertIn("embeddings", graph.ports("prefill_128")[0])
         self.assertFalse(report["table_shared"])
         _, shared = self.write("shared", CPU_TABLE, extra=("--table", 4))
         self.assertTrue(shared["table_shared"])
@@ -121,7 +121,7 @@ class Memory(Folder):
         self.assertNotIn("prefer_activation_type", notes["tf_lite_prefill_decode"])
         checks = report["pictures"]["half"]["checks"]
         self.assertEqual(len(checks), 15)
-        self.assertTrue(all("half_sums" in row and "half" in row for row in checks))
+        self.assertTrue(all("half_sums" not in row and "half" in row for row in checks))
         self.assertEqual(report["pictures"]["parts"][-1]["count"], 5)
 
     def test_first_tile_sets_range(self):

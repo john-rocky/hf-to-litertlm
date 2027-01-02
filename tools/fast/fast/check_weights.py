@@ -1,5 +1,5 @@
 """The first line of the test: does the new file hold the old file's weights, every row with its scales, in the same layer?
-Its tokenizer may gain the line end step. Its settings may ask for a later runtime.
+Its tokenizer may gain the line end step. Its settings may ask for a later runtime and put bare end tokens last.
 
 A faster graph stacks matrices: q, k and v become one matrix, gate and up another. So the comparison goes by the place where a
 matrix works (see check_file.matrices): the matrices of a place in one file are cut out of those in the other. Where that does not
@@ -18,7 +18,7 @@ from .check_file import KIND, TYPE, Line, Refused, changes_of_basis, last_for_th
 from .embedder import EMBEDDER
 
 TABLE = "table", 0
-OLDEST = "min_runtime_version"  # the only setting that a new graph may change, and only upwards
+OLDEST = "min_runtime_version"  # may change only upwards
 STEPS = {1: "the matrix behind the attention", 2: "gate and up", 3: "down", 4: "q, k and v"}
 
 
@@ -26,6 +26,8 @@ def compare_weights(old, new, threads, *, checked_embedder=False, related=True):
     """`related`: one file was made from the other. Two files of one model that two programs have written are compared by their weights alone: their states may
     have other names, their settings may differ, and one may keep rows in floats that the other holds rounded. The line tells the last two. Such a file has
     prompt graphs of its own: each has to hold the matrices of its decode, all of them up to the last cache."""
+    from .container import Container
+    from .thought_marks import matches
     from .check_lift import for_weights, without_lift
     from .check_half import fault, for_cpu
 
@@ -69,8 +71,12 @@ def compare_weights(old, new, threads, *, checked_embedder=False, related=True):
     filters = named(_filters(old.decoder, "decode", seen[old]))
     if filters != named(_filters(new.decoder, "decode", seen[new])):
         return Line(False, "the convolution filters of decode differ in their bytes or their layers", {"different_weights": True})
+    books = _codebooks(old.decoder, "decode")
     bare = 0
     for file in (old, new):
+        for signature in file.decoder.signatures:
+            if books is None or _codebooks(file.decoder, signature) != books:
+                return Line(False, f"the Sage-NCP codebooks of {signature} differ from the old decode", {"different_weights": True})
         if signs and any(set(changes_of_basis(file.decoder, name).values()) - signs for name in file.decoder.signatures):
             return Line(False, "a prompt graph changes the signs of a projection")
         if filters and (file is new or seen[file] or not related):
@@ -106,11 +112,19 @@ def compare_weights(old, new, threads, *, checked_embedder=False, related=True):
         results = list(pool.map(lambda job: _tables(*job[1:3]) if job[3] is None else _match(*job[1:], related), jobs))
         wrong = [f"{name}: {reason}" for (name, *_), (reason, *_) in zip(jobs, results) if reason] + lacks
         changed = _changed_settings(old, new)
+        if related and "per_layer_embeddings" in old.decoder.ports("decode")[0]:
+            for name in new.decoder.signatures:
+                source = name if name in old.decoder.signatures else "decode"
+                short = "logits" in old.decoder.ports(source)[1] and "logits" not in new.decoder.ports(name)[1]
+                if _layer_constants(old.decoder, source, short) != _layer_constants(new.decoder, name):
+                    wrong.append(f"{name} has different gains or layer scalars")
         if related and old.spread != new.spread:
             wrong.append("the note model_spread is not the old file's")
         wrong += _other_graphs(old, new, checked_embedder or not related)  # two programs make this graph for other prompts; its table is compared above
         if related:
             tokenizer = _tokenizer(old, new)
+            if "channels" in changed and matches(Container(memoryview(old.map)), Container(memoryview(new.map)), "0"):
+                changed, tokenizer = [key for key in changed if key not in ("channels", "stop_tokens")], []
             wrong += tokenizer + [f"the settings: {name} is not the old file's" for name in changed if name != OLDEST]
         if wrong:
             details = {"faults": wrong}
@@ -165,6 +179,30 @@ def _channels(graph, tensor, expanded=None):
     if expanded is not None and (data.view("i1").reshape(4, -1) * q.scale).tobytes() != expanded.tobytes():
         raise Refused("The convolution filter of the body and its copy for a GPU differ.")
     return data.tobytes(), q.scale.tobytes()
+
+
+def _codebooks(graph, signature):
+    """Sage multiplies the prediction scores by a stored table for each head."""
+    inputs, outputs = graph.ports(signature)
+    if "kv_cache_c_pool" not in inputs:
+        return []
+    sub = graph.subgraph(signature)
+    source = {(graph.name(op), i): op.inputs for op in sub.operators for i in op.outputs}
+    # Follow the concept history past its extra row and the summaries, in head order.
+    try:
+        delayed = source["odml.short_conv_step", outputs["kv_cache_c_concept"]][0]
+        rows = source["CONCATENATION", delayed][0]
+        concept = source["CONCATENATION", rows][0]
+        parts = source.get(("CONCATENATION", concept), [concept])
+        tables = [graph.source(sub, source["BATCH_MATMUL", part][1]) for part in parts]
+    except (KeyError, IndexError):
+        return None
+    result = []
+    for t in tables:
+        if (data := graph.stored(t)) is None:
+            return None
+        result.append((t.type, tuple(t.shape), data.tobytes()))
+    return result
 
 
 def _filters(graph, signature, seen):
@@ -541,15 +579,63 @@ def _tokenizer(old, new):
     return ["the tokenizer: it is not the old file's"]
 
 
+def _layer_constants(graph, name, short=False):
+    """Expand the gains in a joined projection, including the unit gain on values."""
+    sub = graph.subgraph(name)
+    gains, factors = [], []
+    ops = sub.operators
+    last = next((o for o in reversed(ops) if graph.name(o) == "odml.cache_update"), None) if short else None
+    if [graph.name(o) for o in ops[-3:]] == ["MUL", "TANH", "MUL"]:
+        ops = ops[:-3]
+    for op in ops:
+        kind = graph.name(op)
+        if op is last:
+            return gains[:-3] + gains[-2:], factors  # The last cache needs k and v but no query.
+        if kind == "odml.rms_norm":
+            gains.append(graph.stored(sub.tensors[op.inputs[1]]).tobytes())
+        elif kind == "odml.qkv_norm_rope":
+            gains.extend(graph.stored(sub.tensors[i]).tobytes() for i in op.inputs[2:])
+            if len(op.outputs) == 3:
+                gains.append(np.ones(sub.tensors[op.outputs[2]].shape[-1], "<f4").tobytes())
+        elif kind == "MUL":
+            stored = graph.stored(sub.tensors[op.inputs[1]])
+            if stored is not None:
+                factors.append(stored.tobytes())
+    return gains, factors
+
+
+def _only_stop_list(old, before, after, new):
+    """Allow just the predicted order and, as for any graph change, a later runtime."""
+    from .stop_list import change
+
+    tokens = [(kind, data) for (kind, _), data in old.others().items() if "Tokenizer" in kind]
+    if len(tokens) != 1 or len(before) != 1 or len(after) != 1:
+        return False
+    kind, data = tokens[0]
+    fixed, _, _ = change(before[0], kind, data.tobytes)
+    if not fixed:
+        return False
+    expected = LlmMetadata.FromString(fixed)
+    if expected.min_runtime_version != new.min_runtime_version:
+        expected.min_runtime_version = new.min_runtime_version
+    return expected.ByteSize() == len(after[0]) and expected.SerializeToString(deterministic=True) == new.SerializeToString(deterministic=True)
+
+
 def _changed_settings(old, new):
     """The names of the settings that differ: the chat template, the tokens that end an answer, the length of the context and more."""
-    a, b = (LlmMetadata.FromString(b"".join(data.tobytes() for (kind, _), data in file.others().items() if kind == "LlmMetadataProto")) for file in (old, new))
+    notes = lambda file: [data.tobytes() for (kind, _), data in file.others().items() if kind == "LlmMetadataProto"]
+    before, after = notes(old), notes(new)
+    a, b = (LlmMetadata.FromString(b"".join(parts)) for parts in (before, after))
     names = sorted({field.name for settings in (a, b) for field, _ in settings.ListFields()})
     changed = [name for name in names if getattr(a, name) != getattr(b, name)]
     if OLDEST in changed and _version(b) < _version(a):
         changed[changed.index(OLDEST)] = f"{OLDEST} (it is lower)"
-    if not changed and a.SerializeToString(deterministic=True) != b.SerializeToString(deterministic=True):
+    if OLDEST in changed:
+        a.min_runtime_version = b.min_runtime_version
+    if not set(changed) - {OLDEST} and a.SerializeToString(deterministic=True) != b.SerializeToString(deterministic=True):
         return ["one that this test does not know"]
+    if "stop_tokens" in changed and _only_stop_list(old, before, after, b):
+        changed.remove("stop_tokens")
     return changed
 
 

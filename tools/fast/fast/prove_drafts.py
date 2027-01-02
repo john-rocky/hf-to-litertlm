@@ -17,6 +17,7 @@ from .drafted import MOST, width
 from .drafter_weights import DIGIT, HALF, SMALL, multipliers
 from .errors import Differs, Refused
 from .lengths import SHORT, Unsure, len_of, prompt_sizes, proof_sizes, settled, short_cache
+from .mamba_step import small_steps
 from .pass_proof import prompt_ids
 from .prove import LIMIT, PASSING, difference
 from .prove_new import as_the_graph_holds_it, stand_in_by_name
@@ -224,8 +225,9 @@ class Plainly:
 class Reply:
     """What the plain decoder makes of a text: for every token its scores, and what some layers hand on. The caches hold the keys and values of all tokens."""
 
-    def __init__(self, config, weights, wanted, slots):
+    def __init__(self, config, weights, wanted, slots, by_series=False):
         c = self.c = config
+        self.by_series = by_series
         self.weights, self.wanted, self.slots, self.taps, self.scores = weights, wanted, slots, [], []
         self.keys = {i: np.zeros((c.kv_heads, slots, c.head_dim)) for i in range(c.layers) if (c.blocks[i] == "*" if c.blocks else i not in c.conv_layers or c.parallel_attention) and (not c.parts or i in c.unrotated)}
         self.values = {i: np.zeros((c.kv_heads, slots, c.head_dim)) for i in self.keys}
@@ -243,7 +245,7 @@ class Reply:
         waves = pictures.waves(index, index + 1) if self.c.places else None
         between = {i: rows.get(index, 0.) for i, rows in pictures.extra.items()} if pictures else None
         steps = decoder(self.c, self.weights, h, at, at, allowed, lambda i, q: self.keys[i][:, :live],
-                        lambda i: self.values[i][:, :live], given=waves, between=between, history=self.history.get, behind=found.__setitem__, in_32_bits=bool(self.c.parts))
+                        lambda i: self.values[i][:, :live], given=waves, between=between, history=self.history.get, behind=found.__setitem__, in_32_bits=bool(self.c.parts), small_steps=self.by_series)
         for i, made in enumerate(steps):
             if i in self.history:
                 self.history[i] = prove_states.after(self.c, made, 1)
@@ -275,6 +277,7 @@ class Passes:
         self.plainly = None if drafter.kind in ("look_ahead", "copy", "eagle3") else Plainly(drafter, drafts, weights)
         self.random = np.random.default_rng(5)
         self.prefixes = prefixes
+        self.by_series = small_steps(config, model.signature("decode").graph)
         self.caches = {}
         for name, t in model.signature("decode").inputs.items():
             if name.startswith("kv_cache_"):
@@ -297,7 +300,7 @@ class Passes:
     def write(self):
         """The reply that all passes are compared with, with a second prompt in it."""
         self.draw = lambda n: (prompt_ids(self.random, self.c.vocab, n) if self.c.parts else self.random.integers(0, self.c.vocab, n)).tolist()
-        self.reply, self.tokens = Reply(self.c, self.weights, self.d.taps, self.c.cache), self.draw(FIRST)
+        self.reply, self.tokens = Reply(self.c, self.weights, self.d.taps, self.c.cache, self.by_series), self.draw(FIRST)
         self.memory = Memory(self.caches, alone=bool(self.c.parts or self.c.mamba_heads))
         self.pending = None
         self.short_conv = bool(self.c.conv_layers and not prove_states.matrices(self.c))

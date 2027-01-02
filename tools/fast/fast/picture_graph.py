@@ -295,7 +295,7 @@ def attend(g, c, q, k, v, mask, heads):
         q, k = g.concat([q, mask[0]], 3), g.concat([k, mask[1]], 3)
         mask = None
     n = g.shapes[q][2]
-    rows = map_rows(heads, n, c.forms)
+    rows = map_rows(g.shapes[q][0] * heads, n, c.forms)
 
     def group(q, k, v):
         # A very large Pixtral page can exceed the limit even at one head.

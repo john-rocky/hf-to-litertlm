@@ -44,14 +44,14 @@ def read_settings(folder, context=None):
             raise Refused("Use a checkpoint whose quantization_config targets only Linear and explicitly excludes every mtp projection.")
         raw.pop("quantization_config")
         text, whole = read_hf.language_part(raw)
-        return text, whole, read_hf.to_config(text, context)
+        return text, whole, read_hf.to_config(text, context, whole=whole)
     return read_hf.read_settings(folder, context)
 
 
 def selected(source, tell, shape):
     """Read whole local shards and extract just the needed parts of the others."""
     folder = source.folder
-    listed = read_hf.read_index(folder) if (folder / read_hf.INDEX).is_file() else {}
+    listed = read_hf.weights_index(folder, source.sizes)
     files = sorted({file for name, file in listed.items() if wanted(name)}) if listed else [read_hf.ONE]
     if listed and not any(name.startswith("mtp.") and wanted(name) for name in listed):
         raise Refused(f"{source.name} has no look-ahead layer. {MISSING}")

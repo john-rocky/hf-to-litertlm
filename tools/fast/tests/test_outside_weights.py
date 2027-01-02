@@ -4,6 +4,7 @@ import io
 import json
 import runpy
 import wave
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -342,6 +343,24 @@ class Graphs(Folder):
         with self.assertRaisesRegex(Refused, "not laid out as planned"):
             outside_weights.check(old, old, self.size)
 
+    def test_fp16_note_on_cpu_adapter(self):
+        path, adapter = graph(self.folder / "adapter.tflite", also=True), "tf_lite_vision_adapter"
+        notes = {"prefer_activation_type": "fp16", "backend_constraint": "cpu"}
+        given = media.Media.__new__(media.Media)
+        given.graphs, given.constraints = {adapter: path}, {adapter: notes}
+        self.assertIsNotNone(given.parts(SimpleNamespace(picture_weights="outside"))[adapter])
+        source, new = self.folder / "source.litertlm", self.folder / "moved.litertlm"
+        parts = outside_weights.sections(adapter, notes, path, None)
+        pack.write_sections(source, [p[:3] for p in parts], None)
+        plan = outside_weights.Moved(Container(source))
+        self.assertEqual([s.model_type for s in plan.parts], [adapter])
+        plan.write(new)
+        self.assertTrue(plan.compare(new)["same"])
+        box = Container(new)
+        joined = outside_weights.joined(open_graph(box, box.sections[0]))
+        for a, b in zip(run(path.read_bytes()), run(joined)):
+            np.testing.assert_array_equal(a, b)
+
     def test_half_precision_read_by_a_product(self):
         """A product can not read 16 bits. So the check refuses that form, although each product still gets the right numbers."""
         path = small(self.folder / "eye.tflite")
@@ -371,6 +390,163 @@ def inside(source, path):
 
 
 class Files(Folder):
+    def media_paths(self, audio=False):
+        from tiny_file import write_tiny_file
+
+        base, old, new = (self.folder / f"{name}.litertlm" for name in ("base", "old", "new"))
+        write_tiny_file(base)
+        box = Container(base)
+        parts = [(s.number, s.items, lambda s=s: [box.data(s)]) for s in box.sections]
+        parts.extend(p[:3] for p in outside_weights.sections(EYE, {}, graph(self.folder / "eye.tflite"), None))
+        if audio:
+            path = graph(self.folder / "sound.tflite", rows=4)
+            parts.extend(p[:3] for p in outside_weights.sections("tf_lite_audio_encoder_hw", {}, path, None))
+        pack.write_sections(old, parts, box.system, box.version)
+        return old, new
+
+    def test_only_moved_media_are_checked(self):
+        from tests.test_command_forms import cli
+
+        old, new = self.media_paths(audio=True)
+
+        def replies(module, path, threads, *kinds):
+            if "audio" in kinds:
+                return None, "no CPU audio kernel"
+            self.assertIn("image", kinds)
+            return ["cat" if Path(path) == old else "dog"], None
+
+        with mock.patch("fast.check_original.in_own_process", side_effect=replies):
+            self.assertIn("About one image", cli("file", old, new, *FORM, "--threads", 1, "--no-gpu"))
+            self.assertTrue(check._media(old, new, 1).passed)
+        self.assertEqual(outside_weights.kinds(old, new), {"image": True})
+
+    def test_gpu_media_retry_when_cpu_cannot_open_old(self):
+        from fast.check_file import Line
+        from tests.test_command_forms import cli
+
+        old, new = self.media_paths()
+        outside_weights.Moved(Container(old)).write(new)
+        gpu_paths = []
+
+        def replies(module, path, threads, *kinds):
+            if kinds[0] != "gpu":
+                return None, "no CPU picture kernel"
+            self.assertEqual(kinds[1:], ("image",))
+            gpu_paths.append(Path(path))
+            return ["cat"], None
+
+        answers = [("answers", Line(True, "Same.", {"gpu": True, "adapter": {"name": "Card"}}))]
+        with (mock.patch("fast.check_original.in_own_process", side_effect=replies),
+              mock.patch.object(check, "run_lines", return_value=[]), mock.patch.object(check, "_answer_lines", return_value=answers)):
+            self.assertIn("no CPU picture kernel", cli("test", old, new, "--threads", 1, "--no-gpu", code=1))
+            self.assertEqual(gpu_paths, [])
+            told = cli("test", old, new, "--threads", 1, "--gpu")
+        self.assertIn("On the GPU backend both files", told)
+        self.assertEqual(gpu_paths, [old, new])
+
+    def test_media_crash_stays_a_failure(self):
+        for fault in ("signal 11", "unsupported op (exit -11)", "unknown error", "unimplemented tokenizer", "failed to allocate tensors"):
+            ok = ["cat"], None
+            with self.subTest(fault=fault), mock.patch("fast.check_original.in_own_process", side_effect=[ok, (None, fault), ok, ok]) as run:
+                with self.assertRaises(Refused):
+                    check_media.compare("old", "new", 1, {"image": True}, gpu=True)
+                self.assertEqual(run.call_count, 2)
+
+    def test_cpu_graph_refusals(self):
+        self.enterContext(mock.patch("fast.stop_list.returned", return_value=str.__eq__))
+        for fault in ("CPU does not support this operator", "unsupported op", "kernel not supported on CPU"):
+            ok = ["cat"], None
+            with self.subTest(fault=fault), mock.patch("fast.check_original.in_own_process", side_effect=[ok, (None, fault), ok, ok]) as run:
+                self.assertIn("GPU", check_media.compare("old", "new", 1, {"image": True}, gpu=True))
+                self.assertEqual([call.args[3] for call in run.call_args_list], ["cpu", "cpu", "gpu", "gpu"])
+
+    def test_media_backend_in_summary(self):
+        from fast.check_file import Line
+
+        old, new = self.media_paths()
+        outside_weights.Moved(Container(old)).write(new)
+        answers = [("answers", Line(True, "Same.", {"gpu": True, "adapter": {"name": "Card"}}))]
+        ok = ["cat"], None
+        for backend, replies in (("CPU", [ok, ok]), ("GPU", [(None, "no CPU picture kernel"), ok, ok])):
+            with (self.subTest(backend=backend), mock.patch("fast.check_original.in_own_process", side_effect=replies),
+                  mock.patch.object(check, "run_lines", return_value=[]), mock.patch.object(check, "_answer_lines", return_value=answers)):
+                report = check.test_report(old, new, gpu=True, tell=lambda _: None)
+                self.assertEqual(report["exit"], 0)
+                for text in (report["verdict"], " ".join(report["coverage"]["lines"])):
+                    self.assertIn("image on " + backend, text)
+
+    def test_media_on_a_software_adapter(self):
+        from fast.check_file import Line
+
+        old, new = self.media_paths()
+        outside_weights.Moved(Container(old)).write(new)
+        cpu = SimpleNamespace(returncode=1, stdout="", stderr="no CPU picture kernel")
+        soft = SimpleNamespace(returncode=0, stdout='["cat"]', stderr="Selected adapter: llvmpipe, arch=x, adapterType=CPU / Software")
+        card = SimpleNamespace(returncode=0, stdout='["cat"]', stderr="Selected adapter: Card, arch=y, adapterType=Discrete GPU")
+        answers = [("answers", Line(True, "Same.", {"gpu": False}))]
+        for before, after in ((soft, soft), (soft, card), (card, soft)):
+            with (mock.patch("fast.check_original.run_checked", side_effect=[cpu, before, after]),
+                  mock.patch.object(check, "run_lines", return_value=[]), mock.patch.object(check, "_answer_lines", return_value=answers)):
+                report = check.test_report(old, new, gpu=True, tell=lambda _: None)
+            self.assertTrue(report["passed"], report)
+            media = next(row for row in report["checks"] if row["name"] == "media")
+            self.assertEqual(media["old_adapter"]["software"], before is soft)
+            self.assertEqual(media["adapter"]["software"], after is soft)
+            self.assertIn("software on CPU", report["verdict"])
+            self.assertIn("llvmpipe", media["sentence"])
+
+    def test_only_new_needs_a_gpu(self):
+        from fast.check_file import Line
+        from tests.test_command_forms import cli
+
+        old, new = self.media_paths()
+        outside_weights.Moved(Container(old)).write(new)
+        calls = []
+
+        def replies(module, path, threads, backend, kind):
+            calls.append((Path(path), backend))
+            if backend == "gpu":
+                return ["cat"], None
+            return (["dog"], None) if Path(path) == old else (None, "no CPU picture kernel")
+
+        answers = [("answers", Line(True, "Same.", {"gpu": True, "adapter": {"name": "Card"}}))]
+        with (mock.patch("fast.check_original.in_own_process", side_effect=replies),
+              mock.patch.object(check, "run_lines", return_value=[]), mock.patch.object(check, "_answer_lines", return_value=answers)):
+            told = cli("test", old, new, "--threads", 1, "--gpu")
+        self.assertIn("On the GPU backend both files", told)
+        self.assertEqual(calls, [(old, "cpu"), (new, "cpu"), (old, "gpu"), (new, "gpu")])
+
+    def test_moved_encoder_needs_a_gpu(self):
+        from fast.names import test_command, waiting_name
+        from tests.test_command_forms import cli
+
+        old, new = self.media_paths()
+        for side in ("old", "new"):
+            with self.subTest(side=side):
+                path = new.with_name(side + "-moved.litertlm")
+                replies = [(["cat"], None)] if side == "new" else []
+                with mock.patch("fast.check_original.in_own_process", side_effect=[*replies, (None, "no CPU picture kernel")]):
+                    told = cli("file", old, path, *FORM, "--no-gpu", code=1)
+                self.assertTrue(Path(waiting_name(path)).is_file())
+                self.assertIn(test_command(old, waiting_name(path), gpu=True), told)
+                self.assertNotIn("your own pictures", told)
+
+    def test_media_retry_after_stop(self):
+        from tests.test_command_forms import cli
+
+        lighton(self.folder)
+        made = self.folder / "made.litertlm"
+        code, text = run_model(self.folder, made, "--pictures", "--bits", 8, "--threads", 1, "--context", 256, "--picture-cells", 12, "--no-gpu")
+        self.assertEqual(code, 0, text)
+        old, new = self.folder / "old.litertlm", self.folder / "new.litertlm"
+        inside(made, old)
+        with mock.patch.object(check_media, "compare", side_effect=NotFinished("the check was stopped")):
+            told = cli("file", old, new, *FORM, "--no-gpu", code=1)
+        retry = new.with_name("new.unchecked.litertlm")
+        self.assertTrue(retry.is_file())
+        self.assertIn(f"test {old} {retry}", told)
+        self.assertRegex(cli("test", old, retry, "--threads", 1, "--no-gpu"), "media +ok +On a CPU")
+
     def test_finished_file(self):
         lighton(self.folder)
         made, new, report = self.folder / "made.litertlm", self.folder / "new.litertlm", self.folder / "report.json"
@@ -484,12 +660,11 @@ class Files(Folder):
 
     def test_replies(self):
         """A reply may change only for the kind whose products a CPU now rounds. An empty one never takes the place of a reply."""
-        sections = [mock.Mock(kind="TFLiteModel", model_type=name) for name in (EYE, "tf_lite_audio_encoder")]
-        boxes = mock.patch("fast.container.Container", return_value=mock.Mock(sections=sections))
+        self.enterContext(mock.patch("fast.stop_list.returned", return_value=str.__eq__))
 
         def ask(before, after, rounds=()):
-            with boxes, mock.patch("fast.check_original.in_own_process", side_effect=[before, after]):
-                return check_media.compare("old", "new", 1, rounds)
+            with mock.patch("fast.check_original.in_own_process", side_effect=[before, after]):
+                return check_media.compare("old", "new", 1, {kind: kind in rounds for kind in ("image", "audio")})
 
         old = ["cat", "meow"]
         self.assertEqual(ask((old, None), (old, None)).count("say the same"), 2)
@@ -510,7 +685,7 @@ class Files(Folder):
         pairs = {("old", "new"): {"image": False}, ("new", "old"): {"audio": True}}
         with mock.patch("fast.outside_weights.kinds", side_effect=lambda *pair: dict(pairs[pair])), mock.patch("fast.check_media.compare", return_value="Fine.") as ask:
             line = check._media("old", "new", 1)
-        self.assertEqual(ask.call_args.args, ("old", "new", 1, ["audio"]))
+        self.assertEqual(ask.call_args.args, ("old", "new", 1, {"image": False, "audio": True}))
         self.assertEqual(line.details, {"rounded": {"image": False, "audio": True}})
 
     def test_samples(self):

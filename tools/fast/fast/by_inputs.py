@@ -22,14 +22,14 @@ from threading import Lock
 
 import numpy as np
 
-from . import expert_inputs, pack, progress, spread
+from . import expert_inputs, pack, progress, row_limits, spread
 from .blocks import finer_block
 from .cores import Cores, ahead, several
 from .errors import Unusable
 from .expert_weights import Bank
 from .names import waiting_name
-from .quantize import LARGEST_COMMON_SCALE, LEAST_COMMON_SCALE
-from .quantize import LARGEST_BLOCK_SCALE, LEAST, LEAST_BLOCK_SCALE, Rounded, as_stored, check_width, finite_rows, floor_count, rounded, weights_per_scale
+from .quantize import LEAST_COMMON_SCALE
+from .quantize import LEAST, LEAST_BLOCK_SCALE, Rounded, as_stored, check_width, finite_rows, rounded, weights_per_scale
 from .record import Matrix
 from .text_inputs import ENOUGH, RUN, Reading, Sum, projection_groups
 
@@ -210,7 +210,15 @@ def round_block(w, owed, root, minimum=LEAST_BLOCK_SCALE):
     return codes, scale
 
 
-def round_rows(w, inputs):
+def round_rows(w, inputs, taken=None):
+    codes, scales = search_rows(w, inputs)
+    count = row_limits.protect(w, codes, scales, inputs)
+    if taken is not None:
+        taken.append(count)
+    return codes, scales
+
+
+def search_rows(w, inputs):
     """codes [rows, columns] as signed bytes and scales [rows, blocks] of some rows of a matrix."""
     # A short BLAS kernel can change the last bit at a rounding tie.
     parts = []
@@ -278,20 +286,17 @@ def whole_rows(w, inputs):
 def some_rows(start, weights, inputs, batch, root_file=None):
     w = finite_rows(weights, start, min(batch, weights.shape[0] - start))
     if root_file is None:
-        codes, scales = round_rows(w, inputs)
+        codes, scales = search_rows(w, inputs)
     else:
         # Map the same factor in every worker. Only the small arrays of column information go through the pool.
         with root_file.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as root:
             inputs.root = np.ndarray((len(inputs.order), len(inputs.order)), "f4", buffer=root)
             try:
-                codes, scales = round_rows(w, inputs)
+                codes, scales = search_rows(w, inputs)
             finally:
                 inputs.root = None
-    limit = LARGEST_COMMON_SCALE if inputs.minimum == LEAST_COMMON_SCALE else LARGEST_BLOCK_SCALE
-    if not np.isfinite(scales).all() or (inputs.block or inputs.half) and scales.max() > limit:
-        raise Unusable(f"{weights.name} holds values that are not finite numbers, or too large for the chosen scales.")
-    packed = ((codes[:, 0::2] & 15) | (codes[:, 1::2] << 4)).view("u1")
-    return packed, scales.astype("<f2" if inputs.block or inputs.half else "<f4"), floor_count(w, scales, 4, inputs.minimum)
+    packed = row_limits.pack(codes).view("u1")
+    return row_limits.run(w, packed, row_limits.stored_scales(scales, inputs, weights.name), inputs)
 
 
 def round_matrix(weights, inputs, pool, batch=None, root_file=None):
@@ -299,15 +304,17 @@ def round_matrix(weights, inputs, pool, batch=None, root_file=None):
     return next(round_group([weights], inputs, pool, batch, root_file))[:2]
 
 
-def round_group(weights, inputs, pool, batch=None, root_file=None):
+def round_group(weights, inputs, pool, batch=None, root_file=None, *, taken=None, pieces=1, down=False):
     """Keep the workers busy even when several small matrices have the same inputs."""
     batch = batch or ROWS
     some = partial(some_rows, inputs=inputs, batch=batch, root_file=root_file)
     runs = [range(0, w.shape[0], batch) for w in weights]
     parts = iter(pool.map(some, (start for run in runs for start in run), (w for w, run in zip(weights, runs) for _ in run)))
     for run in runs:
-        codes, scales, counts = zip(*(next(parts) for _ in run))
-        yield np.concatenate(codes), np.concatenate(scales), dict(zip(run, counts))
+        q, s, floors, count = row_limits.finish((next(parts) for _ in run), inputs, pieces, down)
+        if taken is not None:
+            taken.append(count)
+        yield q, s, floors
 
 
 class Kept(Matrix):
@@ -395,7 +402,7 @@ def layer_of(what, layer, layers, seconds, rounded=None):
 
 
 def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8, timings=None, threads=1, reader=None, output=4, counts=None, *, head_only=False,
-                      eight=frozenset(), coarse=None, blocks=None, balance=None, capture=None):
+                      eight=frozenset(), coarse=None, blocks=None, balance=None, capture=None, taken=None):
     """Round the products by their inputs and keep their codes in `folder` until the new file is written. An output matrix of 8 bits is rounded
     number by number, and so are the matrices in `eight`.
 
@@ -484,10 +491,12 @@ def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8
         with factor:  # one at a time: it takes several times the memory of the sum
             tell(place(group, layer) if layer is not None else "rounding the matrix that gives the scores")
             inputs = factored(group, names[0], total, root_file, size)
-        products = list(round_group(sources, inputs, cores.of(jobs), root_file=root_file))
+        changed = []
+        pieces = mixture.inside if names[0] in dense else 1
+        products = list(round_group(sources, inputs, cores.of(jobs), root_file=root_file, taken=changed, pieces=pieces, down=group == "down"))
         if root_file is not None:
             root_file.unlink()
-        return names, inputs.block, products
+        return names, inputs.block, products, Counter({name: n for name, n in zip(names, changed) if n})
 
     def release_layer(kind, error, traceback):
         if error is not None and not cores.unwanted.is_set():
@@ -506,11 +515,15 @@ def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8
             done.push(release_layer)
             began = time.monotonic()
 
+            changed = Counter()
+
             def pieces(size):
+                changed.clear()
                 made = {}
                 for key, saved in names.items():
                     roles = [f"{layer}.{part}" for part in key.split() if f"{layer}.{part}" in weights]
-                    _, _, parts = round_matrices(layer, key, roles, saved, size)
+                    _, _, parts, rows = round_matrices(layer, key, roles, saved, size)
+                    changed.update(rows)
                     made.update(zip(roles, parts, strict=True))
                 return made
 
@@ -520,12 +533,12 @@ def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8
             name = place("the experts", layer)
             tell(name)
             banks.update(expert_inputs.rounded(*total, size, cores.of(jobs), threads, expert_file, lambda size: ready.pop(size, None) or pieces(size),
-                                               lambda place: tell(f"{name}: {place}"), finer, coarse))
+                                               lambda place: tell(f"{name}: {place}"), finer, coarse, changed))
             if blocks is not None and total[0].block != expert_block:
                 blocks[layer] = total[0].block
             names.clear()
             expert_seconds += time.monotonic() - began
-        return (), None, ()
+        return (), None, (), changed
 
     def stop():
         cores.unwanted.set()
@@ -541,7 +554,9 @@ def rounded_by_inputs(original, pieces, pool, folder, tell, scales="32", table=8
             reading.observe = balance.observe
         reading.capture = capture
         with closing(whole_sums()) as found, closing(several(found, round_one, AT_ONCE if threads > 1 else 1, stop)) as groups:
-            for names, width, products in groups:
+            for names, width, products, changed in groups:
+                if taken is not None:
+                    taken.update(changed)
                 for name, (codes, scales_found, floors) in zip(names, products, strict=True):
                     made[id(weights[name])] = file.tell(), codes.shape, scales_found, width, floors
                     codes.tofile(file)
@@ -570,7 +585,7 @@ def assembled(original, weights, made, alone, dense, banks, pool, scales, table,
     embed = weights["embed"]
     token_table = made[id(embed)] if table == 4 and embed is weights["head"] else Rounded(embed, table, pool, weights_per_scale(scales, "embed") if table == 4 else 0, "error", LEAST_BLOCK_SCALE)
     back = {"back": Rounded(original.weights["back"], 8, pool, least=LEAST_BLOCK_SCALE)} if original.config.back else {}
-    others = dict(rounded(alone, 4, pool, output=output, eight=eight))
+    others = dict(rounded(alone, 4, pool, output=output, eight=eight, mixture=original.config.mixture))
     if table == output == 8 and embed is weights["head"]:
         others["head"] = token_table
     return {name: token_table if name == "embed" else others[name] if name in others else made[id(w)] for name, w in weights.items() if name not in dense} | back | banks

@@ -6,15 +6,17 @@ from unittest.mock import patch
 import numpy as np
 
 from fast import check_pictures, check_qwen_eye, decoder, picture_graph, pixtral, qwen_graph, read_hf
-from fast.check_file import File
+from fast.check_file import File, tables
 from fast.check_limits import Limits
+from fast.check_logits import Comparison
 from fast.check_run import Program
-from fast.check_short import Beginning, _read_vocabulary, own_scores
+from fast.check_short import Beginning, _read_vocabulary, low_scores, own_scores
+from fast.check_text import Vocabulary
 from fast.errors import Refused
 from fast.graph import BOOL, INT32, OP
 from fast.prove_new import prove_graph
 from tests.picture_model import checkpoint, pictures, save
-from tests.test_original import Folder, run_model
+from tests.test_original import Folder, run_model, write_original
 from tests.test_qwen_pictures import VISION, eye, small
 
 
@@ -210,3 +212,129 @@ class Prompts(Folder):
             self.assertEqual(full.faults, checked.faults)
             for fault in checked.faults.values():
                 self.assertEqual((fault["entries"], fault["token"]), (1, rows - 1))
+
+
+class VocabularyScores(Folder):
+    rows = 16640
+    spread = np.linspace(0, rows - 1, 8192, dtype=int)
+
+    def model(self, pattern="-**", token=None, score=None, half=False):
+        from tests.test_nemotron import checkpoint
+
+        weights = checkpoint(self.folder, pattern, vocab_size=self.rows)
+        config = self.folder / "config.json"
+        saved = config.read_bytes()
+        rng = np.random.default_rng(42)
+        for name in ("backbone.embeddings.weight", "lm_head.weight"):
+            weights[name] = rng.normal(0, .06, (self.rows, 64)).astype("f4")
+        if token is not None:
+            # Only this token reaches the first head along column zero.
+            embed = weights["backbone.embeddings.weight"]
+            embed[:, 0] = 0
+            embed[token, 0] = 100
+            weights["backbone.layers.0.mixer.down_proj.weight"][0] = 0
+            weights["backbone.layers.1.norm.weight"][:] = 1
+            for name, sign in (("q", 1), ("k", -1)):
+                matrix = weights[f"backbone.layers.1.mixer.{name}_proj.weight"]
+                matrix[:] = 0
+                matrix[0, 0] = sign * np.sqrt(-score / 16)
+        write_original(self.folder, "llama", weights)
+        config.write_bytes(saved)
+        path = self.folder / "model.litertlm"
+        form = ("--form", "products.fp16") if half else ()
+        code, text = run_model(self.folder, path, "--bits", 8, "--threads", 1, "--context", 256, "--prompt-lengths", "128,16", *form)
+        self.assertEqual(code, 0, text)
+        return File(path)
+
+    def check(self, file, alone=True):
+        comparison = Comparison(file if alone else File(file.path), file, 1)
+        with patch("fast.check_short.own_scores", wraps=own_scores) as read:
+            line = low_scores(comparison, alone=alone)
+        return line, [call.args[1] for call in read.call_args_list]
+
+    def test_wide_margin(self):
+        file = self.model("M-**")
+        vocabulary = Vocabulary(file)
+        vocabulary.special["<extra>"] = 5205
+        with patch("fast.check_short.Vocabulary", return_value=vocabulary):
+            line, (ids,) = self.check(file)
+        self.assertTrue(line.passed, line)
+        x = tables(file)[0].floats(0, self.rows).astype("f8")
+        order = np.argsort(np.linalg.norm(x, axis=1), kind="stable")
+        ordinary = np.unique(np.r_[self.spread, :128, order[:1024], order[-1024:]])
+        self.assertNotIn(5205, ordinary)
+        expected = np.unique(np.r_[ordinary, 5205])
+        np.testing.assert_array_equal(ids, expected)
+        self.assertLess(len(ids), self.rows)
+        self.assertIn(f"{len(ids):,} of {self.rows:,}", line.sentence)
+        self.assertIn("sample", line.sentence)
+        self.assertNotIn(f"all {self.rows:,}", line.details["read"])
+        self.assertEqual(line.details["vocabulary"], dict(read=len(ids), total=self.rows, lowest_score=line.details["lowest_score"]))
+
+    def test_near_limit(self):
+        file = self.model(token=73, score=-6920)
+        line, (first, rest) = self.check(file)
+        np.testing.assert_array_equal(np.sort(np.r_[first, rest]), np.arange(self.rows))
+        full = Limits(None, Program(file.decoder, "decode"))
+        _read_vocabulary(Beginning(file.decoder, "prefill_128"), self.rows, full, 1)
+        self.assertFalse(line.passed, line)
+        self.assertEqual(line.details["faults"], list(full.faults.values()))
+        self.assertAlmostEqual(line.details["vocabulary"]["lowest_score"], -6920, delta=2)
+        self.assertIn(f"{self.rows:,} of {self.rows:,}", line.sentence)
+
+    def test_extreme_norm(self):
+        self.assertNotIn(5201, self.spread)
+        line, (first, rest) = self.check(self.model(token=5201, score=-7500))
+        self.assertIn(5201, first)
+        self.assertNotIn(5201, rest)
+        self.assertFalse(line.passed, line)
+        self.assertEqual(line.details["faults"][0]["token"], 5201)
+
+    def test_large_deviation(self):
+        # Half the scores are near zero and half near -1,400. Only the second margin fails.
+        line, (first, rest) = self.check(self.model(token=slice(None, None, 2), score=-1400))
+        self.assertTrue(line.passed, line)
+        self.assertAlmostEqual(line.details["vocabulary"]["lowest_score"], -1400, delta=2)
+        self.assertEqual(len(first) + len(rest), self.rows)
+
+    def test_half_products(self):
+        from fast.check_half import for_cpu
+
+        self.unchanged(for_cpu(self.model(half=True)), True)
+
+    def test_earlier_low_score(self):
+        file = self.model()
+        comparison = Comparison(file, file, 1)
+        comparison.limits[file].lowest["Metal", "prompt"] = -6910.
+        line = low_scores(comparison, alone=True)
+        self.assertEqual(line.details["vocabulary"]["read"], self.rows)
+        self.assertEqual(line.details["lowest_score"], -6910.)
+
+    def test_positive_scores(self):
+        file = self.model()
+        comparison = Comparison(file, file, 1)
+        with patch.object(Limits, "_judge", return_value=(7., [])), patch("fast.check_short.own_scores", side_effect=lambda p, ids, t: np.full(len(ids), 5.)):
+            line = low_scores(comparison, alone=True)
+        self.assertEqual(line.details["lowest_score"], 5.)
+
+    def test_bounded_scores(self):
+        with patch("fast.check_short._safe_bound", return_value=-100.):
+            line, (ids,) = self.check(self.model())
+        self.assertEqual(len(ids), 128)
+        self.assertIn("128 of 16,640", line.sentence)
+        self.assertIn("16,512", line.sentence)
+        self.assertNotIn("sample", line.sentence)
+        scan = line.details["vocabulary"]
+        self.assertEqual((scan["read"], scan["bounded"], scan["total"]), (128, 16512, self.rows))
+
+    def test_attention_first(self):
+        self.unchanged(self.model("**"), True)
+
+    def test_two_files(self):
+        self.unchanged(self.model(), False)
+
+    def unchanged(self, file, alone):
+        line, (ids,) = self.check(file, alone)
+        np.testing.assert_array_equal(ids, np.arange(self.rows))
+        self.assertIn(f"all {self.rows:,} entries of the vocabulary alone", line.sentence)
+        self.assertEqual(set(line.details), {"read", "limit", "lowest_score", "faults", "faults_of_both_files"})

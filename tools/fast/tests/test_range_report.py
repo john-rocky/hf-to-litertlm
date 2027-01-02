@@ -68,7 +68,7 @@ class Range(unittest.TestCase):
             self.assertEqual(ranges.tokens, 4)
 
     def test_second_wording_and_short_text(self):
-        original = Record(config=Record(cache=256, vocab=8, hidden=64))
+        original = Record(config=Record(cache=256, vocab=8, hidden=64, learned_positions=0))
         ranges = Ranges(Record(config=Record(blocks=(), activation="silu")))
         products = Record(file=Record(sections=[]))
         cut = [[0] * 40, [0]] + [([1, 2], 1, 2)] * 120 + [([3, 2], 1, 2)] * 120
@@ -124,7 +124,7 @@ class Reports(unittest.TestCase):
     def test_waiting_for_hardware(self):
         args = Record(command="model", bits=8, no_gpu=False, no_test=False, no_sums=False, threads=1)
         saved = {"form": {"decode": {"products": "fp16"}}}
-        original = Record(config=Record(parts=()), kind=None)
+        original = Record(config=Record(parts=(), channels_apart=False), kind=None)
         clock = Record(stop=lambda _: None, parts={"opens": 0.})
         soft = Line(True, "software", dict(opened=True, adapter={"software": True}))
         with (patch.object(check_written, "compare", return_value=dict(same=True, before=dict(matrices=1))),

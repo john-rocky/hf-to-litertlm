@@ -51,7 +51,7 @@ from .new_file import check_names, named_by_result, need_runtime, report_path, s
 from .pack import digest_of, need_room, write_sections
 from .plans import Whole
 from .prove_drafts import prove_drafts, stand_ins
-from .read_hf import INDEX, ONE, read_index, read_settings as read_language, weight_at
+from .read_hf import INDEX, ONE, weights_index, read_settings as read_language, weight_at
 from .reading import numbers_of
 from .report import peak_memory, tool, versions
 from .skim import Skim
@@ -447,7 +447,7 @@ class Both:
         kind = TYPES[settings["model_type"]]
         begins, wanted = whole.begin if whole else kind.begin, {**ENDS, **kind.tensors}["norm"]
         choose = lambda names: next((n for n in names if ours(n, begins) == wanted), None)
-        listed = read_index(original.folder) if (original.folder / INDEX).is_file() else {}
+        listed = weights_index(original.folder, original.sizes)
         progress.step("reading the last norm from the original model")
         found = original.one_tensor(listed.get(choose(listed), ONE), choose)
         if found is None:

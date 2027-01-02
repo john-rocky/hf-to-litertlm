@@ -16,6 +16,8 @@ from .reference import ACTIVATIONS
 def mixture(part, routing):
     """Recover the rule from decode. The correction affects only the ranking."""
     attrs = part.moe.attributes
+    if routing and routing.minimum:
+        return replace(routing, bits=int(attrs["weight_type"][3:]), block=part.block, inside=part.inside)
     last, factor = part.scale()
     before = part.makers.get(part.choice.uncorrected)
     bias = "bias" in part.weights
@@ -141,7 +143,8 @@ def choices(model, config, weights):
         k, h = many.top.outputs[1].shape[-1], matrix.shape[1]
         widths.update((slots, matrix.shape[0], k))
         bias = any(t and t.name == prefix + "bias" for op in many.operators for t in op.inputs)
-        scores, correction, expected = next(trials(prefix, n, k, bias, w))
+        corrected = bias and any(op.kind == "SOFTMAX" and op.at < many.top.at for op in many.operators)
+        scores, correction, expected = next(trials(prefix, n, k, bias, w, softmax=corrected))
         if matrix.shape[0] != n:
             scores = np.pad(scores, ((0, 0), (0, matrix.shape[0] - n)))
         x = np.eye(w, h)[None]

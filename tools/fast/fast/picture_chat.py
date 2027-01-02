@@ -1,8 +1,9 @@
 """Write picture placeholders only for image parts of a conversation."""
+import json
 import re
 
-from . import metadata, tool_calls
-from .chat_template import FRONT, USER, TemplateError, parts, render
+from . import metadata, minicpm_eye, tool_calls
+from .chat_template import FRONT, ONE_QUESTION, USER, TemplateError, parts, render
 from .errors import Refused
 from .media import Media
 
@@ -51,7 +52,27 @@ def split_alike(chat):
         return True
 
 
-def adapt(media, chat, word):
+def stays_listed(media):
+    """Whether a question without a picture is a list of parts, too, once a picture stands in the conversation.
+
+    The runtime hands over every text as a list with one part, so the template cannot see which of the two the application gave."""
+    return getattr(media.config, "listed_questions", False)
+
+
+def escape_image_lines(template, word):
+    """Keep bare line breaks and escape those inside Jinja strings."""
+    literal = r"""(['"])(?:\\.|(?!\1).)*?\1"""
+
+    def escape(match):
+        return match[0].replace(word+"\n", word+"\\n")
+
+    def expression(match):
+        return re.sub(literal, escape, match[0], flags=re.S)
+
+    return re.sub(r"{{.*?}}|{%.*?%}", expression, template, flags=re.S)
+
+
+def adapt(media, chat, word, *, after_image=""):
     """Preserve the author's ordering of text and pictures, including image-first prompts."""
     native = has_images(chat, word)
     alike = not native or split_alike(chat)
@@ -62,25 +83,49 @@ def adapt(media, chat, word):
         after = """{%- if message.role == 'user' -%}
         {%- set words.text = message.content -%}
     {%- elif message.content is string -%}"""
-        if not alike:  # then only a message with a picture stays a list
-            after = after.replace("== 'user' ", "== 'user' and message.content is not string and message.content | selectattr('type', 'equalto', 'image') | list ")
+        if getattr(media.config, "structured_history", False):
+            # MiniCPM-V 4.6 renders each role itself, including pictures in earlier answers.
+            after = after.replace("message.role == 'user'", "message.role != 'tool'")
+        elif not alike:  # then only a message with a picture stays a list
+            pictured = "message.content | selectattr('type', 'equalto', 'image') | list"
+            if stays_listed(media):  # and every question behind it
+                template = template.replace("namespace(messages=[])", "namespace(messages=[], pictured=false)", 1)
+                after = after.replace("{%- set words", "{%- set plain.pictured = true -%}\n        {%- set words", 1)
+                pictured = f"(plain.pictured or {pictured})"
+            after = after.replace("== 'user' ", f"== 'user' and message.content is not string and {pictured} ")
         template = template.replace(before, after, 1)
         quoted = r"""(['"])""" + re.escape(word) + r"""\1"""
+        if getattr(media.config, "llava", False):
+            template = escape_image_lines(template, word)
+        elif word == "<IMG_CONTEXT>":
+            template = template.replace(word+"\n", word+"\\n")
         template = re.sub(quoted, "picture.tag", template)
-        template = re.sub(LONGER % re.escape(word), r"(\1\2\1 ~ picture.tag ~ \1\3\1)", template)
+        # Qwen2 also writes the tag as bare text between two Jinja statements.
+        # Quotes in separate statements cannot enclose a single string.
+        pattern = LONGER.replace("[^", "[^{}") if getattr(media.config, "sections", ()) else LONGER
+        template = re.sub(pattern % re.escape(word), r"(\1\2\1 ~ picture.tag ~ \1\3\1)", template)
         template = template.replace(word, "{{ picture.tag }}")
     else:
         # A text-only template gets one word per picture from the standard media front.
-        template = template.replace(FRONT, Media.front(media), 1)
+        # The forgetting of thoughts may have put lines of its own between those of FRONT.
+        first, last = FRONT.splitlines(keepends=True)[0], FRONT.splitlines(keepends=True)[-1]
+        before, found, rest = template.partition(first)
+        loop, closed, rest = rest.partition(last)
+        if found and closed:
+            template = before + Media.front(media, first + loop + last) + rest
         template = template.replace('"PIXTRAL_IMAGE_PART"', "picture.tag", 1)
-    if getattr(media.config, "deepstack", ()):
+    if (getattr(media.config, "deepstack", ()) or getattr(media.config, "sections", ()) or
+            getattr(media.config, "llava", False) or isinstance(media.config, minicpm_eye.Vision)):
         template = """{%- for m in messages if m.content is not string -%}
     {%- for p in m.content if p.type == 'video' or 'video' in p -%}
         {{- raise_exception('Videos are not supported.') -}}
     {%- endfor -%}
 {%- endfor -%}
 """ + template
-    chat.template = OPEN + template.removesuffix("\n") + CLOSE
+    close = CLOSE
+    if after_image:
+        close = close.replace("replace(picture.tag, '<|image_pad|>')", f"replace(picture.tag, {json.dumps(PAD+after_image)})")
+    chat.template = OPEN + template.removesuffix("\n") + close
     chat.check()
     sample = " ".join((*RESERVED, "<|vision_start|><|video_pad|><|vision_end|>", "<|picture|>"))
     text = dict(type="text", text=sample)
@@ -92,16 +137,25 @@ def adapt(media, chat, word):
         "literal words in a system message": [dict(role="system", content=[text]), USER | {"content": [image]}],
     }
     for what, messages in talks.items():
+        if chat.one_question and sum(m["role"] == "user" for m in messages) > 1:
+            try:
+                render(chat.template, parts(messages), add_generation_prompt=True)
+            except TemplateError as error:
+                if ONE_QUESTION in str(error):
+                    continue
+            raise Refused(f"The picture template did not enforce --one-question for {what}.")
         count = sum(p["type"] == "image" for m in messages for p in m["content"])
         for context in chat.contexts:
             try:
                 # The author's image word might itself occur in the sample text.
-                source = []
+                source, seen = [], False
                 for m in messages:
                     blocks = [p | {"text": guarded(p["text"])} if p["type"] == "text" else p for p in m["content"]]
-                    listed = native and (alike or any(p["type"] == "image" for p in blocks))
-                    source.append(m | {"content": blocks if listed else "".join(p.get("text", word) for p in blocks)})
-                wanted = chat.expected(source, **context).replace(word, PAD)
+                    pictured = any(p["type"] == "image" for p in blocks)
+                    seen = seen or pictured
+                    listed = native and (alike or pictured or stays_listed(media) and seen and m["role"] == "user")
+                    source.append(m | {"content": blocks if listed else media.between.join(p.get("text", word) for p in blocks)})
+                wanted = chat.expected(source, **context).replace(word, PAD+after_image)
                 got = render(chat.template, parts(messages), add_generation_prompt=True, **context)
             except TemplateError as error:
                 raise Refused(f"The chat template cannot write {what} ({error}).") from None

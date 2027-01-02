@@ -117,7 +117,10 @@ def insert(tokenizer, ids):
 def text_of(data):
     """Read the byte count and the compressed tokenizer.json that follows it."""
     try:
-        text = zlib.decompress(data[8:])
+        stream = zlib.decompressobj()
+        text = stream.decompress(data[8:])
+        if not stream.eof or stream.unused_data:
+            raise ValueError("expected one complete zlib stream")
         if len(text) != int.from_bytes(data[:8], "little"):
             raise ValueError("the length of tokenizer.json differs from the length in the file")
         return text

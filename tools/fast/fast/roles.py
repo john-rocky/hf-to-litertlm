@@ -8,7 +8,7 @@ from litert_lm_builder.runtime.proto.executor_metadata_pb2 import ExecutorMetada
 from . import basis
 from .errors import Refused, Unusable
 from .moe import MOE
-from .norm_gains import gains, products
+from .norm_gains import ends_norm, gains, products
 from .record import back_mode
 from .rotation import angles, given, looked_up
 from .stored import row_parts
@@ -52,6 +52,68 @@ def hidden_values(flow):
     hidden = first_state(flow)
     tokens = of_tokens if hidden is None else flow.forward([hidden])[2] | flow.backward([hidden])[2] & of_tokens
     return tokens, (flow.forward([flow.inputs["input_pos"]])[2] | of_tokens) - tokens
+
+
+def constant_norm(flow, step):
+    """The constant on a normalized row, including a query scale, or None for a learned gain."""
+    if not step or step.kind != "MUL" or not flow.tensors[step.outputs[0]].shape:
+        return None
+    width = flow.tensors[step.outputs[0]].shape[-1]
+    for x in step.inputs:
+        if x in flow.fixed and flow.size(x) == width and ends_norm(flow, step, x):
+            row = flow.values(x)
+            if row.size and np.all(row == row.flat[0]):
+                return float(row.flat[0])
+
+
+def channel_gate(flow, soft, matrices):
+    """Find the sigmoid projection that multiplies the attention result just before its output matrix."""
+    steps, outputs, _ = flow.forward(soft.outputs, matrices)
+    if len(outputs) != 1 or not any(s.kind == "BATCH_MATMUL" for s in steps):
+        return None
+    gate = flow.maker.get(outputs[0].inputs[0])
+    if gate and gate.kind == "MUL":
+        for x in gate.inputs:
+            sigmoid = flow.maker.get(x)
+            if sigmoid and sigmoid.kind == "LOGISTIC" and flow.tensors[x].shape == flow.tensors[gate.outputs[0]].shape:
+                projection = flow.maker.get(sigmoid.inputs[0])
+                if projection and projection.index in matrices:
+                    return projection.inputs[0]
+
+
+def head_norm(flow, x, matrices, source):
+    """Follow one input of the score product back to the projection from the gate's input."""
+    steps, projections, _ = flow.backward([x], matrices)
+    if len(projections) != 1 or projections[0].inputs[0] != source:
+        return None, None
+    norms = [(s.index, n) for s in steps if len(flow.tensors[s.outputs[0]].shape) == 4
+             and (n := constant_norm(flow, s)) is not None]
+    return norms[0] if len(norms) == 1 else (None, None)
+
+
+def glimmer_norms(flow):
+    """Only these embedding and head norms have fixed gains. Other decoders also cap their logits."""
+    embedding = flow.maker.get(first_state(flow))
+    if constant_norm(flow, embedding) != 1:
+        return {}
+    fixed = {embedding.index: 1.}
+    matrices = products(flow)
+    products_of_heads = {s.index for s in flow.steps if s.kind == "BATCH_MATMUL"}
+    softmaxes = [s for s in flow.steps if s.kind == "SOFTMAX"]
+    if not softmaxes or len(softmaxes) != sum(name.startswith("kv_cache_k_") for name in flow.inputs):
+        return {}
+    for soft in softmaxes:
+        source = channel_gate(flow, soft, matrices)
+        scores = flow.backward(soft.inputs, products_of_heads)[1]
+        if source is None or len(scores) != 1 or len(scores[0].inputs) != 2:
+            return {}
+        q, k = scores[0].inputs
+        query, scale = head_norm(flow, q, matrices, source)
+        key, unit = head_norm(flow, k, matrices, source)
+        if scale is None or not 0 < scale < np.inf or unit != 1 or query == key:
+            return {}
+        fixed[query], fixed[key] = scale, unit
+    return fixed
 
 
 def holds(parts, sizes):
@@ -98,7 +160,12 @@ class Roles:
         if any(s.kind == "TOPK_V2" for s in flow.steps) and not self.mixtures:
             raise Refused("The router needs a moe operator for its chosen experts.")
         self.tokens, self.positions = hidden_values(flow)
-        self.gains = gains(flow, self.tokens, equal)
+        cap = flow.logit_cap()
+        self.fixed_norms = glimmer_norms(flow) if cap else {}
+        self.cap = cap if self.fixed_norms else None
+        self.gains = gains(flow, self.tokens, equal or bool(self.cap))
+        for index in self.fixed_norms:
+            self.gains.pop(index, None)
         self.matrices = [s for s in flow.steps if is_matrix(flow, s)]
         self.sizes()
         transforms = basis.find(self) if self.linear else {}
@@ -319,7 +386,7 @@ class Roles:
                     self.head_functions.add("softplus")
                     self.name(p + "head_gate", s)
                 elif "LOGISTIC" in between and "SOFTMAX" not in between:  # it multiplies what the attention has found
-                    if (self.linear or self.mixtures) and self.shape(s)[0] == wide:
+                    if (self.linear or self.mixtures or self.cap) and self.shape(s)[0] == wide:
                         self.name(p + "channel_gate", s)
                         continue
                     if self.shape(s)[0] == wide:
@@ -410,14 +477,23 @@ class Roles:
             order.append((s, groups[s.index]))
         if len(order) != self.layers:
             raise Refused(f"The graph has {self.layers} layers of attention and {len(order)} feed-forward parts that this tool knows.")
-        if any(s.kind == "GELU" and s.operator.option(0, "?", False) for s in self.flow.steps):
-            raise Refused("The graph uses the GELU with tanh; this tool writes only SiLU and the GELU with the error function.")
+        self.ungated = False
+        approximate = {s.inputs[0] for s in self.flow.steps if s.kind == "GELU" and s.operator.option(0, "?", False)}
         activations = {}
         for layer, (down, group) in enumerate(order):
             if down is None:
                 continue
             p, wide = f"{layer}.", self.shape(down)[1]
             used = {k for _, kinds in group for k in kinds & ACTIVATIONS}
+            if used == {"GELU"} and len(group) == 1 and self.shape(group[0][0])[0] == wide:
+                self.ungated = True
+                up = group[0][0]
+                activations["gelu_tanh" if up.outputs[0] in approximate else "gelu",] = layer
+                self.name(p + "up", up)
+                self.name(p + "down", down)
+                continue
+            if approximate:
+                raise Refused("Use GELU with tanh only without a gate.")
             if used == {"RELU"} and layer in self.shared and len(group) == 1 and "SQUARE" in group[0][1]:
                 activations["relu2",] = layer
                 self.name(p + "up", group[0][0])
@@ -476,6 +552,8 @@ class Roles:
             if len(behind) == 1 and not stream and min(behind).endswith((".o", ".down")):
                 layer, part = min(behind).split(".")
                 name = f"{layer}.{'attn' if part == 'o' else 'ffn'}_post_norm"
+            elif self.ungated and stream and not ahead and not behind:
+                name = "table_norm"
             elif "head" in ahead <= {"head", "back"}:
                 name = "norm"
                 final = "back" in ahead
@@ -498,6 +576,11 @@ class Roles:
             else:
                 raise Refused(f"The graph multiplies its hidden state by a row of numbers, {self.flow.tensors[value].name.strip(';').split('/')[-1]}, whose part is not known.")
             self.name(name, step, value)
+            if self.ungated and name.endswith("norm"):
+                for add in self.flow.readers[step.outputs[0]]:
+                    for x in add.inputs if add.kind == "ADD" else ():
+                        if x in self.flow.fixed and self.flow.size(x) == self.flow.size(value):
+                            self.name(name + "_bias", add, x)
         for layer, value in between.items():
             if "norm" not in self.tensors or self.flow.tensors[value].place != self.flow.tensors[self.tensors["norm"]].place:
                 raise Refused(f"The graph has a norm of its own between layer {layer} and layer {layer + 1}, which this tool does not write.")
@@ -509,6 +592,9 @@ class Roles:
     def table(self):
         for s in self.flow.steps:
             if s.kind in ("EMBEDDING_LOOKUP", "GATHER"):
+                if self.ungated and s.kind == "EMBEDDING_LOOKUP" and s.inputs[0] == self.flow.inputs["input_pos"]:
+                    self.name("position", s)
+                    continue
                 for x in s.inputs:
                     if x in self.flow.fixed and len(self.flow.tensors[x].shape) == 2 and s.outputs[0] in self.tokens:
                         self.name("embed", s, x)
@@ -520,18 +606,36 @@ class Roles:
         if left := [s for s in self.matrices if s.index not in named]:
             shape = " x ".join(map(str, self.shape(left[0])))
             raise Refused(f"The graph has {len(left)} matrices whose part in the model is not known, the first of size {shape}.")
+        for name, step in list(self.steps.items()):
+            if name in ("head",) or name.endswith((".o", ".gate", ".up", ".down")):
+                self.bias(name, step, self.rows[name])
         for index, value in self.biases.items():
             if value not in self.flow.fixed or np.any(self.flow.values(value)):
-                name = "back" if index in self.corrections else next(n for n, s in self.steps.items() if s.index == index)
-                raise Refused(f"The matrix {name} has a bias; this tool knows a bias on q, k and v only.")
+                if index in self.corrections:
+                    raise Refused("The back correction cannot have a bias.")
+                name = next(n for n, s in self.steps.items() if s.index == index)
+                raise Refused(f"The matrix {name} cannot have a bias.")
         post = "0.attn_post_norm" in self.tensors
-        self.extra_norms = bool(self.conv and post and "0.in_norm" in self.tensors)
+        self.extra_norms = bool((self.conv or self.cap) and post and "0.in_norm" in self.tensors)
+        if self.cap and (self.conv or self.experts or not self.extra_norms or "0.channel_gate" not in self.tensors or "0.qn" in self.tensors):
+            raise Refused("Use a capped output only with Muse Glimmer layers.")
         behind = post and not self.extra_norms
         norms = [] if behind else ["in_norm"] if self.side_by_side else ["in_norm", "post_norm"]
         if post:
             norms += ["attn_post_norm", "ffn_post_norm"]
         want = {f"{i}.{n}" for i in range(self.layers) for n in ("o", "gate", "up", "down", *norms)} | {"norm", "head"}
-        want |= {"back"} & set(self.tensors)
+        want |= {"back", "position", "head_bias"} & set(self.tensors)
+        if self.ungated:
+            want -= {f"{i}.gate" for i in range(self.layers)}
+        if "table_norm" in self.tensors:
+            want.update(("table_norm", "table_norm_bias"))
+        if "norm_bias" in self.tensors:
+            want.add("norm_bias")
+            want.update(f"{i}.{n}_bias" for i in range(self.layers) for n in norms)
+        if "0.o_bias" in self.tensors:
+            want.update(f"{i}.o_bias" for i in range(self.layers))
+        if "0.up_bias" in self.tensors:
+            want.update(f"{i}.{n}_bias" for i in range(self.layers) for n in (("up", "down") if self.ungated else ("gate", "up", "down")))
         want -= {f"{i}.{n}" for i in self.experts if i not in self.shared for n in ("gate", "up", "down")}
         if self.activation == "relu2":
             want -= {f"{i}.gate" for i in self.shared}

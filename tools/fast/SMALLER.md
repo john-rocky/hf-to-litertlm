@@ -36,16 +36,18 @@ uv run fast.py ask smaller.litertlm new.replies
 uv run fast.py compare trusted.replies new.replies
 ```
 
-`ask` puts 2,357 questions to a file on your GPU, each in its own chat: 1,000 short calculations in two wordings, 57 long numbers to copy, and 300 word problems from [GSM8K](https://github.com/openai/grade-school-math) (MIT), which it downloads. That took 11 minutes a file on an Apple M4 Max. After a stop, the same command goes on where it was; if the chat template writes the date, only on the same day. Without a GPU, add `--cpu` to both `ask` commands. All questions can then take a day or more. `--sets sums,only --first 400`, added to both, asks 400 of the calculations in both wordings: enough to see a large loss, but not for `CLEAR`.
+`ask` puts 2,397 questions to a file on your GPU, each in its own chat: 1,000 short calculations in two wordings, 57 long numbers to copy, 300 word problems from [GSM8K](https://github.com/openai/grade-school-math) (MIT), which it downloads, and 40 requests for a long reply. Without the long ones that took 11 minutes a file on an Apple M4 Max. After a stop, the same command goes on where it was; if the chat template writes the date, only on the same day. Without a GPU, add `--cpu` to both `ask` commands. All questions can then take a day or more. `--sets sums,only --first 400`, added to both, asks 400 of the calculations in both wordings: enough to see a large loss, but not for `CLEAR`.
 
 `compare` goes by the questions that only one of the two files got right, and ends with one word:
 
 | Word | Exit code | What to do |
 |---|---|---|
 | `CLEAR` | 0 | No clear loss. In the calculations, a loss of 2 in 100 is unlikely; of the word problems, at most 3 in 100 fewer were right. Go on with the steps below |
-| `BELOW` | 1 | The new file lost right answers, or more of its replies broke off: keep the other |
+| `BELOW` | 1 | The new file lost right answers, or more of its replies broke off, or more of its long replies repeat themselves: keep the other |
 | `OPEN` | 3 | Too close to tell, or only a part of the questions could be compared. Above the word, `compare` says what to ask next, mostly 1,000 more calculations (`--sets sums2,only2`). Then give `compare` all replies: `trusted.replies new.replies trusted2.replies new2.replies`. If it says `OPEN` again, keep the other file |
 | `VOID` | 2 | The replies cannot be compared; the reason stands beside the word or above it |
+
+If the first file given to `compare` itself reaches the limit on more than 5% of the copies, `compare` does not judge the number of cut replies for that set.
 
 On an Apple M4 Max with LiteRT-LM 0.21.0, these two files gave `BELOW`:
 

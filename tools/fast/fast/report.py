@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 from . import tiles
 from . import __version__, embedder, forms, precision, prompt_lengths
-from .given import opened
+from .given import largest_room, opened
 from .pack import RUN, as_packed, notes_about_model, oldest_runtime, scale_layout
 from .prove import LIMIT as COPY_LIMIT
 from .read_lm import loses_length
@@ -161,9 +161,16 @@ def describe(plan):
         "facts": plan.facts(),
         "not_known": "the speed: time both files on your GPU",
     }
+    if r["room"] != c.cache:
+        r["default_room"] = plan.default_room
+        r["adjustable_room"] = [(min(map(opened, plan.lengths)) + 3) // 4 * 4, largest_room(c.cache)]
     if plan.requested_lengths:
         r["requested_prompt_lengths"] = plan.requested_lengths
         r["proven_on"].pop(prompt_lengths.FORM, None)  # measured sets need not match this list
+    if c.layer_width:
+        r["embedding_tables"] = [dict(shape=t.shape, bits=t.bits, block=t.block) for t in plan.old.tables]
+        if plan.add_cap:
+            r["warnings"].append("Adding the soft cap changes scores and can change answers.")
     if not plan.for_check and plan.form["decode"].get("products") == "fp16":
         r["graph_checks"]["copy_limit"] = COPY_LIMIT
     if c.linear_heads and all(plan.old.roles.steps[f"{i}.z"] is plan.old.roles.steps[f"{i}.b"] for i in c.conv_layers):
@@ -293,9 +300,23 @@ def parts_in_words(c):
             yield f"{some(c['conv_layers'])} linear attention mixes the last four tokens and keeps a matrix for each of {c['linear_heads']} heads"
         else:
             yield f"{some(c['conv_layers'])} a convolution mixes the last {c['conv_length']} tokens"
+    if c.get("layer_width"):
+        yield f"two embedding tables give {c['hidden']} numbers and {c['layers']} groups of {c['layer_width']} per token"
+        yield f"the table scales are {c['table_scales'][0]:g} and {c['table_scales'][1]:g}"
+        yield "each group mixes its token vector with a normalized projection of the first embedding"
+        writers = max(c["owners"]) + 1
+        sources = ", ".join(map(str, sorted(set(c["owners"][writers:]))))
+        yield f"the first {writers} layers write caches and the others read layers {sources} (from zero)"
+        yield f"sliding attention turns all {c['head_dim'] // 2} pairs with base {c['theta']:g}"
+        from .rotation import partial
+
+        base, _ = partial(c["frequencies"])
+        yield f"full attention uses heads of width {c['full_width']}, with {sum(bool(v) for v in c['frequencies'])} pairs turned at base {base:g}"
+        yield "each block has norms before and after it and each layer ends with a scalar"
+        yield f"the logits have a soft cap of {c['cap']:g}" if c["cap"] else "the logits have no soft cap"
     if c["window"]:
         yield f"{some(c['window_layers'])} a token sees only the last {c['window']:,} tokens"
-    if c["frequency_layers"]:
+    if c["frequency_layers"] and not c.get("layer_width"):
         turned, others = 2 * len(c["frequencies"]), c["turned"] or c["head_dim"]
         yield f"{some(c['frequency_layers'])} the heads turn by other frequencies" + (f", and {turned} numbers of each instead of {others}" if turned != others else "")
     if c.get("heads_per_layer"):
@@ -321,7 +342,11 @@ def in_words(r, why=False):
     heads = f"{counts} query heads on {c['kv_heads']} key heads of {c['head_dim']} numbers"
     if c.get("blocks") and "*" not in c["blocks"]:
         heads = "no attention"
-    yield f"what      a decoder of {c['layers']} layers, {c['hidden']} wide, {heads}, {c['vocab']} tokens, a cache of {r['room']}"
+    cache = f"{r['default_room']:,} tokens by default" if "default_room" in r else r["room"]
+    yield f"what      a decoder of {c['layers']} layers, {c['hidden']} wide, {heads}, {c['vocab']} tokens, a cache of {cache}"
+    if "adjustable_room" in r:
+        first, last = r["adjustable_room"]
+        yield f"cache     choose {first:,} to {last:,} tokens in multiples of four"
     if c.get("kv_scales"):
         yield "cache     8-bit keys and values"
     yield from (f"part      {text}" for text in parts_in_words(c))
@@ -356,7 +381,7 @@ def in_words(r, why=False):
     if r["changed"]:
         yield f"runtime   LiteRT-LM {r['meant_for']['oldest_runtime']} or later opens the new file"
     if not r["keeps_its_length"]:
-        yield f"length    the new file can not be made longer than {r['room']} with --allow_context_length_expansion; the old one can"
+        yield "length    context expansion in the new file ends at the last row of its rotation table"
     if end := r["old_table_ends"]:
         which, then = ("the old file", "; the new one is right up to its whole cache") if r["changed"] else ("this file", "")
         yield f"length    {which} is wrong behind position {end:,} when it is asked for more{then}"

@@ -4,10 +4,22 @@ import unittest
 
 import numpy as np
 
-from fast.check_limits import Limits
+from fast.check_limits import Limits, compare_limits
+from fast.check_short import _record
 
 
 class Retained(unittest.TestCase):
+    def test_another_low_score(self):
+        program = SimpleNamespace(attentions={})
+        old, new = Limits(None, program), Limits(None, program)
+        kernels = [(("Metal", -9000., True), "prompt")]
+        _record(old, kernels, 0, np.array([-11000., 0.]))
+        _record(new, kernels, 0, np.array([-11000., -9500.]))
+        _record(new, kernels, 1, np.array([-11000., 0.]))
+        line = compare_limits(old, new)
+        self.assertFalse(line.passed)
+        self.assertEqual({(f["layer"], f["token"]) for f in line.details["faults"]}, {(0, 1), (1, 0)})
+
     def test_tail(self):
         def step(name, inputs, out):
             return SimpleNamespace(name=name, inputs=inputs, outputs=[out])
@@ -54,4 +66,7 @@ class Retained(unittest.TestCase):
                 program.outputs["part"] = 9
             limits = Limits(lambda pos: ("ordinary", 0), program)
             limits.look(question, op, False, [q, k, v, np.ones((1, 1, 1, 1), "?")], SimpleNamespace(map=map))
-            self.assertEqual(limits.faults["Metal", "decode", "ordinary"]["difference"], 1.)
+            self.assertEqual(next(iter(limits.faults.values()))["difference"], 1.)
+            limits.reads = lambda pos: ("ordinary", 1)
+            limits.look(question, op, False, [q, k, v, np.ones((1, 1, 1, 1), "?")], SimpleNamespace(map=map))
+            self.assertEqual({f["token"] for f in limits.faults.values()}, {0, 1})

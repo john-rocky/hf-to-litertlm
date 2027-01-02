@@ -1,7 +1,8 @@
 """How each type of model is read: the plain decoder of reference.py, which every check of a new file relies on, beside the transformers library.
 
 library.json holds what the library computes (5.27.1 with torch 2.16.0, 32 bits, on a CPU) for the small models that this module makes: each type's
-class was loaded from the folder of write_original with the weights of weights(), and read the tokens of TOKENS. The scores of the first tokens of
+class was loaded from the folder of write_original with the weights of weights(), and read the tokens of TOKENS.
+For Muse Glimmer the conditional generation class used the model.* weights under model.language_model.* and the separate lm_head. The scores of the first tokens of
 the vocabulary behind the last one are enough: a gate, a norm, a turned head or a window that is read in another way changes them all.
 
     python -m unittest tests.test_library        or        python tests/test_library.py"""
@@ -22,7 +23,9 @@ from test_original import VOCAB, WIDTH, Folder, shapes, write_original  # noqa: 
 TOKENS = [(7 * i * i + 3 * i + 5) % VOCAB for i in range(24)]  # more than the window of LFM 3 here, and than any convolution
 KNOWN = json.loads((Path(__file__).resolve().parent / "library.json").read_text())
 # dory2, relic and k2_horizon have their own code. MiniCPM5 has an independent NumPy comparison in test_minicpm5_moe. The others have numerical tests of their own.
-ELSEWHERE = {"dory2", "k2_horizon", "nanbeige", "relic", "minicpm5_moe", "lfm2_moe", "qwen3_next", "glm4_moe_lite", "deepseek_v3", "mistral4", "bailing_hybrid", "spark2_5", *CORRECTED}
+ELSEWHERE = {"aion_instruct", "dory2", "k2_horizon", "nanbeige", "relic", "minicpm5_moe", "lfm2_moe", "qwen3_next", "glm4_moe_lite", "deepseek_v2", "deepseek_v3", "mistral4", "bailing_hybrid", "spark2_5", "olmicro", *CORRECTED}
+ELSEWHERE.update({"internlm2", "internlm3"})  # test_internlm
+ELSEWHERE.update({"seed_oss", "ernie4_5_moe", "qwen3_vl_moe_text"})  # test_three_decoders
 
 
 def options(kind):

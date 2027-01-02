@@ -77,6 +77,77 @@ class Opens(unittest.TestCase):
                 self.assertEqual("software driver on the CPU" in line.sentence, software)
                 self.assertEqual(run.call_args.args[0][-2:], ["fast.check_opens", str(self.new)])
 
+    def test_one_token_repeated(self):
+        """A GPU whose numbers ran over opens the file and picks the first token of the vocabulary each time."""
+        def says(chat):
+            return child(stdout=f"OPEN \"an answer\"\nCHAT {json.dumps(chat)}\n", stderr=ADAPTER + "Discrete GPU")
+
+        self.assertEqual([check_opens.repeated(x) for x in ("!!!!!!", "<unk>"*6, " a"*6, "!!!!!", "", None, "Rome")], [True, True, True, False, False, False, False])
+        with self.children(says("!!!!!!"), says("Rome")) as run:
+            line = check_opens.check_opens(None, self.new)
+        self.assertIs(line.passed, False)
+        self.assertIn("'Rome'", line.sentence)
+        self.assertIn("--activation-data-type fp32", line.sentence)
+        self.assertEqual([call.args[0][-1] for call in run.call_args_list], [str(self.new), "cpu"])
+        for what, old, replies, passed in (
+                ("the same on a CPU", None, (says("!!!!!!"),), True), ("no CPU can run the file", None, (child(1),), True),
+                ("the old file too", self.old, (says("Rome"), says("!!!!!!")), True), ("only the new file", self.old, (says("Rome"), says("Rome")), False)):
+            with self.subTest(what), self.children(says("!!!!!!"), *replies):
+                self.assertIs(check_opens.check_opens(old, self.new).passed, passed)
+        with self.children(says("Rome")) as run:
+            self.assertTrue(check_opens.check_opens(None, self.new).passed)
+        run.assert_called_once()
+        with self.children(child(-6, stdout='OPEN "an answer"\nTALK\n')):  # the chat ended the process, after the answer
+            self.assertTrue(check_opens.check_opens(None, self.new).passed)
+
+    def test_empty_reply(self):
+        """The first token of the vocabulary ends a reply of some models, so an overflow leaves nothing to read."""
+        def says(chat, code=0):
+            return child(code, stdout=f"OPEN \"\"\nTALK\nCHAT {json.dumps(chat)}\n", stderr=ADAPTER + "Discrete GPU")
+
+        for what, old, replies, passed in (
+                ("the CPU answers", None, (says(""), says("Rome")), False), ("nor does the CPU", None, (says(""), says("")), True),
+                ("the old file too", self.old, (says(""), says("Rome"), says("")), True), ("the chat could not be asked", None, (says(None),), True),
+                ("a stop after that", None, (says(None, -6),), None)):
+            with self.subTest(what), self.children(*replies) as run:
+                self.assertIs(check_opens.check_opens(old, self.new).passed, passed)
+                self.assertEqual(run.call_count, len(replies))
+
+    def test_words_of_the_chat(self):
+        engine = mock.MagicMock()
+        engine.create_session.return_value.__enter__.return_value.run_decode.return_value.texts = ["Paris"]
+        talk = engine.create_conversation.return_value.__enter__.return_value
+        lm = mock.MagicMock()
+        lm.Engine.return_value.__enter__.return_value = engine
+        for reply, chat in (({"content": [{"type": "text", "text": "Rome"}]}, "Rome"), ({"content": []}, ""),
+                            ({"content": [], "channels": {"thought": "Well"}}, "Well"), (RuntimeError("no template"), None)):
+            talk.send_message.side_effect = [reply]
+            with self.subTest(chat=chat), mock.patch.dict(sys.modules, litert_lm=lm), redirect_stdout(io.StringIO()) as out:
+                check_opens._main("x.litertlm")
+            self.assertEqual(out.getvalue().splitlines(), ['OPEN "Paris"', "TALK", "CHAT " + json.dumps(chat)])
+
+    def test_slow_chat(self):
+        """The time limit ends the chat, but the answer before it stands."""
+        for said, passed in ((b'OPEN "an answer"\nTALK\n', True), (b'OPEN "an answer"\nTALK\nCHAT "Rome"\n', None), (b"", None), (None, None)):
+            slow = child()
+            slow.communicate.side_effect = subprocess.TimeoutExpired([], 300, output=said, stderr=(ADAPTER + "Discrete GPU").encode())
+            with self.subTest(said=said), self.children(slow):
+                line = check_opens.check_opens(None, self.new)
+                self.assertIs(line.passed, passed)
+                self.assertEqual(line.details["adapter"]["name"], "Test adapter")
+                self.assertEqual("time limit" in line.sentence, not passed)
+
+    def test_repeated_verdict(self):
+        """The GPU took every operator, so there is none to report."""
+        def says(chat):
+            return child(stdout=f"OPEN \"an answer\"\nTALK\nCHAT {json.dumps(chat)}\n", stderr=ADAPTER + "Discrete GPU")
+
+        with self.children(says("!!!!!!"), says("Rome"), says("Rome")):
+            code, text = self.cli("test", self.old, self.new, "--json", "--threads", 2)
+        self.assertEqual(code, 1, text)
+        verdict = json.loads(text)["verdict"]
+        self.assertTrue(verdict.endswith(check_opens.NOT_IN_16_BITS), verdict)
+
     def test_passed_verdict(self):
         with self.children(taken("CPU / Software")):
             code, text = self.cli("test", self.old, self.new, "--json", "--threads", 2)

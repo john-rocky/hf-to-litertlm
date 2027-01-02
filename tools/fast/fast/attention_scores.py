@@ -55,7 +55,11 @@ def warning(c, matrices, sections):
         return x.reshape(len(hidden), c.kv_heads, -1, c.head_dim)
 
     tokens = np.concatenate([numbers_of(matrices["embed"], special[name], 1) for name in names])
+    if c.learned_positions:
+        tokens += numbers_of(matrices["position"], 0, 1).reshape(-1, c.hidden)[0]
     hidden = norm(tokens * c.embed_scale, rows("in_norm"), c.norm_eps, c.norm_groups, c.mean_by_sum, c.centered_norms)
+    if c.layer_norm_bias:
+        hidden += rows("in_norm_bias")
     scale = c.unrotated_q_scale if 0 in c.unrotated and c.unrotated_q_scale else c.q_scale
     score = (project("q") * np.float32(scale) * project("k")).sum(-1).min((1, 2))
     at = int(score.argmin())

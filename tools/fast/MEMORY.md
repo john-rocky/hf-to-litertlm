@@ -26,7 +26,7 @@ The room for prompt and answer is usually fixed in the file. With `--context ope
 uv run fast.py file OLD.litertlm NEW.litertlm --context open
 ```
 
-The app can ask for any multiple of four, from the length of the shortest prompt graph (16 in files from `model`, if you do not name others) up to the room of OLD. The command prints both numbers. OLD needs room for a multiple of 256 tokens. For `model`, `--context open:8192` sets the most that an app can ask for, give or take a few tokens.
+The app can ask for any multiple of four, from the length of the shortest prompt graph (128 in files that `model` writes now, if you do not name others) up to the room of OLD. The command prints both numbers. OLD needs room for a multiple of 256 tokens. For `model`, `--context open:8192` sets the most that an app can ask for, give or take a few tokens.
 
 ## Large models on a phone: `--prompt-lengths 256`
 

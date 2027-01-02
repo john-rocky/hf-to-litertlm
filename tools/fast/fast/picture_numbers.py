@@ -10,7 +10,7 @@ HALF = "picture_numbers.half"
 ACCUM = "picture_numbers.half_accum"
 LIMIT = 65504 / 4
 BINARY = dict(ADD=np.add, SUB=np.subtract, MUL=np.multiply, DIV=np.divide, MAXIMUM=np.maximum,
-              FLOOR_MOD=np.remainder, EQUAL=np.equal, LOGICAL_AND=np.logical_and)
+              FLOOR_MOD=np.remainder, FLOOR_DIV=np.floor_divide, LESS=np.less, EQUAL=np.equal, LOGICAL_AND=np.logical_and)
 UNARY = dict(COS=np.cos, SIN=np.sin, SIGN=np.sign, ABS=np.abs, RSQRT=lambda x: 1 / np.sqrt(x),
              RELU=lambda x: np.maximum(x, 0), LOGISTIC=lambda x: 1 / (1 + np.exp(-x)))
 
@@ -146,6 +146,13 @@ class Replay:
             return x.max(tuple(rest[0]), keepdims=True)
         if kind == "CAST":
             return x.astype("f4")
+        if kind == "SELECT_V2":
+            return np.where(x, *rest)
+        if kind == "GATHER":
+            indices, axis = rest[0], op.option(0)
+            if indices.size and (indices.min() < 0 or indices.max() >= x.shape[axis]):
+                raise Refused(f"Check the indices of GATHER on axis {axis} in the picture encoder.")
+            return np.take(x, indices, axis=axis)
         if kind == "ONE_HOT":
             count, yes, no = rest
             return np.where(x[..., None] == np.arange(count), yes, no)

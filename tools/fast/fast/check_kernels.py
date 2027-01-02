@@ -29,6 +29,7 @@ def compare_kernels(programs, threads):
     random, largest, seen, names = np.random.default_rng(0), 0.0, set(), set()
     for program in programs:
         made = {int(i): op for op in program.sub.operators for i in op.outputs}
+        is_value = {i: n.startswith("kv_cache_v_") for n, i in program.outputs.items() if n.startswith(("kv_cache_k_", "kv_cache_v_"))}
         try:
             name = "the cache"
             _compare_slots(program, made, threads)
@@ -38,6 +39,9 @@ def compare_kernels(programs, threads):
                 if op.builtinOptions2 is None:
                     continue
                 names.add(name)
+                if name == PRODUCT and len(op.inputs) == 3 and op.inputs[1] in is_value:
+                    if attributes(op).get("is_src") != is_value[op.inputs[1]]:
+                        raise Disagree("is_src disagrees with the cache output")
                 if (key := _key(program, op)) in seen:
                     continue
                 seen.add(key)
@@ -89,6 +93,10 @@ def _difference(program, made, op, random, threads):
         if int8_cache != int8_values:
             raise Refused("An 8-bit cache must store both keys and values in 8 bits.")
     compute = definition(name, told, len(inputs), int8_cache)
+    sage = "kv_cache_c_pool" in getattr(program, "inputs", {})
+    if sage and name == "odml.short_conv_step":
+        from .short_conv import attributes as settings, kernel
+        compute = lambda a, *args: kernel(settings(told), *args)
     if "cache_size" in told:  # the runtime replaces this number when it opens the file, and so does the program
         told["cache_size"] = program.resized([told["cache_size"]])[0]
     cache = made.get(inputs[1]) if name in (PRODUCT, ATTENTION) else None
@@ -110,7 +118,8 @@ def _difference(program, made, op, random, threads):
                 or [program.constant(program.sub, i) is not None for i in inputs] != [j in (2, 3, 4) for j in range(len(inputs))]):
             raise Disagree("the block needs 32-bit numbers and constant rates, biases and gains")
         if len(inputs) == 7:
-            values[inputs[6]].flat[:] = np.arange(program.count) < (program.count + 1) // 2
+            rows = values[inputs[0]].shape[1] if sage else program.count
+            values[inputs[6]].flat[:] = np.arange(rows) < (rows + 1) // 2
     if name == "odml.short_conv_step":
         if program.constant(program.sub, inputs[2]) is None or any(values[i].dtype != np.float32 for i in inputs[:3]):
             raise Disagree("the filter must be constant and the numbers must be 32-bit floats")
@@ -118,7 +127,11 @@ def _difference(program, made, op, random, threads):
             raise Disagree("the Mamba bias must be constant")
         if len(inputs) == 4 + ("channels_last" in told):
             # behind fewer real tokens than the state holds, its last rows have to stay
-            ways = [{inputs[-1]: np.full_like(values[inputs[-1]], real)} for real in sorted({1, min(3, program.count), max(1, program.count // 2), program.count})]
+            rows = values[inputs[0]].shape[1] if sage else program.count
+            counts = {1, min(3, rows), max(1, rows // 2), rows}
+            if sage:
+                counts.add(0)
+            ways = [{inputs[-1]: np.full_like(values[inputs[-1]], real)} for real in sorted(counts)]
     if name == WRITE:
         if int8_cache:
             # Stay off exact half steps. Some CPU kernels break ties away from zero.
@@ -135,7 +148,11 @@ def _difference(program, made, op, random, threads):
     gaps = []
     for way in ways:
         expected = compute(told | place, *((values | way)[i] for i in inputs))
+        if name == ATTENTION and program.count == 1 and len(program.sub.tensors[op.outputs[0]].shape) == 3:
+            expected = [expected[0].reshape(1, 1, -1)]
         out = _run(program, [op], [int(i) for i in op.outputs], values | way, threads)
+        if len(out) != len(expected):
+            return np.inf
         gaps += [(0. if np.array_equal(x, y) else np.inf) if x.dtype == np.int8 else _gap(y, x) if x.shape == y.shape else np.inf for x, y in zip(out, expected)]
     return max(gaps)
 
@@ -176,12 +193,23 @@ def _compare_slots(program, made, threads):
 
     wanted = sorted({int(op.inputs[n]) for op, name in operators for n in fields(op, name)})
     room = program.slots - program.count
-    trials = [(start, program.count) for start in sorted({0, min(1, room), room // 2, room})]
+    starts = {0, min(1, room), room // 2, room}
+    window = 0
+    if "per_layer_embeddings" in program.inputs and any(name == ATTENTION for _, name in operators):
+        widths = {program.sub.tensors[i].shape[-1] for n, i in program.inputs.items() if n.startswith("kv_cache_k_")}
+        limits = {int(x.view("<i4").item()) for op in program.sub.operators if program.graph.name(op) == "SUB"
+                  and (x := program.constant(program.sub, op.inputs[1])) is not None and x.size == 4}
+        if len(widths) != 2 or len(limits) != 1 or min(limits) <= 0:
+            raise Disagree("the two widths need a single sliding window")
+        window, narrow = limits.pop(), min(widths)
+        starts.update(n for n in (window - 1, window) if n <= room)
+    trials = [(start, program.count) for start in sorted(starts)]
     if program.count > 1:
         trials.extend([(0, 1), (room // 2, program.count // 2), (room, program.count - 1)])
     for start, real in trials if wanted else ():
         told = _computed(program, made, wanted, start, threads, filled=real)
         _, *places = _expected(program, start)
+        checked = set()
         for op, name in operators:
             given = [told[int(op.inputs[n])] for n in fields(op, name)]
             slots = given[fields(op, name).index({WRITE: 2, PRODUCT: 2, ATTENTION: 4}[name])].reshape(-1)
@@ -198,6 +226,23 @@ def _compare_slots(program, made, threads):
                 continue
             if name == WRITE and any(x.tolist() != y.tolist() for x, y in zip(given[1:], places)):
                 raise Disagree(f"{name} is told to write to {given[1].tolist()} and {given[2].tolist()}, and the tokens begin at {start}")
+            if name == ATTENTION and window:
+                sliding = program.sub.tensors[op.inputs[1]].shape[-1] == narrow
+                if sliding and attributes(op).get("is_causal"):
+                    raise Disagree("the causal kernel ignores the sliding window")
+                key = op.inputs[3], sliding
+                if key in checked:
+                    continue
+                checked.add(key)
+                mask = given[0] if given[0].dtype == bool else given[0] > -1
+                keys = np.arange(program.slots)
+                query = start + np.arange(program.count)[:, None]
+                rows = keys <= query
+                if sliding:
+                    rows &= keys > query - window
+                rows[real:] = False
+                if not np.array_equal(mask, np.broadcast_to(rows, mask.shape)):
+                    raise Disagree("the mask does not show the right keys for this head width")
             if name == ATTENTION and attributes(op).get("is_causal"):
                 mask = given[0] if given[0].dtype == bool else given[0] > -1
                 rows = np.arange(program.slots) <= start + np.arange(mask.shape[2])[:, None]
@@ -213,6 +258,9 @@ def _numbers(rows):
 
 def _compare_counts(program, made, threads):
     """The count comes from the mask, also when a real token has the same number as the padding."""
+    if "kv_cache_c_pool" in program.inputs:
+        from .sage_reference import check_counts
+        return check_counts(program, made, threads)
     counts = {int(op.inputs[-1]) for op in program.sub.operators if program.graph.name(op) == "odml.short_conv_step" and len(op.inputs) == 4 + ("channels_last" in attributes(op))}
     masks = {int(op.inputs[6]) for op in program.sub.operators if program.graph.name(op) == "odml.gated_delta_block" and len(op.inputs) == 7}
     if program.count > 1 and counts and any(n.startswith("kv_cache_mr_") for n in program.inputs):

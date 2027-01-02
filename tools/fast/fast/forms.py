@@ -51,6 +51,7 @@ PLACES = {"decode": ("decode",), "prompt": ("prompt",), "both": ("decode", "prom
 WRITABLE = ("default", "switch")
 PATHS, UNITS, MARKS = ("webgpu", "metal", "opencl", "cpu"), ("tok/s", "ms"), ("read", "calculated", "measured")
 ON_A_CPU = "attention.two_products"  # in every graph, see choose
+ALIBI_LIMIT = "Omit the activation form because ALiBi needs 32-bit activations."
 NORM = "norm.one_operator"  # an edit of an existing graph
 NOISE = 0.03  # two timings of one file can lie this far apart; a gain or a loss counts only beyond it
 OLDEST_RUNTIME = "0.20.0"  # 0.19 opens a new file as well when the embedding comes from outside, but not one whose graph takes the token itself
@@ -372,6 +373,8 @@ def asked_for(name, entries, config, bits, paths, runtime):
     found = sorted((e for e in found if place in ("", *PLACES[e["where"]])), key=lambda e: fits(e, config, bits, paths, runtime))
     if not found:
         raise LedgerError(f"{bare} is not a form of the {place}")
+    if bare == "logits.softcap" and (not getattr(config, "layer_width", 0) or config.cap not in (0., 30.)):
+        raise LedgerError("Use logits.softcap with per-layer embeddings and no other soft cap.")
     if bare.startswith("flint_") and not getattr(config, "sinks", False):
         raise LedgerError(f"Use {bare} only with learned attention sinks.")
     if bare == "flint_router.unit" and not (config.mixture and config.mixture.total == 1):
@@ -499,6 +502,8 @@ def not_timed(taken, defaults, path, models):
 def precision_limit(config, switches):
     """The same constraints apply to a new graph and to a rewrite."""
     parts = {name.rpartition(":")[2].partition(".")[0] for name in switches}
+    if "activations" in parts and getattr(config, "alibi", ""):
+        return ALIBI_LIMIT
     if "activations" in parts and getattr(config, "sinks", False):
         return "The Flint router needs 32-bit activations."
     if parts & {"activations", "products"}:
@@ -553,6 +558,8 @@ def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None
                 defaults[decode] = dict(id="attention.by_layer", where="decode", layers=layers, why=why, evidence=[])
     if path == "cpu":
         defaults |= asked_for(ON_A_CPU, entries, config, bits, paths, runtime)
+    if getattr(config, "layer_width", 0) and path != "cpu":
+        defaults |= asked_for("attention.one_operator", entries, config, bits, paths, runtime)
     if getattr(config, "latent", None):
         absent.add("projection")
         # The two projections have different inputs and the rotation acts on their tails.
@@ -560,7 +567,9 @@ def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None
         for place in PLACES["both"]:
             defaults.pop((place, "projection"), None)
     sinks = getattr(config, "sinks", False)
-    if sinks:
+    dash = getattr(config, "dash", False)
+    alibi = getattr(config, "alibi", "")
+    if sinks or dash or alibi:
         defaults |= asked_for("attention.two_products", entries, config, bits, paths, runtime)
     if getattr(config, "query_rank", 0) and path != "cpu":
         from .bailing import PLAIN, usual
@@ -580,6 +589,10 @@ def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None
         raise Unavailable(
             f"no form of {part} is the default for the {place} on {', '.join(paths)} with {runtime}: name one of {', '.join(names)}"
         )
+    if alibi and any(e["id"] != "attention.two_products" for (_, part), e in taken.items() if part == "attention"):
+        raise LedgerError("Use attention.two_products for ALiBi because GPU attention takes no per-head bias.")
+    if dash and any(e["id"] != "attention.two_products" for (_, part), e in taken.items() if part == "attention"):
+        raise LedgerError("DASH adds a block bias before softmax and needs attention.two_products.")
     if sinks and any(e["id"] != "attention.two_products" for (_, part), e in taken.items() if part == "attention"):
         raise LedgerError("Learned attention sinks require attention.two_products.")
     if any(("decode", x) in taken for x in ("products", "kimi_products")) and any(part == "activations" for _, part in taken):
@@ -588,7 +601,8 @@ def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None
         taken = {key: e for key, e in taken.items() if key[1] != "gate"}
     if exact_lengths:
         taken.pop(("prompt", "prompt"), None)
-    apart = config.activation != "silu"
+    ungated = getattr(config, "ungated", False)
+    apart = ungated or config.activation not in ("silu", "gelu_tanh")
     width = next((n for n in (config.ffn, getattr(config, "shared_width", 0)) if n % 4), None)
     if width and any(name.rpartition(":")[2] == "feed_forward.joined" for name in switches):
         raise LedgerError(f"feed_forward.joined needs a width divisible by 4. This model has width {width}. Omit that form to keep the matrices separate.")
@@ -600,14 +614,19 @@ def choose(config, kind, bits, path=None, runtime=None, switches=(), ledger=None
         return list({(id(new), id(old)): (new, old) for new, old in found}.values())
 
     reasons = [f"{e['id']}: {e['why']}{timing_of(e, bits, paths, models)}" for e, _ in once((e, e) for e in taken.values())
-               if not (sinks and e["id"] == "attention.two_products")]
+               if not ((sinks or alibi) and e["id"] == "attention.two_products")]
+    if alibi:
+        reasons.append("ALiBi needs attention.two_products because the GPU attention operator takes no per-head bias.")
+        reasons.append("ALiBi requests 32-bit activations to preserve differences between attention scores.")
     if sinks:
         reasons.append("attention.two_products lets each head add a learned score before softmax. This use has no GPU timing.")
     if path == "cpu" and {parts.get("attention") for parts in form.values()} == {"two_products"}:
         reasons.append(f"{ON_A_CPU} for a CPU: one joined attention operator anywhere in a file moves the whole decoder to another CPU library. README.md has times of both with Qwen3-0.6B")
     for new, old in once((e, defaults[key]) for key, e in taken.items() if key in defaults and defaults[key]["id"] != e["id"]):
         reasons.append(f"asked for: {new['id']} instead of {old['id']}{timing_of(old, bits, paths, models)}")
-    if apart:
+    if ungated:
+        reasons.append("feed_forward: one projection into GELU and one back, without a gate")
+    elif apart:
         reasons.append("feed_forward: from two matrices and with ordinary operators, because no GPU has an operator of its own for a gate with this activation")
     elif width:
         for parts in form.values():

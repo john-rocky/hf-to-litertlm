@@ -19,12 +19,13 @@ def ids(data, kind):
 
 
 def tokens(folder, old, section):
-    path = folder / "tokenizer.json"
-    if not path.is_file():
-        return {"status": "missing"}
+    from .byte_bpe import tokenizer_file
+
     try:
-        # Keep the vocabulary and the added tokens, including number zero.
-        other = json.loads(path.read_bytes())
+        with tokenizer_file(folder) as path:
+            if not path.is_file():
+                return {"status": "missing"}
+            other = json.loads(path.read_bytes())
         theirs, by_id = metadata.token_table(other, 2**31)
         ours = ids(old.container.data(section), section.kind)
         if not theirs or not ours:

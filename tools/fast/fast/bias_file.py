@@ -9,6 +9,7 @@ from .expert_bias import FORM
 from .inplace import find_decoder
 from .plans import CopySections, test_written
 from .report import model_type, tool, versions
+from .stop_list import StopList
 from .weight_map import by_content, opened, whole_map
 
 
@@ -58,6 +59,9 @@ class BiasPlan(CopySections):
         self.patches = bias_proof.translations(model, target)
         replacements = {s: Pieces(container.source, s, self.patches) for s in container.sections
                         if any(s.begin <= at < s.end for at, _ in self.patches)}
+        self.stops = StopList(container)
+        if self.stops.section:
+            replacements[self.stops.section] = self.stops.packed
         super().__init__(container, replacements)
 
     def report(self):
@@ -65,7 +69,7 @@ class BiasPlan(CopySections):
         return dict(tool=tool(), versions=versions(), taken=False, changed=changed, asked_for=[FORM],
                     model_type=model_type(self.container), graph_plan="in_place", rewrite="in_place" if changed else "none",
                     why_not=None if changed else "No expert ranking bias needs centring.",
-                    needs=dict(output_bytes=self.output_bytes()), warnings=[])
+                    needs=dict(output_bytes=self.output_bytes()), warnings=[]) | (self.stops.report() if changed else {})
 
     def words(self, report, why=False):
         yield "experts   Centre each ranking bias and keep the original operators and mixing weights."

@@ -24,9 +24,9 @@ uv run --with torch fast.py tune g9.litertlm g9-tuned.litertlm --original ai9sta
 
 First the original writes: texts of its own, answers to requests in 18 languages, and short calculations. The sample talks supply the rest, or your own pairs with `--text FILE`. Then 300 steps for each group of layers move the 4-bit numbers, one factor for every row, and the norms. In an expert, only the factors of the rows learn. About one piece in eight is held back. The new file is written only if it came closer to the original on those.
 
-After a stop, repeat the same command, and keep the `.tune` files beside the output until the checks finish. `--no-test` leaves out the checks that take long for a large model.
+After a stop, repeat the same command, and keep `NEW.tune` and `NEW.tune.json` beside the output until the checks finish. If `tune` cannot tell that it wrote the saved text in `NEW.tune.json`, it leaves the file alone. Use another output name to start again. `--no-test` leaves out the checks that take long for a large model.
 
-`tune` refuses some files: among others those written with `--kv-cache int8`, those of Dory 2.0, those of models whose experts have two matrices instead of three, such as Nemotron-H, and those with an 8-bit matrix in a layer. Write the last kind again with [`--long-outputs 4`](EXPERTS.md#matrices-that-keep-8-bits). That does not help where `model` printed `Kept 8 bits for gate and up`.
+`tune` takes 4-bit files with [8-bit matrices](EXPERTS.md#matrices-that-keep-8-bits) in their layers and leaves the codes and scales of those matrices unchanged. It refuses Olmicro, files written with `--kv-cache int8`, those of Dory 2.0 and those of models whose experts have two matrices instead of three, such as Nemotron-H.
 
 What it gave with [G9v3-3B](https://huggingface.co/ai9stars/G9v3-3B), in 1,000 short calculations (LiteRT-LM 0.21.0, NVIDIA RTX PRO 6000):
 

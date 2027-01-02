@@ -269,7 +269,7 @@ class Counting(unittest.TestCase):
         self.assertEqual(right.verdict(old, new)["word"], "BELOW")
 
     def test_no_complete_answer_on_either_side(self):
-        for name in (*questions.DEFAULTS, "facts", "names"):
+        for name in (*questions.SHORT, "facts", "names"):
             n = questions.SIZES[name]
             old, new = sample(name, n), sample(name, n)
             for text, cut in (("1", True), ("  ", False), ("<think>42", False)):
@@ -365,6 +365,23 @@ class Counting(unittest.TestCase):
             new_rows[allowed][kind] = True
             self.assertEqual(right.verdict(old, new)["word"], "BELOW")
 
+    def test_copy_limit_in_guide(self):
+        guide = (HERE.parent / "SMALLER.md").read_text(encoding="utf-8")
+        self.assertRegex(guide, r"first file .*limit.*more than 5%.*cop.*cut replies")
+
+    def test_a_thought_at_the_limit_says_nothing_about_a_copy(self):
+        for before, after, rights, want in ((2, 20, 57, "BELOW"), (3, 20, 57, "CLEAR"), (20, 54, 57, "CLEAR"), (20, 54, 50, "BELOW")):
+            with self.subTest(before=before, after=after, rights=rights):
+                old, new = sample("copies", 57), sample("copies", 57)
+                for cut, (_, rows) in ((before, old), (after, new)):
+                    for n, row in enumerate(rows):
+                        row.update(cut=n < cut, tokens=160 if n < cut else 34, limit=160)
+                for row in new[1][rights:]:
+                    row["right"] = False
+                found = right.verdict(old, new)
+                self.assertEqual(found["word"], want)
+                self.assertEqual(any("is not judged" in note for note in found["look_at"]), before > 2)
+
     def test_differences_make_a_pair_void(self):
         old = sample("sums", 12)
         for key in right.WAYS:
@@ -429,7 +446,7 @@ class Counting(unittest.TestCase):
             "new       new.litertlm",
             "regraded  0 reference and 0 new replies had different grades",
             "look at   Check the template (--template FILE), dates and formatting because the models read different text for 1 question, first at sums-1 (20 and 21 tokens).",
-            "not asked only, copies, problems",
+            "not asked only, copies, problems, long",
             "asked     only the first 1 of sums",
             right.BROKEN_WORDS,
             "p tests paired signs, two-sided. Both wordings together use one sign per calculation. Cut and broken have separate tests. The kinds are descriptive.",
@@ -441,7 +458,7 @@ class Counting(unittest.TestCase):
             "          began with a number 1 and 1, of these right 1 and 1",
             "Ask both models with --sets sums,only without --first. Compare matching full pairs from the first thousand.",
             "answers   NEW unknown device, OLD unknown device. 1 compared, 1 identical, 1 right in both",
-            "skipped   remaining questions (--first), question sets x3 (not requested)",
+            "skipped   remaining questions (--first), question sets x4 (not requested)",
             "OPEN",
         ])
 
@@ -476,7 +493,7 @@ class Counting(unittest.TestCase):
             r"          only new, sums-2, expected 115, reference: 0\nwrong, new: 115",
             "          only new, only-1, expected 42, reference: 1, new: 42",
         ])
-        self.assertEqual(report["not_asked"], ["copies", "problems"])
+        self.assertEqual(report["not_asked"], ["copies", "problems", "long"])
         self.assertEqual(report["asked_first"], {"sums": 101, "only": 101})
         self.assertEqual((report["prompt_differences"], report["prompt_token_differences"]), (0, 1))
         self.assertEqual(report["both"]["questions"], 202)

@@ -68,6 +68,16 @@ MODEL = {
     "tables": (PLAIN, True),
     "given_rotation": (PLAIN, True),
     "vectors_between": (WIDE, (0,)),
+    "o_bias": (PLAIN, True),
+    "mlp_bias": (PLAIN, True),
+    "head_bias": (PLAIN, True),
+    "layer_norm_bias": (replace(PLAIN, centered_norms=True), True),
+    "ungated": (replace(PLAIN, mlp_bias=True), True),
+    "parallel_mlp": (PLAIN, True),
+    "learned_positions": (replace(PLAIN, unrotated=tuple(range(PLAIN.layers))), PLAIN.cache),
+    "table_norm": (replace(PLAIN, layer_norm_bias=True, centered_norms=True), True),
+    "alibi": (replace(PLAIN, unrotated=(0, 1)), "bloom"),
+    "inverse_layer_scale": (PLAIN, True),
 }
 # How it is written, or what a GPU is told about it: some form shows it, and the numbers of the reference may stay as they are.
 WRITING = {
@@ -116,7 +126,7 @@ class Fields(unittest.TestCase):
         # activation_note tells a GPU how to compute. Without experts no operator depends on it. Compressed attention has one KV head:
         # test_latent_logits covers its applicable forms. test_places proves the graphs that are told where a picture's tokens stand:
         # their prompts take more numbers than `numbers` makes.
-        self.assertEqual({f.name for f in fields(Config)}, {*MODEL, *WRITING, "activation_note", "latent", "places"})
+        self.assertEqual({f.name for f in fields(Config)}, {*MODEL, *WRITING, "activation_note", "latent", "places", "consecutive_places"})
 
     def test_the_graph_changes(self):
         for name, (config, value) in (MODEL | WRITING).items():

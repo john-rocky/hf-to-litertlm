@@ -1,6 +1,9 @@
 """The command `read`: how likely a .litertlm file finds pieces of text, token by token.
 
     uv run fast.py read FILE PIECES READING
+    uv run fast.py read REPLIES
+
+With one file of saved replies, show the counts for each set, including repeats in long replies.
 
 PIECES is a file of the command `pieces`, or a JSON list of your own: [{"id": "1", "kind": "poem", "given": "Tyger Tyger, ", "rest": "burning bright"}].
 The first part of a piece is given, and the released runtime (with --plain and --original the decoder of this tool) says for every token of the rest the
@@ -413,12 +416,33 @@ def add_read_command(parsers):
     add_threads(p, "reading on a CPU")
     p.set_defaults(run=_run)
 
+    # Optional file names would stop argparse at the first option between them.
+    saved = argparse.ArgumentParser(prog=p.prog, add_help=False)
+    saved.add_argument("file", nargs="?")
+    add_threads(saved)
+    saved.set_defaults(run=_run, out=None)
+    full = p.parse_known_args
+
+    def parse(words, namespace=None):
+        one, more = saved.parse_known_args(words, namespace)
+        return (one, more) if one.file is not None and not more else full(words, namespace)
+
+    p.parse_known_args = parse
+
 
 def _run(a):
     from .new_file import need_runtime, whole_or_none
     from .next_steps import quoted
     from .pieces import load
 
+    if a.out is None:
+        from . import asking, right
+
+        header, rows = right.load(a.file, allow_stop=True)
+        asking.show([name for name in header["sets"] if any(r["set"] == name for r in rows)], rows, {})
+        if stop := header["stop"]:
+            print("stopped   after {stopped} of {of} questions. {why}".format(**stop))
+        return 0
     plain = a.plain or a.author
     if plain and (a.cpu or a.fp32):
         raise Unusable("--plain and --original compute in 32-bit floats on the processor by themselves")

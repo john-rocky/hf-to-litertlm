@@ -151,6 +151,10 @@ def by_matrix(scales, output, c, *, plain=False, overrides=None):
             whole["channels z dt"] = widths[-1] + c.channels + c.mamba_heads, c.hidden
         if widths:
             whole["o"] = c.hidden, math.gcd(*widths)
+    elif getattr(c, "mamba_heads", 0):
+        width = c.mamba_heads * c.mamba_width
+        whole["mamba"] = width + c.channels + c.mamba_heads, c.hidden
+        whole["o"] = c.hidden, math.gcd(width, widths["o"])
     elif c.linear_heads:
         whole["channels z"] = c.channels, c.hidden
         if c.query_rank:
@@ -217,7 +221,7 @@ def scale_bytes(shapes, scales):
     return total
 
 
-def check_size(c, shapes, passes, tied, a):
+def check_size(c, shapes, passes, tied, a, *, automatic=False):
     """Only distinct four-bit matrices. Signatures, repeated layers and a tied table share their scales."""
     if getattr(c, "latent", None):
         from .latent_weights import sources, stored
@@ -229,17 +233,24 @@ def check_size(c, shapes, passes, tied, a):
     matrices = {}
     for name, shape in shapes.items():
         layer, _, role = name.rpartition(".")
-        if len(shape) != 2 or role in (*KEPT, *FINE, "filter", "back") or layer and int(layer) >= c.layers // passes:
+        if len(shape) != 2 or role in (*KEPT, *FINE, "filter", "back", "position") or layer and int(layer) >= c.layers // passes:
             continue
         if name == "embed" and (a.table != 4 or tied) or name == "head" and a.output_bits != 4:
             continue
         matrices[name] = shape
-    size = scale_bytes(matrices, a.scales)
-    limit = 2**31
+    scales = by_matrix(a.scales, a.output_scales, c) if automatic and a.output_scales else a.scales
+    size = scale_bytes(matrices, scales)
+    limit = 2**31 - 2**24  # the operators of the graphs need some room beside the scales
     if size < limit:
         return
     reason = f"The scales alone need {size:,} bytes. The graph cannot exceed 2 GiB."
-    for choice, output in (("128", a.output_scales), ("128", "128"), ("128", "row"), ("row", a.output_scales), ("row", "row")):
+    # Keep the finer output scales as long as the graph has room.
+    choices = [("64", a.output_scales)] if automatic else []
+    choices.append(("128", a.output_scales))
+    if automatic and not a.output_scales:
+        choices.append(("128", "64"))
+    choices.extend([("128", "128"), ("128", "row"), ("row", a.output_scales), ("row", "row")])
+    for choice, output in choices:
         text = "--rounding text " if "row" in (choice, output) else ""
         proposed = matrices
         if text and not tied and getattr(a, "table_for_text", a.table) == 4:
@@ -248,6 +259,14 @@ def check_size(c, shapes, passes, tied, a):
             continue
         if scale_bytes(proposed, by_matrix(choice, output, c)) < limit:
             ends = f" --output-scales {output}" if output != a.output_scales else ""
+            if automatic and not text and (not a.output_scales or not ends):
+                # Expert scales lie outside the graph and can keep their finer blocks.
+                if getattr(c, "mixture", None):
+                    choice = a.scale_value = f"{choice},expert_up:32"
+                    _, a.scale_overrides = scale_options(choice)
+                print(f"scales    Using --scales {choice}{ends} because the default scales exceed the graph limit.", flush=True)
+                a.scales, a.output_scales = choice, output
+                return
             raise Refused(f"{reason} Try {text}--scales {choice}{ends}.")
     raise Refused(f"{reason} Even one scale per row is too many. Choose a smaller model.")
 

@@ -137,7 +137,7 @@ class Pictures(unittest.TestCase):
 
         with TemporaryDirectory() as folder:
             c = replace(checkpoint(Path(folder))[2], cells=856, prepared=True)
-        words = next(s for s in pictures.Pictures.words(SimpleNamespace(config=c, info={}, document=True, form_notes=[])) if "prepare_page" in s)
+        words = next(s for s in pictures.Pictures.words(SimpleNamespace(config=c, info={}, document=True, form_notes=[], context=2048, lengths=None)) if "prepare_page" in s)
         self.assertIn(f"prepare_page(rgb, 856, size={c.size})", words)
 
 

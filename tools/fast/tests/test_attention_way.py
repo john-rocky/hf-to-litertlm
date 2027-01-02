@@ -104,11 +104,32 @@ class Ways(Folder):
         self.assertIn("OLD", result["why_not"])
         self.assertIn(result["why_not"], self.text)
 
+    def test_third_qualifier_gets_a_rematch(self):
+        self.speeds.update(before=[100]*15, one_operator=[117, 118, 120] + [92]*3,
+                           rows=[118, 119, 121] + [91]*3, two_products=[109]*3 + [108]*3)
+        with patch.object(way.options, "return_value", ("original", list(way.WAYS), [])):
+            result = self.same()
+        self.assertEqual(self.calls[-6:], ["before", "two_products"] * 3)
+        self.assertEqual(result["selected"], "two_products")
+        self.assertEqual(result["reply"], 108)
+
     def test_only_one_still_faster(self):
         self.speeds.update(one_operator=[101, 102, 103, 101, 102, 103], rows=[102, 103, 104, 100, 103, 104])
         result = self.same()
         self.assertEqual(result["selected"], "one_operator")
         self.assertEqual(len(result["final"]["two_products"]), 3)
+
+    def test_faster_replies_but_a_slow_final_turn(self):
+        self.speeds.update(one_operator=[101, 102, 103, 110, 110, 110], rows=[102, 103, 104, 105, 105, 105])
+
+        def slower(out, kind, file, *args):
+            result = self.child(out, kind, file, *args)
+            if out.name.startswith("final") and file.stem == "one_operator":
+                result["prompt"] = 10
+            return result
+
+        with patch.object(way, "child", slower):
+            self.assertEqual(self.same()["selected"], "rows")
 
     def test_slow_turn_in_the_final(self):
         """In the last round both read prompts slowly, and the whole turn counts there too."""
@@ -162,6 +183,32 @@ class Ways(Folder):
 
         self.read.side_effect = read
         self.assertEqual(self.same()["selected"], "one_operator")
+
+    def test_mark_in_the_last_word(self):
+        old, new = (self.scores(self.old, [{"id": n, "kind": "test"} for n in ("one", "two")]) for _ in range(2))
+        old["pieces"][0]["reply"] = ["Wh", "y"]
+        row = dict(way="rows", scores={}, lost="?!")
+        new["pieces"][0]["reply"] = ["Why?"]
+        way.compare(old, new, row, 512)
+        for text in ("Why ?", "Why?!", "Who?"):
+            new["pieces"][0]["reply"] = [text]
+            with self.assertRaisesRegex(Unusable, "differs at token"):
+                way.compare(old, new, row, 512)
+
+    def test_stopped_after_the_model_move(self):
+        move = way.exclusive_move
+
+        def stop(src, dst):
+            move(src, dst)
+            if dst == self.new:
+                raise KeyboardInterrupt
+
+        with patch.object(way, "exclusive_move", stop):
+            text = cli(*self.args, "--json", self.out, code=130)
+        report, = self.folder.glob(way.PREFIX + "*/result.json")
+        self.assertIn(str(report), text)
+        self.assertEqual(json.loads(report.read_text())["output"]["sha256"], way.digest_of(self.new))
+        self.assertFalse(self.out.exists())
 
     def test_model_move_fails(self):
         move = way.exclusive_move
@@ -307,7 +354,7 @@ sys.exit(int(sys.argv[-1]))
         comparison = Comparison(File(old), File(new), 1)
         lines = comparison.run()
         self.assertTrue(all(line.passed for line in lines), lines)
-        self.assertTrue(low_scores(comparison).passed)
+        self.assertFalse(low_scores(comparison).passed)
         result = low_scores(comparison, reply=True)
         self.assertFalse(result.passed)
         self.assertIn("hidden", result.sentence)
@@ -323,6 +370,37 @@ sys.exit(int(sys.argv[-1]))
             cli("choose", "--same-weights", old, new, "--json", report, "--threads", 1)
         self.assertIn("hidden", json.loads(report.read_text())["ways"][-1]["reason"])
         self.assertFalse(new.exists())
+
+    def test_an_extra_reply_token_with_a_low_score(self):
+        files = []
+        for name, tokens in (("old", [199]), ("new", [199, 200])):
+            raw, path = (self.folder / f"{name}{end}.litertlm" for end in ("-raw", ""))
+            write_tiny_file(raw, heads=8, cache=64, far=-8000, far_tokens=tokens)
+            cli("file", raw, path, "--form", "decode:attention.rows", "--form", "prompt:attention.two_products", "--no-test")
+            files.append(path)
+        for options in ((), ("attention",)):
+            result = dict(way.run_lines("fast.check", *files, 1, *options))["limits"]
+            self.assertFalse(result.passed, result.sentence)
+            self.assertEqual({(f["layer"], f["token"]) for f in result.details["faults"]}, {(0, 200)})
+            self.assertEqual({(f["layer"], f["token"]) for f in result.details["matching_old_faults"]}, {(0, 199)})
+
+    def test_nonfinite_vocabulary_score(self):
+        import numpy as np
+        from fast.check_file import File
+        from fast.check_logits import Comparison
+        from fast.check_short import low_scores
+        from fast.rewrite import Rewrite
+
+        raw, path = self.folder / "raw.litertlm", self.folder / "model.litertlm"
+        write_tiny_file(raw)
+        Rewrite(raw, ["prompt:attention.one_operator"]).write(path)
+        scores = np.zeros(258)
+        for value in (np.nan, np.inf, -np.inf):
+            scores[220] = value
+            with self.subTest(value=value), patch("fast.check_short.own_scores", return_value=scores):
+                result = low_scores(Comparison(File(path), File(path), 1))
+                self.assertFalse(result.passed)
+                self.assertIn("220", result.sentence)
 
     def probe(self, slots, asked=0, token=97, reject="", eos=False, reply="a"*24):
         class Engine:

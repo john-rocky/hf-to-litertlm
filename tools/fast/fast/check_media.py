@@ -1,5 +1,6 @@
-"""Do both files say the same about one picture and one sound? Each file runs in a process of its own, on a CPU."""
+"""Do both files say the same about one picture or one sound? Each file runs in a process of its own."""
 import json
+import re
 import struct
 import sys
 import tempfile
@@ -26,33 +27,51 @@ def sound(rate=16000):
     return b"RIFF" + struct.pack("<I", 36 + len(wave)) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, rate, 2 * rate, 2, 16) + b"data" + struct.pack("<I", len(wave)) + wave
 
 
-def compare(old, new, threads=4, rounds=()):
-    """A sentence, or Refused. `rounds` names the kinds for which a CPU now computes some products less exactly, so that a reply may change."""
+def cpu_refused(fault):
+    if re.search(r"exit -|signal |crash|segmentation fault", fault, re.I):
+        return False
+    return re.search(r"no CPU .*kernel|(?:unimplemented|unsupported)[: ]+.*\b(?:op|operator|kernel|graph|CPU)s?\b|"
+                     r"CPU (?:backend )?does not support|not supported (?:by|on) (?:the )?CPU|could not find (?:a )?kernel|no (?:registered )?kernel for", fault, re.I)
+
+
+def compare(old, new, threads, moved, *, gpu=False, details=None):
+    """A sentence, or Refused. `moved` maps each moved kind to whether a CPU rounds its products more."""
     from .check_original import in_own_process
     from .check_stopped import NotFinished
-    from .container import Container
     from .errors import Refused
-    from .outside_weights import is_media
+    from .stop_list import returned
 
-    types = " ".join(s.model_type for s in Container(new).sections if is_media(s))
-    kinds = [kind for kind, word in (("image", "vision"), ("audio", "audio")) if word in types]
-    before, fault = in_own_process("fast.check_media", old, threads, *kinds)
-    if fault:
-        raise NotFinished(f"OLD gives no answer on this CPU ({fault}), so no runtime has read the new file. Its numbers are those of OLD. "
-                          "Ask it about one of your own pictures or sounds.", again=False)
-    after, fault = in_own_process("fast.check_media", new, threads, *kinds)
-    if fault:
-        raise Refused(f"OLD runs on this CPU and the new file does not ({fault}).")
+    kinds = [kind for kind in ("image", "audio") if kind in moved]
+    for backend in ("cpu", "gpu") if gpu else ("cpu",):
+        where = "a CPU" if backend == "cpu" else "the GPU backend"
+        before, fault = in_own_process("fast.check_media", old, threads, backend, *kinds)
+        if not fault:
+            after, fault = in_own_process("fast.check_media", new, threads, backend, *kinds)
+        if not fault:
+            break
+        if backend == "cpu" and cpu_refused(fault):
+            if gpu:
+                continue
+            side = "OLD" if before is None else "NEW"
+            raise NotFinished(f"{side} cannot run the picture or sound graph on a CPU ({fault}).", check="media")
+        if before is None:
+            raise NotFinished(f"OLD gives no answer on {where} ({fault}), so no runtime has read the new file. Its numbers are those of OLD. "
+                              "Ask it about one of your own pictures or sounds.", again=False)
+        raise Refused(f"OLD runs on {where} and the new file does not ({fault}).")
     if not len(kinds) == len(before) == len(after):
         raise Refused("A reply is missing.")
-    return " ".join(verdict(kind, a.strip(), b.strip(), kind in rounds) for kind, a, b in zip(kinds, before, after))
+    if details is not None:
+        details["backend"] = backend
+    same = returned(old, new)
+    before = [b if same(a, b) else a for a, b in zip(before, after)]
+    return " ".join(verdict(kind, a.strip(), b.strip(), moved[kind] and backend == "cpu", where) for kind, a, b in zip(kinds, before, after))
 
 
-def verdict(kind, a, b, rounds):
+def verdict(kind, a, b, rounds, where):
     from .errors import Refused
 
     if a == b:
-        return f"On a CPU both files say the same about one {kind}." if a else f"On a CPU both files run with one {kind}, and both say nothing about it."
+        return f"On {where} both files say the same about one {kind}." if a else f"On {where} both files run with one {kind}, and both say nothing about it."
     if not rounds:
         raise Refused(f"The two files do not say the same about one {kind}: {a!r} and {b!r}.")
     if not b:
@@ -60,15 +79,15 @@ def verdict(kind, a, b, rounds):
     return f"About one {kind} OLD says {a!r} on a CPU, and the new file {b!r}. A CPU rounds more in the file that holds these matrices outside. Try some of your own."
 
 
-def main(path, threads, *kinds):
+def main(path, threads, backend, *kinds):
     import litert_lm as lm
 
-    cpu = lm.Backend.CPU(thread_count=int(threads))
-    more = dict(vision_backend=cpu, max_num_images=1) if "image" in kinds else {}
+    device = lm.Backend.GPU() if backend == "gpu" else lm.Backend.CPU(thread_count=int(threads))
+    more = dict(vision_backend=device, max_num_images=1) if "image" in kinds else {}
     if "audio" in kinds:
-        more["audio_backend"] = cpu
+        more["audio_backend"] = device
     replies = []
-    with tempfile.TemporaryDirectory(prefix="fast-media-") as folder, lm.Engine(path, backend=cpu, cache_dir=":nocache", **more) as engine:
+    with tempfile.TemporaryDirectory(prefix="fast-media-") as folder, lm.Engine(path, backend=device, cache_dir=":nocache", **more) as engine:
         for kind in kinds:
             file = Path(folder) / ("a.png" if kind == "image" else "a.wav")
             file.write_bytes(picture() if kind == "image" else sound())

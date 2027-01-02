@@ -12,7 +12,7 @@ from .embedder import EMBEDDER
 from .errors import Refused, Unusable
 from .find_model import find_model
 from .old_graph import Model
-from .origin import named_model
+from .origin import graph_words, named_model
 from .plans import CopySections, test_written
 from .read_hf import read_json
 from .report import test_space, tool, versions
@@ -160,10 +160,11 @@ def check_settings(source, system, rows):
         settings = read_json(source.folder, "config.json")
     except Unusable:
         raise Unusable("The model needs a readable config.json, so give --original a complete folder or repository.") from None
-    if not isinstance(settings, dict) or not isinstance(settings.get("text_config", settings), dict):
+    key = "llm_config" if isinstance(settings, dict) and settings.get("model_type") == "internvl_chat" else "text_config"
+    if not isinstance(settings, dict) or not isinstance(settings.get(key, settings), dict):
         raise Unusable("The model settings are invalid, so check config.json in the source of --original.")
     check_source(system, source, settings)
-    vocab = settings.get("text_config", settings).get("vocab_size")
+    vocab = settings.get(key, settings).get("vocab_size")
     if type(vocab) is not int or vocab != rows:
         raise Refused(f"The model gives a vocabulary size of {vocab} and OLD's token table has {rows} rows, so {RETRY}.")
 
@@ -264,8 +265,9 @@ class TextOriginal(CopySections):
         with reading_the_source():
             after = metadata.Tokenizer(folder, rows).section()
         changed = tokenizer_changes(before, after, rows)  # before the runtime reads this tokenizer
+        one_question = "--one-question" in graph_words(container.system).split()
         with reading_the_source(ANOTHER if template else SOURCE):
-            self.sections, self.notes, self.chat = metadata.describe(folder, self.config, template, self.kind, past=past)
+            self.sections, self.notes, self.chat = metadata.describe(folder, self.config, template, self.kind, past=past, one_question=one_question)
         check_media(self.chat, old)
         try:
             self.sentence, _ = check_chat(self, folder, template, self.kind)
@@ -282,6 +284,9 @@ class TextOriginal(CopySections):
             self.notes.insert(0, OWN)
         data = renewed(old, self.sections[0][2], self.kind, pack.oldest_runtime(container))
         new = metadata.LlmMetadata.FromString(data)
+        if after != self.sections[2][2]:
+            after = self.sections[2][2]
+            changed = tokenizer_changes(before, after, rows)
         self.runtime = new.min_runtime_version
         self.changes = [*differences(old, new), *changed]
         if "stop tokens" in self.changes:

@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from .optional_torch import no_grad, torch
 
 from .errors import Unusable
+from .tune_round import made
 
 LEAST = 100  # a shorter schedule is over before its warm-up has done anything
 
@@ -46,6 +47,7 @@ class Save:
                       norms={n: p.detach() for n, p in student.free().items()}, moments=student.moments, banks={n: b.scales for n, b in student.banks.items()})
         with tempfile.NamedTemporaryFile(dir=self.path.parent, prefix=self.path.name, delete=False) as f:
             try:
+                made(f.name, self.path, position=[state["group"], state["step"]])
                 torch.save(record, f)
                 f.flush()
                 os.fsync(f.fileno())

@@ -1,6 +1,6 @@
 """Answer all pieces of a text with one pass over a layer's experts. Round each expert by the tokens that chose it and by a sample of the whole text."""
 import tempfile
-from collections import deque
+from collections import Counter, deque
 from copy import copy
 from functools import partial
 from pathlib import Path
@@ -243,14 +243,16 @@ def relative_error(w, codes, scales):
     return float(np.sqrt(np.einsum("ij,ij->", delta, delta, dtype="f8") / norm))
 
 
-def pack(w, inputs, name, block, dual=False, errors=None):
+def pack(w, inputs, name, block, dual=False, errors=None, taken=None):
     from .by_inputs import round_rows
 
     if inputs is None:
+        if taken is not None:
+            taken.append(0)
         scale = block_scales(w, block, "error", LEAST_COMMON_SCALE if dual else LEAST_BLOCK_SCALE, half=True)
         packed = signed_codes(w, scale, 4, block)
     else:
-        codes, scale = round_rows(w, inputs)
+        codes, scale = round_rows(w, inputs, taken)
         packed = (codes[:, 0::2] & 15) | (codes[:, 1::2] << 4)
     if not np.isfinite(scale).all() or scale.max() > (LARGEST_COMMON_SCALE if dual else LARGEST_BLOCK_SCALE):
         raise Refused(f"{name} holds values too large for 16 bit scales. Use --bits 8.")
@@ -281,12 +283,12 @@ def round_expert(job, measure=False):
     weights, tokens, shares, path, common_path, shared, activation, block = job
     gate, up = map(read, weights[:2])
     inputs, behind = inputs_for(path, common_path, shared, activation, block, gate, up, tokens, shares)
-    errors = [] if measure else None
-    first = pack(gate, inputs, weights[0].name, block, errors=errors)
-    second = pack(up, inputs, weights[1].name, block, errors=errors)
+    taken, errors = [], [] if measure else None
+    first = pack(gate, inputs, weights[0].name, block, errors=errors, taken=taken)
+    second = pack(up, inputs, weights[1].name, block, errors=errors, taken=taken)
     del inputs, gate, up
-    last = pack(read(weights[2]), factor(behind, block), weights[2].name, block, errors=errors)
-    return (first, second, last), errors
+    last = pack(read(weights[2]), factor(behind, block), weights[2].name, block, errors=errors, taken=taken)
+    return (first, second, last), errors, taken
 
 
 def round_up(job, measure=False):
@@ -295,8 +297,8 @@ def round_up(job, measure=False):
     inputs, behind = inputs_for(path, common_path, shared, "relu2", block, None, w, tokens, shares)
     behind.tofile(sums)
     del behind
-    errors = [] if measure else None
-    return SQUARE.split(*pack(w, inputs, weight.name, block, True, errors)), errors
+    taken, errors = [], [] if measure else None
+    return SQUARE.split(*pack(w, inputs, weight.name, block, True, errors, taken)), errors, taken
 
 
 def round_down(job, measure=False):
@@ -305,8 +307,8 @@ def round_down(job, measure=False):
     behind = np.memmap(sums, "f4", "r", shape=(width, width))
     inputs = factor(behind, block)
     del behind
-    errors = [] if measure else None
-    return pack(read(weight), inputs, weight.name, block, errors=errors), errors
+    taken, errors = [], [] if measure else None
+    return pack(read(weight), inputs, weight.name, block, errors=errors, taken=taken), errors, taken
 
 
 def arrays_for(file, bank, name, pieces, block, mixture, dual=False):
@@ -336,7 +338,7 @@ def busiest_first(layer, bank):
     return sorted(bank.order, key=lambda e: -len(layer.selected[e][0]))
 
 
-def without_gate(layer, path, shared, block, pool, threads, file, pieces, errors, tell):
+def without_gate(layer, path, shared, block, pool, threads, file, pieces, taken, errors, tell):
     """Finish up before reading down. Only the sums for down have to wait between the two passes."""
     saved = {}
     # Send the locations through the pool. Each worker reads its own weights and sums.
@@ -354,8 +356,10 @@ def without_gate(layer, path, shared, block, pool, threads, file, pieces, errors
                     yield job
 
             worker = partial(work, measure=errors is not None)
-            for done, (e, (result, loss)) in enumerate(zip(order, in_turn(pool, worker, jobs(), 2 * threads), strict=True), 1):
+            for done, (e, (result, loss, counts)) in enumerate(zip(order, in_turn(pool, worker, jobs(), 2 * threads), strict=True), 1):
                 tell(f"{'up' if front else 'down'}, {done} of {len(bank.order)} done")
+                if counts[0]:
+                    taken[f"{name} expert {e}"] = counts[0]
                 if loss:
                     errors.append((loss[0], e, "up" if front else "down"))
                 for data, part in zip(arrays.values(), result, strict=True):
@@ -366,7 +370,7 @@ def without_gate(layer, path, shared, block, pool, threads, file, pieces, errors
     return saved
 
 
-def rounded(layer, total, block, pool, threads, file, pieces=None, tell=lambda place: None, finer=None, coarse=None):
+def rounded(layer, total, block, pool, threads, file, pieces=None, tell=lambda place: None, finer=None, coarse=None, taken=None):
     """Interleave the workers' results as they come, a bounded number at a time. Save both tables before starting another layer. `tell` hears how far the work is.
     Keep the text and its sums until the layer has its final scales. A retry with `finer` scales overwrites the first tables in place."""
     path = layer.path.with_name(layer.path.name + ".common")
@@ -389,19 +393,20 @@ def rounded(layer, total, block, pool, threads, file, pieces=None, tell=lambda p
                 shared.root.tofile(root)
                 shared.root = root
         errors = [] if finer is not None else None
-        saved = work(layer, path, shared, size, pool, threads, file, dense, errors, tell)
+        changed = Counter()
+        saved = work(layer, path, shared, size, pool, threads, file, dense, changed, errors, tell)
         if shared is not None:
             shared.root.unlink()
-        return saved, errors or []
+        return saved, errors or [], changed
 
-    saved, errors = attempt(block)
+    saved, errors, changed = attempt(block)
     error, expert, part = max(errors, default=(0., None, None))
     if error > LIMIT and not finer:
         print(f"warning   layer {layer.number + 1} expert {expert} has relative {part} error {error:.3f} but no finer block divides both widths.", flush=True)
     elif error > LIMIT:
         file.seek(start)
         block = finer
-        saved, errors = attempt(block)
+        saved, errors, changed = attempt(block)
         after, other, table = max(errors)
         if coarse is not None:
             # Count an expert once, by its worst matrix after the retry.
@@ -414,13 +419,15 @@ def rounded(layer, total, block, pool, threads, file, pieces=None, tell=lambda p
         warning = f", and expert {other} still has {table} error {after:.3f}" if after > LIMIT else ""
         print(f"experts   layer {layer.number + 1} takes one scale for {block} weights because expert {expert} has relative {part} error {error:.3f} with one scale a row{warning}",
               flush=True)
+    if taken is not None:
+        taken.update(changed)
     layer.block = block
     path.unlink()
     layer.path.unlink()
     return saved
 
 
-def with_gate(layer, path, shared, block, pool, threads, file, pieces, errors, tell):
+def with_gate(layer, path, shared, block, pool, threads, file, pieces, taken, errors, tell):
     arrays = []
     for name, bank in zip(layer.names, layer.banks, strict=True):
         pair = arrays_for(file, bank, name, pieces, block, layer.mixture)
@@ -428,8 +435,11 @@ def with_gate(layer, path, shared, block, pool, threads, file, pieces, errors, t
     order = busiest_first(layer, layer.banks[0])
     jobs = (([b.weights[e] for b in layer.banks], *layer.selected[e], layer.path, path, shared, layer.activation, block) for e in order)
     worker = partial(round_expert, measure=errors is not None)
-    for done, (e, (result, loss)) in enumerate(zip(order, in_turn(pool, worker, jobs, 2 * threads), strict=True), 1):
+    for done, (e, (result, loss, counts)) in enumerate(zip(order, in_turn(pool, worker, jobs, 2 * threads), strict=True), 1):
         tell(f"{done} of {len(order)} done")
+        for name, count in zip(layer.names, counts, strict=True):
+            if count:
+                taken[f"{name} expert {e}"] = count
         if loss:
             errors.extend((value, e, part) for value, part in zip(loss, PARTS, strict=True))
         for (codes, scales), (q, s) in zip(arrays, result, strict=True):

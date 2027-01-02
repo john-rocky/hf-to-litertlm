@@ -88,8 +88,8 @@ class Media:
 
     # The chat
 
-    def front(self):
-        """The lines that turn the parts of a message into text, as FRONT does it, with the marks in their places."""
+    def front(self, lines=FRONT):
+        """The lines that turn the parts of a message into text, as FRONT does it, with the marks in their places. `lines` may hold more of them than FRONT."""
         branches, counters, switches = "", "", ""
         for kind, part in self.kinds.items():
             text = [json.dumps(x, ensure_ascii=False) for x in part["text"].replace("{mark}", part["mark"]).split("{number}")]
@@ -99,7 +99,7 @@ class Media:
             counters += f", {kind}=0"
             if part.get("switch"):
                 switches += f"{{%- set {part['switch']} = plain.{kind} > 0 -%}}\n"
-        lines = {
+        changed = {
             "namespace(messages=[])": f"namespace(messages=[]{counters})",
             "namespace(text='', emitted=false)": "namespace(text='', emitted=false, parts=0)",
             "            {%- if part is string -%}\n                {%- set words.text = words.text + part -%}\n"
@@ -111,12 +111,11 @@ class Media:
                 f"                {{%- set words.text = words.text + ({json.dumps(self.between)} if words.parts else '') + here.text -%}}\n"
                 "                {%- set words.parts = words.parts + 1 -%}\n            {%- endif -%}\n        {%- endfor -%}\n",
         }
-        text = FRONT
-        for old, new in lines.items():
-            if text.count(old) != 1:
+        for old, new in changed.items():
+            if lines.count(old) != 1:
                 raise AssertionError("the lines in front of a template have changed")
-            text = text.replace(old, new)
-        return text + switches
+            lines = lines.replace(old, new)
+        return lines + switches
 
     def talks(self):
         """{what: messages with parts as an application hands them over}"""
@@ -199,7 +198,7 @@ class Media:
             return dict.fromkeys(self.graphs)
         found = {name: outside_weights.apart(outside_weights.open_file(path)) for name, path in self.graphs.items()}
         for name, part in found.items():
-            half = outside_weights.in_16_bits(getattr(self, "constraints", {}).get(name, {}))
+            half = outside_weights.in_16_bits(name, getattr(self, "constraints", {}).get(name, {}))
             if part and half and where:
                 raise Refused("Leave out --picture-weights outside. With 16-bit numbers, a GPU then read a page wrongly in our test.")
             if part and not where and (outside_weights.stays(name, part) or half):

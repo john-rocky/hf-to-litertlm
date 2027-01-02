@@ -409,6 +409,41 @@ class Renew(DraftCase):
             self.reject("alone", args=(*self.options, *more), code=2)
         self.reject("Remove --keep-table", args=(*self.options, "--keep-table"), code=2)
 
+    def test_internvl_vocabulary(self):
+        source = text_original.find_model(str(self.small), text_only=True)
+        settings = dict(model_type="internvl_chat", llm_config=dict(vocab_size=92553))
+        (self.small / "config.json").write_text(json.dumps(settings))
+        text_original.check_settings(source, {}, 92553)
+        with self.assertRaisesRegex(Refused, "92553"):
+            text_original.check_settings(source, {}, 92552)
+
+    def test_keep_one_question(self):
+        from fast.chat_template import AGAIN, ONE_QUESTION, USER, TemplateError, parts, render
+
+        old = copy(self.old, self.work / "guard.litertlm", system={"graph_made_with": "model --one-question"})
+        self.write_text(old, "--no-test")
+        with self.assertRaisesRegex(TemplateError, ONE_QUESTION):
+            render(about(Container(self.new)).jinja_prompt_template, parts([USER, AGAIN]))
+
+    def test_keep_ocr_markup(self):
+        from fast import ocr
+        from fast.check_template import small_model
+        from tests.ocr_model import checkpoint
+
+        folder = self.work / "ocr"
+        folder.mkdir()
+        settings, _, _ = checkpoint(folder)
+        rows = settings["language_config"]["vocab_size"]
+        update(folder, "config.json", lambda d: d.update(vocab_size=rows, architectures=[ocr.QUERY_CLASS]))
+        with small_model(folder, small_config(rows, 512), None) as old:
+            plan = text_original.TextOriginal(Container(old), str(folder))
+            section = next(s for s in plan.container.sections if s.kind == TOKENS)
+            section_data = bytes(plan.container.data(section))
+            self.assertEqual(plan.replacements[section], section_data)
+            words = line_ends.unpack(section_data)[0]["added_tokens"]
+            self.assertEqual([w["content"] for w in words if not w["special"]], ocr.MARKS)
+            self.assertNotIn("tokenizer", plan.changes)
+
     def test_vocabulary_size_is_the_table_size(self):
         update(self.small, "config.json", lambda doc: doc.update(vocab_size=VOCAB + 1))
         self.reject("128 rows")
@@ -461,7 +496,7 @@ class Renew(DraftCase):
                 self.assertEqual(download.call_args.kwargs["revision"], revision)
                 self.assertEqual(set(download.call_args.kwargs["allow_patterns"]), {
                     "config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json",
-                    "added_tokens.json", "special_tokens_map.json", "chat_template.jinja",
+                    "added_tokens.json", "special_tokens_map.json", "chat_template.jinja", "chat_template.json",
                 })
 
     def test_draft_parent_and_local_snapshot(self):

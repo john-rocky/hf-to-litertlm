@@ -88,7 +88,8 @@ class Commands(unittest.TestCase):
         self.refused("read", self.old, self.pieces, None, "--plain")
 
     def test_ask_before_loading_the_checkpoint(self):
-        self.refused("ask", self.source, None, "--sets", "sums", "--first", 1)
+        self.refused("ask", self.source, self.folder / "new.jsonl", "--sets", "sums", "--first", 1)
+        self.assertFalse((self.folder / "new.jsonl").exists())
         with patch.object(plain_replies.read_hf, "read_model") as load:
             with self.assertRaisesRegex(Refused, "dory2"):
                 plain_replies.Plain(str(self.source))

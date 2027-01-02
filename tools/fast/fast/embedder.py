@@ -101,7 +101,7 @@ def equal(a, b, *, sample=False):
     return all(bytes(a.codes(*p)) == bytes(b.codes(*p)) for p in parts)
 
 
-def prove_table(call, table, padding=0):
+def prove_table(call, table, padding=0, scale=1.):
     """Check that sampled tokens give their own table rows with any picture columns set to zero."""
     from .accounted import check_rounding, token_indices
     from .flow import Flow
@@ -124,7 +124,7 @@ def prove_table(call, table, padding=0):
 
     def check(ids):
         vectors = run(graph, [ids], lambda t: stand_in if t.place and t.place[0] == table.at else None)[0]
-        want = stand_in.take(ids.reshape(-1))
+        want = stand_in.take(ids.reshape(-1)) * scale
         if padding:
             if vectors.shape != (*ids.shape, table.shape[1] + padding) or vectors[..., -padding:].any():
                 raise Refused("The token table must give zeros in the picture columns of a word.")

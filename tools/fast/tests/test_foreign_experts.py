@@ -63,9 +63,9 @@ class Foreign(Folder):
                 path = self.folder / (change + ".litertlm")
                 with patch.object(moe_layer, "choose", router(change)):
                     write(self.folder, c, {path.name: []})
-                with self.assertRaisesRegex(Unusable, "router.*layer 1"):
+                with self.assertRaisesRegex(Unusable, "router.*layer 0"):
                     reading.of_the_file(path)
-                with self.assertRaisesRegex(Refused, "router.*layer 1"):
+                with self.assertRaisesRegex(Refused, "router.*layer 0"):
                     Products(File(path), SimpleNamespace(config=c, weights={}))
 
     def test_flat_scores(self):

@@ -2,7 +2,7 @@
 import numpy as np
 from .optional_torch import torch
 
-from . import expert_inputs as rule
+from . import expert_inputs as rule, row_limits
 from .quantize import LEAST_BLOCK_SCALE, LEAST_COMMON_SCALE
 from .reference import ACTIVATIONS
 from .squared_relu import SQUARE
@@ -68,18 +68,22 @@ def rounded(experts, common, block, pieces, saved, rows, together, near, tell):
                 inputs = Inputs(torch.stack([h[i] for i in known]), block, rule.DOUBT, half=True, minimum=floor)
                 # Matrices that read the same inputs lie below each other.
                 w = torch.cat([matrices[i][known] for i in indices], 1)
-                parts = [packed(part, inputs, experts.names[indices[0]]) for part in w.split(rows, 1)]
+                parts = [packed(part, inputs, experts.names[indices[0]], run=True) for part in w.split(rows, 1)]
                 found = dict(zip(known, zip(*(np.concatenate(items, 1) for items in zip(*parts)))))
-                del inputs, w
+                del w
             for n, i in enumerate(indices):
                 size = matrices[i].shape[1]
                 for at, e in enumerate(here):
                     if at in found:
                         result = tuple(values[n*size:(n+1)*size] for values in found[at])
+                        if count := row_limits.protect(matrices[i][at].cpu().numpy(), *result, inputs):
+                            saved.taken[f"{experts.names[i]} expert {e}"] = count
                     else:
                         result = rule.pack(matrices[i][at].cpu().numpy(), None, experts.names[i], block, dual)
                     for array, values in zip(arrays[i].values(), SQUARE.split(*result) if dual else result, strict=True):
                         array.put(e, values)
+            if known:
+                del inputs
         del matrices, sums, h
         tell(f"rounding experts of layer {experts.layer+1}, {here[-1]+1} of {m.experts}")
     for data in arrays:

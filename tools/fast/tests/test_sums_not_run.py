@@ -14,7 +14,7 @@ class Skipped(Folder):
         for limit in (32, check_texts.LONGEST):
             with self.subTest(limit=limit):
                 cut = [([1] * (limit + 1), 1, 2)] * 240  # each question in two wordings
-                original = SimpleNamespace(config=SimpleNamespace(cache=limit))
+                original = SimpleNamespace(config=SimpleNamespace(cache=limit, learned_positions=0))
                 file = SimpleNamespace(sections=[], only_on_a_gpu=False, path="new", decoder=SimpleNamespace(slots=lambda: limit))
                 with patch("fast.check_original.in_own_process", return_value=(cut, None)), patch.object(check_texts, "chances") as read:
                     result = dict(check_texts.readings("new", original, SimpleNamespace(file=file), 1, False, True))["sums"]

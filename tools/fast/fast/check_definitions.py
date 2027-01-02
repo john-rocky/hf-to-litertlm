@@ -28,13 +28,17 @@ def rope(a, x, positions):
     return [np.concatenate([left * cos - right * sin, right * cos + left * sin], -1)]
 
 
-def qkv_norm_rope(a, x, positions, q_gain, k_gain):
+def qkv_norm_rope(a, x, positions, q_gain, k_gain=None):
     """The joined row cut into q, k and v; a norm and a gain on q and k, then the rotation."""
-    if a.get("has_v_norm"):
-        raise Refused("odml.qkv_norm_rope with a norm on v: this test does not know what a GPU makes of it.")
+    if (k_gain is None) != (a["num_kv_heads"] == 0) or k_gain is None and a.get("has_v_norm"):
+        raise Disagree("the gain inputs disagree with the key and value heads")
     heads, kv_heads, width = a["num_heads"], a["num_kv_heads"], a["head_dim"]
     rows = x.reshape(-1, heads + 2 * kv_heads, width).transpose(1, 0, 2)[None]
     q, k, v = np.split(rows, [heads, heads + kv_heads], axis=1)
+    if k_gain is None:
+        return rope(a, _unit(q, a["epsilon"]) * q_gain, positions)
+    if a.get("has_v_norm"):
+        v = _unit(v, a["epsilon"])
     q, k = (rope(a, _unit(y, a["epsilon"]) * gain, positions)[0] for y, gain in ((q, q_gain), (k, k_gain)))
     return [q, k, v]
 
@@ -157,7 +161,7 @@ DEFINITIONS = {
     "odml.gated_delta_block": (gated_delta_block, (6, 7), ("eps", "norm_eps", "mode")),
     "odml.rms_norm": (rms_norm, 2, ("epsilon",)),
     "odml.rope": (rope, 2, TURN),
-    "odml.qkv_norm_rope": (qkv_norm_rope, 4, (*TURN, "num_heads", "num_kv_heads", "head_dim", "epsilon", "has_v_norm")),
+    "odml.qkv_norm_rope": (qkv_norm_rope, (3, 4), (*TURN, "num_heads", "num_kv_heads", "head_dim", "epsilon", "has_v_norm")),
     "odml.swiglu": (swiglu, 1, ("gate_size",)),
     "odml.sdpa_transposed": (sdpa_transposed, 5, ("is_causal", "from_cache_update", "k_ts_idx", "v_ts_idx")),
     "odml.runtime_bmm": (runtime_bmm, 3, ("is_src", "is_global", "rhs_cache_update")),

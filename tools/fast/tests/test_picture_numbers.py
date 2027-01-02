@@ -34,6 +34,18 @@ class Numbers(Folder):
         rows = check_qwen_eye.verify(c, weights, [path], 1)
         self.assertLess(max(r["unexplained"] for r in rows), 1e-5)
 
+    def test_gather_bounds(self):
+        from unittest.mock import Mock, patch
+
+        op = Mock(kind="GATHER", option=lambda field: 1)
+        x = np.arange(6).reshape(2, 3)
+        gather = lambda indices: Replay().apply("lookup", op, x, np.array(indices))
+        np.testing.assert_array_equal(gather([2, 0]), x[:, [2, 0]])
+        with patch.object(np, "take", side_effect=AssertionError):
+            for bad in (-1, 3):
+                with self.subTest(index=bad), self.assertRaisesRegex(Refused, "GATHER"):
+                    gather([0, bad])
+
     def test_replay(self):
         from ai_edge_litert.interpreter import Interpreter
 

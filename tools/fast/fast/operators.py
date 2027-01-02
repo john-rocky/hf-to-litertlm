@@ -74,13 +74,14 @@ def layer_norm(g, x, gain, epsilon, epsilon_shape=()):
     return g.multiply(g.multiply(y, root), gain)
 
 
-def rms_norm(g, x, gain, c):
+def rms_norm(g, x, gain, c, *, epsilon=None):
+    epsilon = c.norm_eps if epsilon is None else epsilon
     one_token = len(g.shapes[x]) <= 3 and g.shapes[x][1] == 1
 
     def body(b, x, gain):
-        return [b.multiply(unit(b, x, c.norm_eps, one_token, c.mean_by_sum), gain)]
+        return [b.multiply(unit(b, x, epsilon, one_token, c.mean_by_sum), gain)]
 
-    return g.composite("odml.rms_norm", [x, gain], [g.shapes[x]], {"epsilon": single(c.norm_eps)}, body)[0]
+    return g.composite("odml.rms_norm", [x, gain], [g.shapes[x]], {"epsilon": single(epsilon)}, body)[0]
 
 
 # Rotary positions
@@ -152,7 +153,7 @@ def cut(g, row, c, with_q=True):
     return parts
 
 
-def qkv_norm_rope(g, row, positions, c, q_scale, rotated, gains):
+def qkv_norm_rope(g, row, positions, c, q_scale, rotated, gains, *, query_only=False):
     """Cuts the joined row into q, k and v with their heads first, puts a norm with a gain on q and k, and turns them.
 
     A model without norms on q and k: the norm lets the numbers pass, and the scale of q sits in its gain.
@@ -160,6 +161,8 @@ def qkv_norm_rope(g, row, positions, c, q_scale, rotated, gains):
     A model with such norms behind the rotation: a rotation keeps the mean square, so the operator may divide first. The gains are
     ones here, and the caller multiplies by the real ones: they differ between the two halves of a turned pair."""
     t, h, j, d = g.shapes[row][1], c.heads, c.kv_heads, c.head_dim
+    if query_only:
+        j = 0
     if c.qk_norm == "none":
         gains = np.float32(PASS) * np.float32([q_scale, 1])
         if c.passing_norm:  # the body multiplies by them too, and the old file holds them in 16 bits
@@ -168,9 +171,12 @@ def qkv_norm_rope(g, row, positions, c, q_scale, rotated, gains):
     elif c.qk_norm == "after":
         gains = [g.constant(np.ones(d), [d], shared=False) for _ in range(2)]
     epsilon = PASS * PASS if c.qk_norm == "none" else single(c.norm_eps)
-    attributes = {**timescales(c, rotated), "num_heads": h, "num_kv_heads": j, "head_dim": d, "epsilon": epsilon, "has_v_norm": False}
+    attributes = {**timescales(c, rotated), "num_heads": h, "num_kv_heads": j, "head_dim": d, "epsilon": epsilon, "has_v_norm": bool(c.layer_width and j)}
 
     def body(b, row, positions, *gains):
+        if query_only:
+            q = rms_norm(b, heads_first(b, row, d), gains[0], c)
+            return [turn(b, q, positions, c)]
         q, k, v = cut(b, row, c)
         pair = []
         for x, gain in zip((q, k), gains):
@@ -183,11 +189,15 @@ def qkv_norm_rope(g, row, positions, c, q_scale, rotated, gains):
         if c.qk_norm == "after":
             pair = [unit(b, x, c.norm_eps, by_sum=c.mean_by_sum) for x in pair]
         v = heads_first(b, v, d)
+        if c.layer_width:
+            v = unit(b, v, c.norm_eps)
         if c.qk_norm == "none" and not c.passing_norm and q_scale != 1:
             pair[0] = b.multiply(pair[0], b.number(q_scale))
         return [*pair, v]
 
     shapes = [[1, h, t, d], [1, j, t, d], [1, j, t, d]]
+    if query_only:
+        shapes = shapes[:1]
     return g.composite("odml.qkv_norm_rope", [row, positions, *gains], shapes, attributes, body)
 
 
@@ -281,7 +291,7 @@ def mask_heads(g, mask, heads, group=1):
     return g.op(OP.NOT_EQUAL, [every, g.number(0)], g.shapes[every], BOOL)
 
 
-def sdpa(g, q, k, v, mask, live, causal):
+def sdpa(g, q, k, v, mask, live, causal, *, flat=False):
     """softmax(q k^T, masked) v with q [1, H, T, D] and the two caches; q is scaled already.
 
     The query heads that share a key head may also come as the rows of one head, [1, J, H / J * T, D]. Each key head then needs its own
@@ -297,10 +307,13 @@ def sdpa(g, q, k, v, mask, live, causal):
         else:
             mask = mask_rows(b, mask, group)
         scores = b.softmax(b.select(mask, b.product(q, k), b.number(HIDDEN)))
-        return [b.reshape(b.product(scores, v), s)]
+        return [b.reshape(b.product(scores, v), shape)]
 
     attributes = {"from_cache_update": True, "is_causal": causal, "k_ts_idx": 2, "v_ts_idx": 3}
-    return g.composite("odml.sdpa_transposed", [q, k, v, mask, live], [g.shapes[q]], attributes, body)[0]
+    shape = g.shapes[q]
+    if flat:
+        shape = [1, 1, shape[1] * shape[3]]
+    return g.composite("odml.sdpa_transposed", [q, k, v, mask, live], [shape], attributes, body)[0]
 
 
 def runtime_bmm(g, a, cache, live, values):
@@ -315,8 +328,8 @@ def runtime_bmm(g, a, cache, live, values):
 
 def activated(g, gate, kind):
     """gate * sigmoid(gate), or the GELU with the error function. `odml.swiglu` knows SiLU and the GELU with tanh, and takes SiLU for any other."""
-    if kind == "gelu":
-        return g.each(OP.GELU, gate, filled(tfl.GeluOptionsT(), approximate=False))
+    if kind in ("gelu", "gelu_tanh"):
+        return g.each(OP.GELU, gate, filled(tfl.GeluOptionsT(), approximate=kind == "gelu_tanh"))
     return g.multiply(gate, g.each(OP.LOGISTIC, gate))
 
 

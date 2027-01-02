@@ -5,17 +5,19 @@ import random
 from itertools import islice
 
 from .errors import Unusable
+from .long_questions import LONG
 from .pieces import fetch
 from .recall import BATCH, CHATS, NAMES, PER_FRAME, chats
 
-DEFAULTS = "sums", "only", "copies", "problems"
+SHORT = "sums", "only", "copies", "problems"
+DEFAULTS = *SHORT, "long"
 EXTRA = "sums2", "only2"
 SETS = *DEFAULTS, *EXTRA, *CHATS
 ARITHMETIC = "sums", "only", *EXTRA
 KINDS = "two digits", "three digits", "differences", "products"
 FIRST_PER_KIND, NEXT_PER_KIND = 100, 150
 FIRST_BATCH = FIRST_PER_KIND * len(KINDS)
-SIZES = dict.fromkeys(ARITHMETIC, (FIRST_PER_KIND + NEXT_PER_KIND) * len(KINDS)) | {"copies": 57, "problems": 300}
+SIZES = dict.fromkeys(ARITHMETIC, (FIRST_PER_KIND + NEXT_PER_KIND) * len(KINDS)) | {"copies": 57, "problems": 300, "long": len(LONG)}
 SIZES.update(dict.fromkeys(NAMES, BATCH * PER_FRAME), facts=240)
 SOURCE = (
     "openai/grade-school-math", "3101c7d5072418e28b9008a6636bde82a006892c", "grade_school_math/data/test.jsonl",
@@ -117,6 +119,8 @@ def questions(names, first=None, *, copies=None):
                      for i, (text, answer) in enumerate(_calculations(name), 1))
         elif name in CHATS:
             found = (chat | {"set": name, "question": chat["messages"][0], "answer": chat["answers"][0]} for chat in chats(name).values())
+        elif name == "long":
+            found = (question(name, i, text, "") for i, text in enumerate(LONG, 1))
         elif name == "problems":
             found = _problems(first)
         elif name == "copies" and copies is not None:
@@ -206,6 +210,8 @@ def answers(name, first):
     count = min(first or SIZES[name], SIZES[name])
     if name in CHATS:
         return [chat["answers"][0] for chat in islice(chats(name).values(), count)]
+    if name == "long":
+        return [""] * count
     if name == "problems":
         return PROBLEM_ANSWERS[:count]
     if name == "copies":

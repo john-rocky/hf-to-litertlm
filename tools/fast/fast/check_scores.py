@@ -8,7 +8,8 @@ from .check_stopped import NotFinished
 class Scores:
     """Save inputs at the last projection. All texts can then share one read of each row."""
 
-    def __init__(self, targets=None, span=None):
+    def __init__(self, targets=None, span=None, *, suppress_eos=False):
+        self.suppress_eos = suppress_eos
         self.targets = None if targets is None else np.asarray(targets, dtype=int)
         self.span = span
 
@@ -22,7 +23,7 @@ class Scores:
             self.actual = np.full(len(self.x), np.nan, "f4")
         return 0.
 
-    def add(self, first, w, scale, size, products=None, bias=None):
+    def add(self, first, w, scale, size, products=None, bias=None, cap=0.):
         with np.errstate(over="ignore", invalid="ignore"):
             for start in range(0, len(self.x), size):
                 part = slice(start, start + size)
@@ -34,6 +35,10 @@ class Scores:
                     values += bias
                 values *= scale
                 self.valid[part] &= np.isfinite(values).all(1)
+                if cap:
+                    values = cap * np.tanh(values / cap)
+                if self.suppress_eos and first <= 1 < first + len(w):
+                    values[:, 1-first] = -np.inf
                 high = self.high[part]
                 peak = values.max(1)
                 if self.targets is None:
@@ -57,7 +62,7 @@ class Scores:
             return np.where(self.valid, self.actual.astype("f8") - self.high - np.log(self.total), np.nan)
 
 
-def score(readers, read, vocab, scale, pool=None, products=None, bias=None):
+def score(readers, read, vocab, scale, pool=None, products=None, bias=None, cap=0.):
     """read(start, count) returns exactly those rows of the output matrix."""
     tile = tiles.current.get()
     step = tile.rows(readers[0].x.shape[-1])
@@ -70,7 +75,7 @@ def score(readers, read, vocab, scale, pool=None, products=None, bias=None):
 
         def one(reader):
             # Products judges the whole agreement passage (at most 217 rows) against one noise floor.
-            reader.add(first, w, scale, 256 if products else tile.tokens, products, b)
+            reader.add(first, w, scale, 256 if products else tile.tokens, products, b, cap)
 
         if pool is None or len(readers) == 1:
             for reader in readers:

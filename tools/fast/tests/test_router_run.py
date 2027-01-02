@@ -51,7 +51,7 @@ class Router(Folder):
                 author = SimpleNamespace(config=config(), weights={})
                 write(self.folder, author.config, {path.name: ["experts.by_rank"] if change == "fixed" else []})
         signature = "decode" if tokens == 1 else f"prefill_{tokens}"
-        reason = rf"router.*layer 1.*{signature}.*(shares|numbers).*expert [0-9]+"
+        reason = rf"router.*layer 0.*{signature}.*(shares|numbers).*expert [0-9]+"
         with self.subTest("tables"), self.assertRaisesRegex(Refused, reason):
             tables_by_layer(File(path).decoder, "decode", rebuild=True, mixture=author.config.mixture)
         with self.subTest("products"), self.assertRaisesRegex(Refused, reason):

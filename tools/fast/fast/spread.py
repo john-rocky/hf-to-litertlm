@@ -152,6 +152,8 @@ def fits(config):
         return "each pass has its own gains, so one turn of the hidden state cannot fit them all"
     if config.norms_behind or config.extra_norms:
         return "it has a norm behind its attention and its feed-forward part, whose gain has no matrix behind it that could take it up"
+    if config.o_bias or config.mlp_bias:
+        return "the output biases would need to turn with the hidden state"
     if config.centered_norms:
         return "its norms take the mean of the hidden state away, which a rotation does not keep"
     if config.vectors_between or config.expert_layers or config.mamba_heads and not config.blocks or config.side_by_side:

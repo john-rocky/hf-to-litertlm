@@ -1,0 +1,930 @@
+{
+ "models": {
+  "granite-4.0-h-1b": {
+   "config": {
+    "architectures": [
+     "GraniteMoeHybridForCausalLM"
+    ],
+    "attention_bias": false,
+    "attention_dropout": 0.0,
+    "attention_multiplier": 0.0078125,
+    "bos_token_id": 100257,
+    "embedding_multiplier": 12,
+    "eos_token_id": 100257,
+    "hidden_act": "silu",
+    "hidden_size": 1536,
+    "init_method": "mup",
+    "initializer_range": 0.1,
+    "intermediate_size": 4096,
+    "layer_types": [
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "attention",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "attention",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "attention",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "attention",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba"
+    ],
+    "logits_scaling": 6,
+    "mamba_chunk_size": 256,
+    "mamba_conv_bias": true,
+    "mamba_d_conv": 4,
+    "mamba_d_head": 64,
+    "mamba_d_state": 128,
+    "mamba_expand": 2,
+    "mamba_n_groups": 1,
+    "mamba_n_heads": 48,
+    "mamba_proj_bias": false,
+    "max_position_embeddings": 131072,
+    "model_type": "granitemoehybrid",
+    "normalization_function": "rmsnorm",
+    "num_attention_heads": 12,
+    "num_experts_per_tok": 0,
+    "num_hidden_layers": 40,
+    "num_key_value_heads": 4,
+    "num_local_experts": 0,
+    "output_router_logits": false,
+    "pad_token_id": 100256,
+    "position_embedding_type": "nope",
+    "residual_multiplier": 0.22,
+    "rms_norm_eps": 1e-05,
+    "rope_scaling": null,
+    "rope_theta": 10000,
+    "router_aux_loss_coef": 0.01,
+    "shared_intermediate_size": 4096,
+    "tie_word_embeddings": true,
+    "torch_dtype": "bfloat16",
+    "transformers_version": "4.56.0",
+    "use_cache": true,
+    "vocab_size": 100352
+   },
+   "dtype": "BF16",
+   "shapes": {
+    "ends": {
+     "model.embed_tokens.weight": [
+      100352,
+      1536
+     ],
+     "model.norm.weight": [
+      1536
+     ]
+    },
+    "mamba": {
+     "input_layernorm.weight": [
+      1536
+     ],
+     "mamba.A_log": [
+      48
+     ],
+     "mamba.D": [
+      48
+     ],
+     "mamba.conv1d.bias": [
+      3328
+     ],
+     "mamba.conv1d.weight": [
+      3328,
+      1,
+      4
+     ],
+     "mamba.dt_bias": [
+      48
+     ],
+     "mamba.in_proj.weight": [
+      6448,
+      1536
+     ],
+     "mamba.norm.weight": [
+      3072
+     ],
+     "mamba.out_proj.weight": [
+      1536,
+      3072
+     ],
+     "post_attention_layernorm.weight": [
+      1536
+     ],
+     "shared_mlp.input_linear.weight": [
+      8192,
+      1536
+     ],
+     "shared_mlp.output_linear.weight": [
+      1536,
+      4096
+     ]
+    },
+    "attention": {
+     "input_layernorm.weight": [
+      1536
+     ],
+     "post_attention_layernorm.weight": [
+      1536
+     ],
+     "self_attn.k_proj.weight": [
+      512,
+      1536
+     ],
+     "self_attn.o_proj.weight": [
+      1536,
+      1536
+     ],
+     "self_attn.q_proj.weight": [
+      1536,
+      1536
+     ],
+     "self_attn.v_proj.weight": [
+      512,
+      1536
+     ],
+     "shared_mlp.input_linear.weight": [
+      8192,
+      1536
+     ],
+     "shared_mlp.output_linear.weight": [
+      1536,
+      4096
+     ]
+    }
+   },
+   "generation": {
+    "_from_model_config": true,
+    "bos_token_id": 100257,
+    "eos_token_id": 100257,
+    "pad_token_id": 100256,
+    "transformers_version": "4.56.0"
+   },
+   "end": [
+    100257,
+    "<|end_of_text|>",
+    true
+   ]
+  },
+  "granite-4.0-h-micro": {
+   "config": {
+    "architectures": [
+     "GraniteMoeHybridForCausalLM"
+    ],
+    "attention_bias": false,
+    "attention_dropout": 0.0,
+    "attention_multiplier": 0.015625,
+    "bos_token_id": 100257,
+    "embedding_multiplier": 12,
+    "eos_token_id": 100257,
+    "hidden_act": "silu",
+    "hidden_size": 2048,
+    "initializer_range": 0.1,
+    "intermediate_size": 8192,
+    "layer_types": [
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "attention",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "attention",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "attention",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "attention",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba"
+    ],
+    "logits_scaling": 8,
+    "mamba_chunk_size": 256,
+    "mamba_conv_bias": true,
+    "mamba_d_conv": 4,
+    "mamba_d_head": 64,
+    "mamba_d_state": 128,
+    "mamba_expand": 2,
+    "mamba_n_groups": 1,
+    "mamba_n_heads": 64,
+    "mamba_proj_bias": false,
+    "max_position_embeddings": 131072,
+    "model_type": "granitemoehybrid",
+    "normalization_function": "rmsnorm",
+    "num_attention_heads": 32,
+    "num_experts_per_tok": 0,
+    "num_hidden_layers": 40,
+    "num_key_value_heads": 8,
+    "num_local_experts": 0,
+    "output_router_logits": false,
+    "pad_token_id": 100256,
+    "position_embedding_type": "nope",
+    "residual_multiplier": 0.22,
+    "rms_norm_eps": 1e-05,
+    "rope_scaling": null,
+    "rope_theta": 10000,
+    "router_aux_loss_coef": 0.01,
+    "shared_intermediate_size": 8192,
+    "tie_word_embeddings": true,
+    "torch_dtype": "bfloat16",
+    "transformers_version": "4.56.0",
+    "use_cache": true,
+    "vocab_size": 100352
+   },
+   "dtype": "BF16",
+   "shapes": {
+    "ends": {
+     "model.embed_tokens.weight": [
+      100352,
+      2048
+     ],
+     "model.norm.weight": [
+      2048
+     ]
+    },
+    "mamba": {
+     "input_layernorm.weight": [
+      2048
+     ],
+     "mamba.A_log": [
+      64
+     ],
+     "mamba.D": [
+      64
+     ],
+     "mamba.conv1d.bias": [
+      4352
+     ],
+     "mamba.conv1d.weight": [
+      4352,
+      1,
+      4
+     ],
+     "mamba.dt_bias": [
+      64
+     ],
+     "mamba.in_proj.weight": [
+      8512,
+      2048
+     ],
+     "mamba.norm.weight": [
+      4096
+     ],
+     "mamba.out_proj.weight": [
+      2048,
+      4096
+     ],
+     "post_attention_layernorm.weight": [
+      2048
+     ],
+     "shared_mlp.input_linear.weight": [
+      16384,
+      2048
+     ],
+     "shared_mlp.output_linear.weight": [
+      2048,
+      8192
+     ]
+    },
+    "attention": {
+     "input_layernorm.weight": [
+      2048
+     ],
+     "post_attention_layernorm.weight": [
+      2048
+     ],
+     "self_attn.k_proj.weight": [
+      512,
+      2048
+     ],
+     "self_attn.o_proj.weight": [
+      2048,
+      2048
+     ],
+     "self_attn.q_proj.weight": [
+      2048,
+      2048
+     ],
+     "self_attn.v_proj.weight": [
+      512,
+      2048
+     ],
+     "shared_mlp.input_linear.weight": [
+      16384,
+      2048
+     ],
+     "shared_mlp.output_linear.weight": [
+      2048,
+      8192
+     ]
+    }
+   },
+   "generation": {
+    "_from_model_config": true,
+    "bos_token_id": 100257,
+    "eos_token_id": 100257,
+    "pad_token_id": 100256,
+    "transformers_version": "4.56.0"
+   },
+   "end": [
+    100257,
+    "<|end_of_text|>",
+    true
+   ]
+  },
+  "granite-4.0-h-small": {
+   "config": {
+    "architectures": [
+     "GraniteMoeHybridForCausalLM"
+    ],
+    "attention_bias": false,
+    "attention_dropout": 0.0,
+    "attention_multiplier": 0.0078125,
+    "bos_token_id": 100257,
+    "embedding_multiplier": 12,
+    "eos_token_id": 100257,
+    "hidden_act": "silu",
+    "hidden_size": 4096,
+    "initializer_range": 0.1,
+    "intermediate_size": 768,
+    "layer_types": [
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "attention",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "attention",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "attention",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "attention",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba"
+    ],
+    "logits_scaling": 16,
+    "mamba_chunk_size": 256,
+    "mamba_conv_bias": true,
+    "mamba_d_conv": 4,
+    "mamba_d_head": 64,
+    "mamba_d_state": 128,
+    "mamba_expand": 2,
+    "mamba_n_groups": 1,
+    "mamba_n_heads": 128,
+    "mamba_proj_bias": false,
+    "max_position_embeddings": 131072,
+    "model_type": "granitemoehybrid",
+    "normalization_function": "rmsnorm",
+    "num_attention_heads": 32,
+    "num_experts_per_tok": 10,
+    "num_hidden_layers": 40,
+    "num_key_value_heads": 8,
+    "num_local_experts": 72,
+    "output_router_logits": false,
+    "pad_token_id": 100256,
+    "position_embedding_type": "nope",
+    "residual_multiplier": 0.22,
+    "rms_norm_eps": 1e-05,
+    "rope_scaling": null,
+    "rope_theta": 10000,
+    "router_aux_loss_coef": 0.0,
+    "shared_intermediate_size": 1536,
+    "tie_word_embeddings": true,
+    "torch_dtype": "bfloat16",
+    "transformers_version": "4.56.0",
+    "use_cache": true,
+    "vocab_size": 100352
+   },
+   "dtype": "BF16",
+   "shapes": {
+    "ends": {
+     "model.embed_tokens.weight": [
+      100352,
+      4096
+     ],
+     "model.norm.weight": [
+      4096
+     ]
+    },
+    "mamba": {
+     "block_sparse_moe.input_linear.weight": [
+      72,
+      1536,
+      4096
+     ],
+     "block_sparse_moe.output_linear.weight": [
+      72,
+      4096,
+      768
+     ],
+     "block_sparse_moe.router.layer.weight": [
+      72,
+      4096
+     ],
+     "input_layernorm.weight": [
+      4096
+     ],
+     "mamba.A_log": [
+      128
+     ],
+     "mamba.D": [
+      128
+     ],
+     "mamba.conv1d.bias": [
+      8448
+     ],
+     "mamba.conv1d.weight": [
+      8448,
+      1,
+      4
+     ],
+     "mamba.dt_bias": [
+      128
+     ],
+     "mamba.in_proj.weight": [
+      16768,
+      4096
+     ],
+     "mamba.norm.weight": [
+      8192
+     ],
+     "mamba.out_proj.weight": [
+      4096,
+      8192
+     ],
+     "post_attention_layernorm.weight": [
+      4096
+     ],
+     "shared_mlp.input_linear.weight": [
+      3072,
+      4096
+     ],
+     "shared_mlp.output_linear.weight": [
+      4096,
+      1536
+     ]
+    },
+    "attention": {
+     "block_sparse_moe.input_linear.weight": [
+      72,
+      1536,
+      4096
+     ],
+     "block_sparse_moe.output_linear.weight": [
+      72,
+      4096,
+      768
+     ],
+     "block_sparse_moe.router.layer.weight": [
+      72,
+      4096
+     ],
+     "input_layernorm.weight": [
+      4096
+     ],
+     "post_attention_layernorm.weight": [
+      4096
+     ],
+     "self_attn.k_proj.weight": [
+      1024,
+      4096
+     ],
+     "self_attn.o_proj.weight": [
+      4096,
+      4096
+     ],
+     "self_attn.q_proj.weight": [
+      4096,
+      4096
+     ],
+     "self_attn.v_proj.weight": [
+      1024,
+      4096
+     ],
+     "shared_mlp.input_linear.weight": [
+      3072,
+      4096
+     ],
+     "shared_mlp.output_linear.weight": [
+      4096,
+      1536
+     ]
+    }
+   },
+   "generation": {
+    "_from_model_config": true,
+    "bos_token_id": 100257,
+    "eos_token_id": 100257,
+    "pad_token_id": 100256,
+    "transformers_version": "4.56.0"
+   },
+   "end": [
+    100257,
+    "<|end_of_text|>",
+    true
+   ]
+  },
+  "granite-4.0-h-tiny": {
+   "config": {
+    "architectures": [
+     "GraniteMoeHybridForCausalLM"
+    ],
+    "attention_bias": false,
+    "attention_dropout": 0.0,
+    "attention_multiplier": 0.0078125,
+    "bos_token_id": 100257,
+    "embedding_multiplier": 12,
+    "eos_token_id": 100257,
+    "hidden_act": "silu",
+    "hidden_size": 1536,
+    "initializer_range": 0.1,
+    "intermediate_size": 512,
+    "layer_types": [
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "attention",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "attention",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "attention",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba",
+     "attention",
+     "mamba",
+     "mamba",
+     "mamba",
+     "mamba"
+    ],
+    "logits_scaling": 6,
+    "mamba_chunk_size": 256,
+    "mamba_conv_bias": true,
+    "mamba_d_conv": 4,
+    "mamba_d_head": 64,
+    "mamba_d_state": 128,
+    "mamba_expand": 2,
+    "mamba_n_groups": 1,
+    "mamba_n_heads": 48,
+    "mamba_proj_bias": false,
+    "max_position_embeddings": 131072,
+    "model_type": "granitemoehybrid",
+    "normalization_function": "rmsnorm",
+    "num_attention_heads": 12,
+    "num_experts_per_tok": 6,
+    "num_hidden_layers": 40,
+    "num_key_value_heads": 4,
+    "num_local_experts": 64,
+    "output_router_logits": false,
+    "pad_token_id": 100256,
+    "position_embedding_type": "nope",
+    "residual_multiplier": 0.22,
+    "rms_norm_eps": 1e-05,
+    "rope_scaling": null,
+    "rope_theta": 10000,
+    "router_aux_loss_coef": 0.0,
+    "shared_intermediate_size": 1024,
+    "tie_word_embeddings": true,
+    "torch_dtype": "bfloat16",
+    "transformers_version": "4.56.0",
+    "use_cache": true,
+    "vocab_size": 100352
+   },
+   "dtype": "BF16",
+   "shapes": {
+    "ends": {
+     "model.embed_tokens.weight": [
+      100352,
+      1536
+     ],
+     "model.norm.weight": [
+      1536
+     ]
+    },
+    "mamba": {
+     "block_sparse_moe.input_linear.weight": [
+      64,
+      1024,
+      1536
+     ],
+     "block_sparse_moe.output_linear.weight": [
+      64,
+      1536,
+      512
+     ],
+     "block_sparse_moe.router.layer.weight": [
+      64,
+      1536
+     ],
+     "input_layernorm.weight": [
+      1536
+     ],
+     "mamba.A_log": [
+      48
+     ],
+     "mamba.D": [
+      48
+     ],
+     "mamba.conv1d.bias": [
+      3328
+     ],
+     "mamba.conv1d.weight": [
+      3328,
+      1,
+      4
+     ],
+     "mamba.dt_bias": [
+      48
+     ],
+     "mamba.in_proj.weight": [
+      6448,
+      1536
+     ],
+     "mamba.norm.weight": [
+      3072
+     ],
+     "mamba.out_proj.weight": [
+      1536,
+      3072
+     ],
+     "post_attention_layernorm.weight": [
+      1536
+     ],
+     "shared_mlp.input_linear.weight": [
+      2048,
+      1536
+     ],
+     "shared_mlp.output_linear.weight": [
+      1536,
+      1024
+     ]
+    },
+    "attention": {
+     "block_sparse_moe.input_linear.weight": [
+      64,
+      1024,
+      1536
+     ],
+     "block_sparse_moe.output_linear.weight": [
+      64,
+      1536,
+      512
+     ],
+     "block_sparse_moe.router.layer.weight": [
+      64,
+      1536
+     ],
+     "input_layernorm.weight": [
+      1536
+     ],
+     "post_attention_layernorm.weight": [
+      1536
+     ],
+     "self_attn.k_proj.weight": [
+      512,
+      1536
+     ],
+     "self_attn.o_proj.weight": [
+      1536,
+      1536
+     ],
+     "self_attn.q_proj.weight": [
+      1536,
+      1536
+     ],
+     "self_attn.v_proj.weight": [
+      512,
+      1536
+     ],
+     "shared_mlp.input_linear.weight": [
+      2048,
+      1536
+     ],
+     "shared_mlp.output_linear.weight": [
+      1536,
+      1024
+     ]
+    }
+   },
+   "generation": {
+    "_from_model_config": true,
+    "bos_token_id": 100257,
+    "eos_token_id": 100257,
+    "pad_token_id": 100256,
+    "transformers_version": "4.56.0"
+   },
+   "end": [
+    100257,
+    "<|end_of_text|>",
+    true
+   ]
+  },
+  "powermoe-3b": {
+   "config": {
+    "activation_function": "silu",
+    "architectures": [
+     "GraniteMoeForCausalLM"
+    ],
+    "attention_bias": false,
+    "attention_dropout": 0.0,
+    "attention_multiplier": 0.015625,
+    "bos_token_id": 0,
+    "embedding_multiplier": 12.0,
+    "eos_token_id": 0,
+    "hidden_size": 1536,
+    "initializer_range": 0.02,
+    "intermediate_size": 512,
+    "logits_scaling": 6.0,
+    "max_position_embeddings": 4096,
+    "model_type": "granitemoe",
+    "num_attention_heads": 24,
+    "num_experts_per_tok": 8,
+    "num_hidden_layers": 32,
+    "num_key_value_heads": 8,
+    "num_local_experts": 40,
+    "output_router_logits": false,
+    "pad_token_id": 0,
+    "residual_multiplier": 0.22,
+    "rms_norm_eps": 1e-06,
+    "rope_scaling": null,
+    "rope_theta": 10000,
+    "router_aux_loss_coef": 0.001,
+    "router_jitter_noise": 0.0,
+    "tie_word_embeddings": true,
+    "torch_dtype": "float32",
+    "transformers_version": "4.44.0.dev0",
+    "use_cache": true,
+    "vocab_size": 49152
+   },
+   "dtype": "F32",
+   "shapes": {
+    "ends": {
+     "model.embed_tokens.weight": [
+      49152,
+      1536
+     ],
+     "lm_head.weight": [
+      49152,
+      1536
+     ],
+     "model.norm.weight": [
+      1536
+     ]
+    },
+    "attention": {
+     "block_sparse_moe.input_linear.weight": [
+      40,
+      1024,
+      1536
+     ],
+     "block_sparse_moe.output_linear.weight": [
+      40,
+      1536,
+      512
+     ],
+     "block_sparse_moe.router.layer.weight": [
+      40,
+      1536
+     ],
+     "input_layernorm.weight": [
+      1536
+     ],
+     "post_attention_layernorm.weight": [
+      1536
+     ],
+     "self_attn.k_proj.weight": [
+      512,
+      1536
+     ],
+     "self_attn.o_proj.weight": [
+      1536,
+      1536
+     ],
+     "self_attn.q_proj.weight": [
+      1536,
+      1536
+     ],
+     "self_attn.v_proj.weight": [
+      512,
+      1536
+     ]
+    }
+   },
+   "generation": {
+    "_from_model_config": true,
+    "bos_token_id": 0,
+    "eos_token_id": 0,
+    "pad_token_id": 0,
+    "transformers_version": "4.44.0.dev0"
+   },
+   "end": [
+    0,
+    "<|endoftext|>",
+    true
+   ]
+  }
+ },
+ "template": "{%- set tools_system_message_prefix = 'You are a helpful assistant with access to the following tools. You may call one or more tools to assist with the user query.\\n\\nYou are provided with function signatures within <tools></tools> XML tags:\\n<tools>'  %}\n{%- set tools_system_message_suffix = '\\n</tools>\\n\\nFor each tool call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\\n<tool_call>\\n{\\\"name\\\": <function-name>, \\\"arguments\\\": <args-json-object>}\\n</tool_call>. If a tool does not exist in the provided list of tools, notify the user that you do not have the ability to fulfill the request.' %}\n{%- set documents_system_message_prefix = 'You are a helpful assistant with access to the following documents. You may use one or more documents to assist with the user query.\\n\\nYou are given a list of documents within <documents></documents> XML tags:\\n<documents>' %}\n{%- set documents_system_message_suffix = '\\n</documents>\\n\\nWrite the response to the user\\'s input by strictly aligning with the facts in the provided documents. If the information needed to answer the question is not available in the documents, inform the user that the question cannot be answered based on the available data.' %}\n{%- set g4_default_system_message = 'You are a helpful assistant. Please ensure responses are professional, accurate, and safe.' %}\n{%- if available_tools is defined and available_tools %}\n    {%- set tools = available_tools %}\n{%- endif %}\n{%- set ns = namespace(tools_system_message=tools_system_message_prefix,\n                       documents_system_message=documents_system_message_prefix,\n                       default_system_message=g4_default_system_message,\n                       system_message=''\n                       ) %}\n{%- if tools %}\n    {%- for tool in tools %}\n        {%- set ns.tools_system_message = ns.tools_system_message + '\\n' + (tool | tojson) %}\n    {%- endfor %}\n    {%- set ns.tools_system_message = ns.tools_system_message + tools_system_message_suffix %}\n{%- else %}\n    {%- set ns.tools_system_message = '' %}\n{%- endif %}\n{%- if documents %}\n    {%- for document in documents %}\n        {%- set ns.documents_system_message = ns.documents_system_message + '\\n' + (document | tojson) %}\n    {%- endfor %}\n    {%- set ns.documents_system_message = ns.documents_system_message + documents_system_message_suffix %}\n{%- else %}\n    {%- set ns.documents_system_message = '' %}\n{%- endif %}\n{%- if messages[0].role == 'system' %}\n    {%- if messages[0].content is string %}\n        {%- set ns.system_message = messages[0].content %}\n    {%- elif messages[0].content is iterable %}\n        {%- for entry in messages[0].content %}\n            {%- if entry.type== 'text' %}\n                {%- if ns.system_message != '' %}\n                    {%- set ns.system_message = ns.system_message + '\\n' %}\n                {%- endif %}\n                {%- set ns.system_message = ns.system_message + entry.text %}\n            {%- endif %}\n        {%- endfor %}\n    {%- endif %}\n    {%- if tools and documents %}\n        {%- set ns.system_message = ns.system_message + '\\n\\n' +  ns.tools_system_message + '\\n\\n' + ns.documents_system_message %}\n    {%- elif tools %}\n        {%- set ns.system_message = ns.system_message + '\\n\\n' + ns.tools_system_message %}\n    {%- elif documents %}\n        {%- set ns.system_message = ns.system_message + '\\n\\n' + ns.documents_system_message %}\n    {%- endif %}\n{%- else %}\n    {%- if tools and documents %}\n        {%- set ns.system_message = ns.tools_system_message + '\\n\\n' + ns.documents_system_message  %}\n    {%- elif tools %}\n        {%- set ns.system_message = ns.tools_system_message %}\n    {%- elif documents %}\n        {%- set ns.system_message = ns.documents_system_message %}\n    {%- endif %}\n{%- endif %}\n{%- if ns.system_message %}\n    {{- '<|start_of_role|>system<|end_of_role|>' + ns.system_message + '<|end_of_text|>\\n' }}\n{%- else %}\n    {{- '<|start_of_role|>system<|end_of_role|>' + ns.default_system_message + '<|end_of_text|>\\n' }}\n{%- endif %}\n{%- for message in messages %}\n    {%- set content = namespace(val='') %}\n    {%- if message.content is string %}\n        {%- set content.val = message.content %}\n    {%- else %}\n        {%- if message.content is iterable %}\n            {%- for entry in message.content %}\n                {%- if entry.type== 'text' %}\n                    {%- if content.val != '' %}\n                        {%- set content.val = content.val + '\\n' %}\n                    {%- endif %}\n                    {%- set content.val = content.val + entry.text %}\n                {%- endif %}\n            {%- endfor %}\n        {%- endif %}\n    {%- endif %}\n    {%- if (message.role == 'user') or (message.role == 'system' and not loop.first) %}\n        {{- '<|start_of_role|>' + message.role + '<|end_of_role|>' + content.val + '<|end_of_text|>\\n' }}\n    {%- elif message.role == 'assistant' %}\n        {{- '<|start_of_role|>' + message.role + '<|end_of_role|>' + content.val }}\n        {%- if message.tool_calls %}\n            {%- for tool_call in message.tool_calls %}\n                {%- if (loop.first and content.val) or (not loop.first) %}\n                    {{- '\\n' }}\n                {%- endif %}\n                {%- if tool_call.function %}\n                    {%- set tool_call = tool_call.function %}\n                {%- endif %}\n                {{- '<tool_call>\\n{\"name\": \"' }}\n                {{- tool_call.name }}\n                {{- '\", \"arguments\": ' }}\n                {%- if tool_call.arguments is string %}\n                    {{- tool_call.arguments }}\n                {%- else %}\n                    {{- tool_call.arguments | tojson }}\n                {%- endif %}\n                {{- '}\\n</tool_call>' }}\n            {%- endfor %}\n        {%- endif %}\n        {{- '<|end_of_text|>\\n' }}\n    {%- elif message.role == 'tool' %}\n        {%- if loop.first or (messages[loop.index0 - 1].role != 'tool') %}\n            {{- '<|start_of_role|>user<|end_of_role|>' }}\n        {%- endif %}\n        {{- '\\n<tool_response>\\n' }}\n        {{- content.val }}\n        {{- '\\n</tool_response>' }}\n        {%- if loop.last or (messages[loop.index0 + 1].role != 'tool') %}\n            {{- '<|end_of_text|>\\n' }}\n        {%- endif %}\n    {%- endif %}\n{%- endfor %}\n{%- if add_generation_prompt %}\n    {{- '<|start_of_role|>assistant<|end_of_role|>' }}\n{%- endif %}"
+}

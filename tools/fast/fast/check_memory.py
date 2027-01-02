@@ -33,11 +33,21 @@ def shortage(file):
 
 
 def stopped(space, folder, path, what, gpu=False):
-    retry = test_command(folder, path, gpu=gpu)
+    retry = test_command(folder, path, gpu=gpu) if path is not None else "the same command"
     text = (f"With {space['available_bytes']:,} bytes free the runtime did not try {what} on the full file"
             f" — run {retry} on a larger computer with at least {space['runtime_bytes']:,} bytes free.")
     line = not_finished(text, again=False)
     return line._replace(details=line.details | space | {"retry": retry})
+
+
+def with_example(line, path):
+    from .next_steps import quoted
+
+    if path is None:
+        return line
+    retry = line.details["retry"]
+    command = f"{retry} --example {quoted(path)}"
+    return line._replace(sentence=line.sentence.replace(retry, command), details=line.details | {"retry": command})
 
 
 class WrongSettings(Refused):

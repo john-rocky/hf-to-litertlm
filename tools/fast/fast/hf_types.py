@@ -2,7 +2,7 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
-from . import inkling, ocr, bailing, hf_corrected, hf_experts, hf_latent, laguna, passes as looped, nanbeige, nemotron, small_hybrids
+from . import classic, granite, inkling, sage, ocr, bailing, hf_corrected, hf_experts, hf_latent, laguna, passes as looped, nanbeige, nemotron, olmicro, small_hybrids
 
 LINEAR = "linear_attention"                   # and one that keeps a matrix for each head in place of the text
 SHORT = "conv"                                # or the last few tokens, for a convolution
@@ -23,6 +23,10 @@ LAYER = {
     "q_bias": "self_attn.q_proj.bias",
     "k_bias": "self_attn.k_proj.bias",
     "v_bias": "self_attn.v_proj.bias",
+    "o_bias": "self_attn.o_proj.bias",
+    "gate_bias": "mlp.gate_proj.bias",
+    "up_bias": "mlp.up_proj.bias",
+    "down_bias": "mlp.down_proj.bias",
     "qn": "self_attn.q_norm.weight",
     "kn": "self_attn.k_norm.weight",
 }
@@ -67,7 +71,28 @@ class Type:
 
 GRANITE = "attention_multiplier embedding_multiplier residual_multiplier logits_scaling"
 TYPES = {
-    "llama": Type("LlamaForCausalLM", same={"num_key_value_heads": "num_attention_heads"}, base=10000.0),
+    "seed_oss": Type("SeedOssForCausalLM", "residual_dropout", only={"attention_bias": (True, False), "attention_out_bias": (False,)},
+                     same={"num_key_value_heads": "num_attention_heads"}, base=10000.),
+    "ernie4_5_moe": Type(
+        "Ernie4_5_MoeForCausalLM",
+        "_attn_implementation moe_layer_start_index moe_layer_end_index moe_layer_interval moe_k moe_num_experts "
+        "moe_num_shared_experts moe_intermediate_size moe_norm_min num_mtp_layers num_nextn_predict_layers "
+        "multi_token_pred_lambda output_router_logits router_aux_loss_coef",
+        only={"use_bias": (False,), "moe_gate": ("top2_fused",), "moe_capacity": ([64, 64, 64],), "moe_use_aux_free": (True,)},
+        tensors=hf_experts.ROUTER | {"expert_bias": "mlp.moe_statics.e_score_correction_bias"},
+        others=("mtp_", "mtp."), tied=True, base=500000.,
+    ),
+    "internlm2": Type("InternLM2ForCausalLM", "bias cross_attention_hidden_size", base=10000., ways=("default",),
+                      same={"num_key_value_heads": "num_attention_heads"},
+                      tensors=dict(embed="model.tok_embeddings.weight", head="output.weight",
+                                   in_norm="attention_norm.weight", post_norm="ffn_norm.weight",
+                                   gate="feed_forward.w1.weight", down="feed_forward.w2.weight", up="feed_forward.w3.weight",
+                                   **classic.pairs(o="attention.wo")),
+                      joined=classic.pairs(qkv="attention.wqkv")),
+    "internlm3": Type("InternLM3ForCausalLM", "bias qkv_bias", base=10000., ways=("default",),
+                      same={"num_key_value_heads": "num_attention_heads"}),
+    "llama": Type("LlamaForCausalLM", ways=("default", "llama3", "yarn", "longrope"),
+                  only=dict.fromkeys(("attention_bias", "mlp_bias"), (False, None, True)), same={"num_key_value_heads": "num_attention_heads"}, base=10000.0),
     "mistral": Type("MistralForCausalLM", window=4096),
     "ministral": Type("MinistralForCausalLM", window=4096),
     "ministral3": Type("Ministral3ForCausalLM"),
@@ -82,9 +107,19 @@ TYPES = {
         near=True,
     ),
     "qwen3_vl_text": Type("Qwen3VLTextModel", config={"qk_norm": "before"}, rope=PICTURES, ways=("default",)),
+    "muse_glimmer_text": Type(
+        "MuseGlimmerTextModel",
+        "layer_rope_theta post_norm_eps qk_scale_factor output_multiplier final_logit_softcapping",
+        must={"hidden_activation": "silu", "attention_bias": False, "tie_word_embeddings": False},
+        config={"qk_norm": "before"},
+        tensors={**BEHIND, "post_norm": "pre_feedforward_layernorm.weight", "channel_gate": "self_attn.gate_proj.weight"},
+        less_one=("in_norm", "post_norm", "attn_post_norm", "ffn_post_norm"),
+        ways=("default",), near=True,
+    ),
     "granite": Type("GraniteForCausalLM", GRANITE),
     "granite_docling_text": Type(
         "GraniteDoclingTextModel", GRANITE + " num_mtp_layers", tied=True, ways=("default",),
+        config={"activation_note": "fp32"},  # the numbers of the 2B model do not fit 16 bits on a GPU
         only={"sliding_window": (None,), "use_sliding_window": (False, None)},
     ),
     "paddleocr_vl_text": Type(
@@ -93,13 +128,14 @@ TYPES = {
               "sliding_window": (None,), "use_sliding_window": (False, None), "max_sequence_length": (None,)},
         rope=("mrope_section",), ways=("default",), head_dim=128, tied=True,
     ),
-    "granitemoehybrid": Type(  # Granite 4.0; only its plain models, without state space layers and without experts
+    "granitemoehybrid": Type(  # The rotary model uses these checks. Granite H has its own schedule.
         "GraniteMoeHybridForCausalLM",
         GRANITE + " init_method intermediate_size mamba_chunk_size mamba_conv_bias mamba_d_conv mamba_d_head mamba_d_state mamba_expand mamba_n_groups "
         "mamba_n_heads mamba_proj_bias num_experts_per_tok output_router_logits router_aux_loss_coef time_step_limit time_step_max time_step_min",
         must={"num_local_experts": 0, "position_embedding_type": "rope", "normalization_function": "rmsnorm"},
-        tensors={"down": "shared_mlp.output_linear.weight"},
+        tensors={"down": "shared_mlp.output_linear.weight", "expert_router": granite.ROUTER},
         joined={"gu": "shared_mlp.input_linear.weight"},
+        other={role: "mamba." + name for role, name in granite.MAMBA.items()},
         sizes={"ffn": "shared_intermediate_size"},
     ),
     "olmo2": Type("Olmo2ForCausalLM", config={"qk_norm": "whole", "norms_behind": True}, tensors=BEHIND),
@@ -141,7 +177,7 @@ TYPES = {
     ),
     "qwen3_5_text": Type(  # three layers of four have linear attention
         "Qwen3_5ForCausalLM",
-        "full_attention_interval linear_num_key_heads linear_num_value_heads linear_value_head_dim mamba_ssm_dtype mtp_num_hidden_layers mtp_use_dedicated_embeddings partial_rotary_factor",
+        "router_aux_loss_coef full_attention_interval linear_num_key_heads linear_num_value_heads linear_value_head_dim mamba_ssm_dtype mtp_num_hidden_layers mtp_use_dedicated_embeddings partial_rotary_factor",
         must={"attn_output_gate": (True, None), "rms_norm_eps": 1e-6, "linear_conv_kernel_dim": 4, "linear_key_head_dim": 128, "output_gate_type": (None, "silu", "swish"), "mlp_only_layers": ([], None)},
         config={"qk_norm": "before", "channel_gates": True, "gate_groups": ("z", "ba"), "log_rate": True},
         mixed=LINEAR,
@@ -191,7 +227,7 @@ TYPES = {
 TYPES["qwen3_5_moe_text"] = replace(  # the same layers; behind each stand routed experts and, beside them, a dense part with a gate
     TYPES["qwen3_5_text"],
     name="Qwen3_5MoeForCausalLM", sizes={"ffn": "shared_expert_intermediate_size"},
-    keys=TYPES["qwen3_5_text"].keys + " moe_intermediate_size num_experts num_experts_per_tok output_router_logits router_aux_loss_coef",
+    keys=TYPES["qwen3_5_text"].keys + " moe_intermediate_size num_experts num_experts_per_tok output_router_logits",
     tensors={
         "gate": "mlp.shared_expert.gate_proj.weight", "up": "mlp.shared_expert.up_proj.weight", "down": "mlp.shared_expert.down_proj.weight",
         "shared_gate": "mlp.shared_expert_gate.weight", "expert_router": "mlp.gate.weight",
@@ -238,6 +274,7 @@ TYPES["flint"] = Type(
 )
 
 TYPES[bailing.KIND] = bailing.description(Type)
+TYPES[olmicro.KIND] = olmicro.description(Type)
 TYPES["spark2_5"] = Type(
     "Spark2_5ForCausalLM",
     must={"headwise_attn_output_gate": True},
@@ -249,11 +286,18 @@ TYPES["spark2_5"] = Type(
     same={"num_key_value_heads": "num_attention_heads"}, near=True, ways=("default",),
 )
 
+TYPES["aion_instruct"] = Type(
+    "AionInstructForCausalLM", config={"qk_norm": "before"}, ways=("default", "yarn"), near=True, tied=True,
+    only={"use_sliding_window": (None,), "max_window_layers": (None,)},
+)
+
 # Paired decoders and models with a schedule of single blocks.
 HYBRIDS = small_hybrids.types(Type)
-DECODERS = TYPES | HYBRIDS
-DECODERS[ocr.TEXT] = Type("DeepseekV2ForCausalLM", tensors=hf_experts.ROUTER, loader=ocr.configuration)
+DECODERS = TYPES | HYBRIDS | classic.types(Type)
+DECODERS[granite.PLAIN] = Type("GraniteMoeForCausalLM", GRANITE, tensors={"expert_router": granite.ROUTER}, loader=granite.config)
+DECODERS[ocr.TEXT] = Type("DeepseekV2ForCausalLM", tensors=hf_experts.ROUTER | ocr.ROUTER, loader=ocr.configuration)
 DECODERS[inkling.KIND] = Type("Inkling2LoopForCausalLM", loader=inkling.settings)
+DECODERS[sage.KIND] = Type("SageNCPForCausalLM", loader=sage.config, output_bits=8)
 DECODERS["nemotron_h"] = Type(
     "NemotronHForCausalLM", loader=nemotron.config,
     begin={"model.": "backbone."}, tensors={"embed": "backbone.embeddings.weight"}, others=("mtp.",),

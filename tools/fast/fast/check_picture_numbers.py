@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import numpy as np
 
-from . import check_pictures, check_qwen_eye, qwen_eye
+from . import check_dots_eye, check_pictures, check_qwen_eye, dots_eye, qwen_eye
 from .container import Source
 from .errors import Refused
 from .old_graph import Model
@@ -54,7 +54,7 @@ def safe(trace, label, form=HALF):
 def cells(c, features, height, width):
     rows = features.reshape(c.slots, -1)
     if isinstance(c, qwen_eye.Vision):
-        return rows[:height*width, :-4]
+        return rows[:height*width, :c.width - c.tail]
     lines = rows[:height*(width+1)].reshape(height, width+1, c.text)
     return lines[:, :-1].reshape(-1, c.text)
 
@@ -67,7 +67,8 @@ def check_rows(c, packed, result, height, width, label, form=HALF):
         refuse(label, "changes the picture mask", form)
     small = result["features"]
     if qwen:
-        if not np.array_equal(small[..., -4:], packed[..., -4:]):
+        vectors = c.width - c.tail
+        if not np.array_equal(small[..., vectors:], packed[..., vectors:]):
             refuse(label, "changes the token positions", form)
     else:
         marks = slice(width, length, width+1)
@@ -143,12 +144,16 @@ def verify(c, weights, path):
             packed = single.run(signature, images=images, positions_xy=xy)["features"]
             safe(single, label, precision(c))
             if isinstance(size, qwen_eye.Vision):
-                original = check_pictures.measured(size, weights, rgb, None, check_qwen_eye.reference)
+                plain = check_dots_eye if isinstance(size, dots_eye.Vision) else check_qwen_eye
+                original = check_pictures.measured(size, weights, rgb, None, plain.reference)
             else:
                 raster = check_pictures.measured(size, weights, rgb, None, check_pictures.reference)
                 original = check_pictures.projector(size, weights, raster, False)
             row = dict(cells=size.cells, sample=what, peak=max(single.ranges.values()))
-            for key, trial in (("half", Replay(narrow=True)), ("half_sums", HalfSums())):
+            trials = [("half", Replay(narrow=True))]
+            if precision(c) == HALF:
+                trials.append(("half_sums", HalfSums()))
+            for key, trial in trials:
                 result = trial.run(signature, images=images, positions_xy=xy)
                 small = result["features"]
                 case = label + (" with half sums" if key == "half_sums" else "")

@@ -16,7 +16,8 @@ class Layout(NamedTuple):
 def layout(graph):
     """Trace combined writes to named K/V outputs. Ordinary and look-ahead writes have no block."""
     verify = "verify" in graph.signatures
-    if not verify and ("decode" not in graph.signatures or not getattr(graph.file, "kv_scales", None)):
+    if not verify and ("decode" not in graph.signatures or
+                       not getattr(graph.file, "kv_scales", None) and "per_layer_embeddings" not in graph.ports("decode")[0]):
         return Layout({}, {})
     signature = "verify" if verify else "decode"
     slots, sub = graph.slots(), graph.subgraph(signature)
@@ -94,8 +95,8 @@ def slots_first(cache, slots, name="", file=None):
         if cache.shape[axis] > slots and cache.shape[axis] != known.get(name):
             raise Refused(f"The reserve of {name} disagrees with the draft block.")
     length = known.get(name, slots)
-    # The runtime can replace the context of a variable-length INT8 decoder.
-    if length != slots and getattr(file, "kv_scales", None) and length == decoder.slots():
+    # The runtime can replace the context of an open decoder.
+    if length != slots and length == decoder.slots() and (getattr(file, "kv_scales", None) or "verify" not in decoder.signatures):
         length = slots
     slots = length
     axes = [axis for axis, n in enumerate(cache.shape) if n == slots]

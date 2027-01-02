@@ -2,9 +2,9 @@
 import numpy as np
 from .optional_torch import torch
 
-from . import by_inputs as rule
+from . import by_inputs as rule, row_limits
 from .errors import Unusable
-from .quantize import LARGEST_BLOCK_SCALE, LARGEST_COMMON_SCALE, LEAST, LEAST_BLOCK_SCALE, LEAST_COMMON_SCALE
+from .quantize import LEAST, LEAST_BLOCK_SCALE
 
 
 class Inputs:
@@ -112,10 +112,10 @@ def whole_rows(w, inputs):
     return codes.mT.to(torch.int8), scale[..., None]
 
 
-def round_rows(w, inputs):
+def search_rows(w, inputs):
     """Signed codes and scales in file order, for the rows of one matrix or of as many as `inputs` has sums for."""
     if w.dim() == 2:
-        return tuple(x[0] for x in round_rows(w[None], inputs))
+        return tuple(x[0] for x in search_rows(w[None], inputs))
     block, root = inputs.block, inputs.root
     turned = lambda x, order: x.gather(2, order[:, None].expand(-1, x.shape[1], -1))
     w = turned(w, inputs.order)
@@ -140,13 +140,19 @@ def round_rows(w, inputs):
     return turned(codes, inputs.order.argsort(1)), turned(scales, inputs.blocks.argsort(1))
 
 
-def packed(w, inputs, name):
+def round_rows(w, inputs):
+    codes, scales = search_rows(w, inputs)
+    x, q, s = (a.cpu().numpy() for a in (w, codes, scales))
+    if w.dim() == 2:
+        row_limits.protect(x, q, s, inputs)
+    else:
+        for matrix, rows, steps in zip(x, q, s):
+            row_limits.protect(matrix, rows, steps, inputs)
+    return torch.from_numpy(q).to(w.device), torch.from_numpy(s).to(w.device)
+
+
+def packed(w, inputs, name, *, run=False):
     """Cross back to the file writer just once per run of rows, with two numbers a byte."""
-    codes, scales = round_rows(w, inputs)
+    codes, scales = search_rows(w, inputs) if run else round_rows(w, inputs)
     codes = ((codes[..., ::2] & 15) | (codes[..., 1::2] << 4)).cpu().numpy().view("u1")
-    scales = scales.cpu().numpy()
-    half = inputs.block or inputs.half
-    limit = LARGEST_COMMON_SCALE if inputs.minimum == LEAST_COMMON_SCALE else LARGEST_BLOCK_SCALE
-    if not np.isfinite(scales).all() or half and scales.max() > limit:
-        raise Unusable(f"{name} holds values that are not finite numbers, or too large for the chosen scales.")
-    return codes, scales.astype("<f2" if half else "<f4")
+    return codes, row_limits.stored_scales(scales.cpu().numpy(), inputs, name)

@@ -1,4 +1,5 @@
 """The rounded matrices for the command `model`: by the numbers alone, by a text, or taken from an older file."""
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -6,7 +7,7 @@ import numpy as np
 
 from . import device_choice, hf_config, long_outputs, origin, progress
 from .by_inputs import AT_ONCE, need_room, rounded_by_inputs
-from .check_template import tokens_of
+from .check_template import sample_options, tokens_of
 from .errors import Unusable
 from .expert_weights import Bank, Tables
 from .languages import lacking, warning
@@ -16,11 +17,17 @@ from .template_render import read_template
 from .text_inputs import LONG, Reading, chosen, in_pieces, most_pieces, read_talks, sample_talks
 
 
+def shared_table(settings):
+    """Olmicro normalizes the input rows only, so even a tied checkpoint needs two matrices in the file."""
+    kind = settings["model_type"]
+    return kind != "olmicro" and settings.get("tie_word_embeddings", hf_config.DECODERS[kind].tied)
+
+
 def settle_the_ends(a, settings, by_text):
     """The bits of the output matrix and of the token table where the user says nothing. Where they are one matrix, they have the same. A table of its
     own with one scale a row loses much in 4 bits unless --spread has flattened its rows, and 8 bits cost no time: a token reads one row."""
     kind = hf_config.DECODERS[settings["model_type"]]
-    asked, tied = a.table, settings.get("tie_word_embeddings", kind.tied)
+    asked, tied = a.table, shared_table(settings)
     a.auto_output = a.bits == 4 and a.output_bits is None and kind.output_bits == 4 and not (tied and asked == 4)
     a.output_bits = a.output_bits or (kind.output_bits if a.bits == 4 else 8)
     # The text cannot round the token table. With one scale a row in 4 bits it can lose more than any other matrix, and only one of its rows is read a token.
@@ -56,15 +63,18 @@ def sensitive_layers(original):
 
 def text_pieces(a, source, plan, report):
     progress.step("reading the text for rounding")
-    talks, most = tokens_of(source.folder, plan.config, read_template(a.template), sample_talks(plan.chat, a.text)), most_pieces(plan.config) if a.text else None
+    talks = tokens_of(source.folder, plan.config, read_template(a.template, source.folder), sample_talks(plan.chat, a.text), **sample_options(plan))
+    most = most_pieces(plan.config) if a.text else None
     if not a.text and a.long_outputs == 8:
         plan.starts = [talk[:long_outputs.LONG] for talk in talks[:long_outputs.TALKS]]
     if a.rounding == "plain":  # only to measure keys and values
         from .kv_balance import sample
 
         pieces = sample(talks)
+        if plan.config.learned_positions:
+            pieces = [piece[:plan.config.learned_positions] for piece in pieces]
     else:
-        pieces = in_pieces(talks, most)
+        pieces = in_pieces(talks, most, plan.config.learned_positions)
     whole = sum(map(len, talks))
     report["text"] = {"file": str(a.text) if a.text else None, "talks": len(talks), "tokens": whole, "tokens_read": len(pieces) * len(pieces[0])}
     if a.text and whole > (most + 1) * LONG:
@@ -83,6 +93,7 @@ class Rounding:
         self.layers, self.starts, self.saved = layers, starts, None
         self.a, self.pieces, self.made = a, pieces, None
         self.timings, self.experts, self.counts, self.eight, self.balance = {}, None, [], frozenset(), None
+        self.taken = Counter()
         self.blocks, self.coarse = {}, []  # the layers whose experts needed finer scales, and the experts that still have a large error
 
     def find_long(self, original, report, clock):
@@ -114,6 +125,8 @@ class Rounding:
         print(self.trial.choose(self.a, plan, matrices, pool, report), flush=True)
         if self.made:
             self.made.update(head=matrices["head"], embed=matrices["embed"])
+            if matrices["head"].bits == 8:
+                self.taken.pop("head", None)
         clock.stop("output choice")
 
     def plain(self, original, pool):
@@ -133,7 +146,8 @@ class Rounding:
             kept = {name: Kept(w) for name, w in weights.items() if precision(name) == 32}
             weights = {name: w for name, w in weights.items() if name not in kept}
             eight = eight.union(name for name in weights if precision(name) == 8)
-        made = dict(rounded(weights, self.a.bits, pool, scales=self.a.scales, table=self.a.table, output=self.a.output_bits, eight=eight, joined_gates=joined))
+        made = dict(rounded(weights, self.a.bits, pool, scales=self.a.scales, table=self.a.table, output=self.a.output_bits,
+                            eight=eight, joined_gates=joined, mixture=mixture))
         made.update(kept)
         if self.experts:
             for name, bank in original.weights.items():
@@ -223,7 +237,7 @@ class Rounding:
             if made is None:
                 made = rounded_by_inputs(original, self.pieces, pool, Path(self.a.new).parent, progress.part,
                                          self.a.scales, self.a.table, self.timings, self.a.threads, reader, self.a.output_bits, self.counts, head_only=bool(taken),
-                                         eight=self.eight, coarse=self.coarse, blocks=self.blocks, balance=self.balance,
+                                         eight=self.eight, coarse=self.coarse, blocks=self.blocks, balance=self.balance, taken=self.taken,
                                          capture=self.trial.capture if self.trial else None)
             self.made = taken | made if taken else made
         except MemoryError:

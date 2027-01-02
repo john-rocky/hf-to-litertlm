@@ -11,16 +11,22 @@ from .tool_calls import FIRST, TOOL, call
 SWITCHES = {}, {"enable_thinking": True}, {"enable_thinking": False}
 FIELDS = "thinking", "reasoning_content", "reasoning"
 EFFORTS = ({}, {"reasoning_effort": "low"}, {"reasoning_effort": "medium"}, {"reasoning_effort": "high"})
+OPENING = r"<([^<>/\s]*think[^<>/\s]*)>"
 TAG = r"<[^<>\s]+>"
 HEADER = re.compile(rf"({TAG})[\w.-]+({TAG})")
 ANSWER = "  A 'quote' & a line\n\u4e8c.  "
 THOUGHT = "  Why?\nHere. "
 
 
-def marks_of_thought(template, prompt):
-    """(what stands in front of the thoughts, what ends them), or None. `prompt` asks for an answer with thoughts; most templates open them there."""
-    if opened := re.search(r"<([^<>/\s]*think[^<>/\s]*)>\n?$", prompt):
-        return opened[0], f"</{opened[1]}>"
+def marks_of_thought(template, prompt, *, level=None):
+    """For a strength, accept only a single opening at the end of the prompt."""
+    if opened := re.search(OPENING + (r"|\[THINK\]" if level else r"\n?$"), prompt):
+        if level and prompt[opened.end():].strip():
+            raise Unusable(f"At {level} the prompt has a closed thought or text after an opening mark.")
+        start = prompt[opened.start():] if level else opened[0]
+        return start, f"</{opened[1]}>" if opened[1] else "[/THINK]"
+    if level:
+        return None
     if "[THINK]" in prompt:  # Ministral Reasoning: the system message tells the model to use these
         return "[THINK]", "[/THINK]"
     return ("<think>", "</think>") if "<think>" in template else None

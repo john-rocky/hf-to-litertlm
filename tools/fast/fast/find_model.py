@@ -16,9 +16,10 @@ from pathlib import Path
 from . import progress
 from .errors import Refused, Unusable
 from .languages import card_of, of_a_card
-from .read_hf import ADAPTER, INDEX, ONE, read_header, weight_files
+from .read_hf import ADAPTER, INDEX, ONE, read_header, read_index, weight_files, weights_index
 from .refetch import damaged
 
+BYTE_BPE = "vocab.json", "merges.txt"
 SENTENCE_PIECE = "tokenizer.model", "spiece.model"
 SMALL = ["*.json", "*.jinja"]
 FOLDERS = ["*/*"]  # other forms of the model
@@ -47,6 +48,14 @@ class Source:
             if (self.folder / file).is_file():
                 self.check_length(file)
         return [f for f in self.read if not (self.folder / f).is_file()]
+
+    def left_out(self):
+        """A line for a model whose repository or folder holds a second set of weights, which nobody reads."""
+        names = {f.name for f in self.folder.iterdir()} if self.sizes is None else self.sizes
+        if INDEX not in names or ONE not in self.read or weights_index(self.folder, names):
+            return None
+        second = sorted(set(read_index(self.folder).values()).intersection(names))
+        return second and f"The model comes with two sets of weights. The new file is made from {ONE}, which the Transformers library reads too, and not from {files_in_words(second)}."
 
     def check_length(self, file):
         expected = (self.sizes or {}).get(file)
@@ -117,8 +126,7 @@ class Source:
             with ExitStack() as stack:
                 read = reader(stack, self, file, size)
                 header = read_hf.tensor_header(file, size, read, remote=not there.is_file(), source=self)
-                if (self.folder / INDEX).is_file():
-                    read_hf.check_index(file, header, read_hf.read_index(self.folder))
+                read_hf.check_index(file, header, read_hf.weights_index(self.folder, self.sizes))
                 name = choose(list(header))
                 if name is None:
                     return None
@@ -154,7 +162,7 @@ def files_in_words(names):
     return names[0] if len(names) == 1 else f"{len(names)} files of weights"
 
 
-TEXT_FILES = ["config.json", "generation_config.json", "chat_template.jinja", "tokenizer.json",
+TEXT_FILES = ["config.json", "generation_config.json", "chat_template.jinja", "chat_template.json", "tokenizer.json",
               "tokenizer_config.json", "special_tokens_map.json", "added_tokens.json"]
 
 
@@ -190,6 +198,12 @@ def find_model(model, head=False, small=None, *, text_only=False):
     return source
 
 
+def rank_files(folder):
+    if (folder / "tiktoken.model").is_file() and not any((folder / f).is_file() for f in SENTENCE_PIECE):
+        return ("tiktoken.model", *sorted(p.name for p in folder.glob("*.py") if p.is_file()))
+    return ()
+
+
 def ask_server(model, revision=None, small=SMALL):
     try:
         from huggingface_hub import HfApi
@@ -205,6 +219,11 @@ def ask_server(model, revision=None, small=SMALL):
             if name in sizes:
                 small = [*small, name]
                 break
+        else:
+            if "tiktoken.model" in sizes:
+                small = [*small, "tiktoken.model", *(f for f in sizes if f.endswith(".py"))]
+            elif all(f in sizes for f in BYTE_BPE):
+                small = [*small, *BYTE_BPE]
     changed = now.last_modified and now.last_modified.strftime("%Y-%m-%d")
     card = now.card_data.to_dict() if now.card_data else {}
     return Source(download(model, now.sha, small), model, now.sha, changed, sizes, languages=of_a_card(card.get("language")), licence=licence_of(card, f"https://huggingface.co/{model}/blob/{now.sha}/"))

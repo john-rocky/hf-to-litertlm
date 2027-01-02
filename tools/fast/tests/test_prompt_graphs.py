@@ -31,6 +31,21 @@ NAMES = lambda *sizes: {f"prefill_{n}": n for n in sizes}
 
 
 class Lengths(unittest.TestCase):
+    def room(self, backend, context, slots, *lengths):
+        runtime = mock.MagicMock()
+        with (mock.patch.dict(sys.modules, litert_lm=runtime),
+              mock.patch.object(answer_tasks, "sizes_of", return_value=(NAMES(*lengths), slots))):
+            answer_tasks.main("new", context, backend, 1, "")
+        return runtime.Engine.call_args.kwargs["max_num_tokens"]
+
+    def test_shortest_prompt(self):
+        for backend in ("gpu", "cpu"):
+            self.assertEqual(self.room(backend, 256, 260, 260), 260)
+            self.assertEqual(self.room(backend, 256, 4096, 258), 260)
+
+    def test_retry_room(self):
+        self.assertEqual(self.room("cpu", 1024, 32768, 16384, 64), 1024)
+
     def test_which_run(self):
         sizes = NAMES(1024, 512, 256, 128, 64, 32, 16, 8)
         run = lambda *prompts, **more: {int(name[8:]) for name in called(sizes | more, prompts, 2048)}

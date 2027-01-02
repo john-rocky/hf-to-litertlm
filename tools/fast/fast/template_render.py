@@ -9,6 +9,7 @@ import jinja2.ext
 import jinja2.sandbox
 
 from .errors import TemplateError, Unusable
+from .internlm_words import add_bos
 
 SPARK_TOOL = r"{{- '\n' + (tool.function | tojson(separators=(',', ':'))) }}"
 SPARK_VALUE = "{{- '<arg_key>' ~ k ~ '</arg_key><arg_value>' ~ (v if v is string else v | tojson(separators=(', ', ': '))) ~ '</arg_value>' }}"
@@ -84,17 +85,40 @@ def in_words_of_the_runtime(template):
         template = template.replace(SPARK_VALUE, SPARK_VALUE.replace("(separators=(', ', ': '))", ""))
 
     def inside(tag):
+        if tag["raw"]:
+            return tag[0]
         # The runtime sorts a new call's keys, then puts the name first in history.
         if call := re.fullmatch(r"(\{\{-?\s*)(\w+\.function)(\s*\|\s*tojson\s*-?\}\})", tag[0]):
             f = call[2]
             return (call[1] + f"(dict(name={f}.name, arguments={f}.arguments) "
                     f"if {f} | length == 2 and {f}.name is defined and {f}.arguments is defined else {f})" + call[3])
-        text = re.sub(rf"({CHAIN})\.(title|capitalize|lstrip)\(\)", r"(\1 | \2)", tag[0])  # a text has no such method there, but the filters exist
+        # Keep the quotes so calls with string arguments still match.
+        literals = []
+
+        def hide(match):
+            # The runtime finds a method such as replace('a', 'b') on one line only: a line break inside the quotes is written as an escape.
+            literals.append(re.sub(r"(?<!\\)(?:\r\n|\r|\n)", r"\\n", match[0]))
+            return f"'{len(literals)-1}'"
+
+        text = jinja2.lexer.string_re.sub(hide, tag[0])
+        text = re.sub(r"tojson\(\s*ensure_ascii\s*=\s*[Ff]alse\s*\)", "tojson", text)
+        text = re.sub(rf"({CHAIN})\.(title|capitalize|lstrip|upper|lower)\(\)", r"(\1 | \2)", text)
+        # A delimiter in a formatted message. The runtime has split, but no find.
+        def find(match):
+            name, index = match.groups()
+            needle = f"'{index}'"
+            if literals[int(index)] in ("''", '""'):
+                return "0"
+            return f"(({name}.split({needle}) | first | length) if {needle} in {name} else -1)"
+
+        text = re.sub(rf"({CHAIN})\.find\(\s*'(\d+)'\s*\)", find, text)
         while (changed := re.sub(rf"({CHAIN})(?<=\))(?=\[(?!(?:0|-1)\]))", r"(\1)", text)) != text:  # an index behind a call is a fault of syntax there; the common [0] and [-1] it mostly knows
             text = changed
-        return text
+        return re.sub(r"'(\d+)'", lambda m: literals[int(m[1])], text)
 
-    template = re.sub(r"\{[{%].*?[}%]\}", inside, template, flags=re.DOTALL)
+    tag = r"\{[{%](?:" + jinja2.lexer.string_re.pattern + r"""|[^'"])*?[}%]\}"""
+    raw = r"\{%[-+]?\s*raw\s*[-+]?%\}.*?\{%[-+]?\s*endraw\s*[-+]?%\}"
+    template = re.sub(f"(?P<raw>{raw})|{tag}", inside, template, flags=re.DOTALL)
     return re.sub(r"%\}\n\n\Z", "%}\n", template)  # the library drops the last line break of the source before it reads it
 
 
@@ -110,7 +134,71 @@ def none_is_no_list(template, name):
 
 
 
-def read_template(path):
+PLAIN = "{% for m in messages %}{{ m.content if m.content is string else m.content | map(attribute='text') | join }}{% endfor %}"
+
+
+def plain_template(folder):
+    """For a model that only goes on with a text: the text as it is, behind the start token where the tokenizer writes one in front of plain text."""
+    read = lambda name: json.loads((folder / name).read_text(encoding="utf-8")) if (folder / name).is_file() else {}
+    settings = read("tokenizer_config.json")
+    usual = settings.get("bos_token")
+    usual = usual.get("content") if isinstance(usual, dict) else usual
+    starts, start = add_bos(settings), usual
+    if starts is None:
+        start = None
+        from .byte_bpe import tokenizer_file
+        from .find_model import SENTENCE_PIECE
+
+        with tokenizer_file(folder) as path:
+            if not path.is_file() and any((folder / name).is_file() for name in SENTENCE_PIECE):
+                from .sentence_piece import check
+
+                # The converted processor defaults to BOS for Llama and no BOS for T5.
+                return ("{{ bos_token }}" if check(settings) else "") + PLAIN
+            last = (json.loads(path.read_text(encoding="utf-8")).get("post_processor") or {}) if path.is_file() else {}
+        for p in last.get("processors", [last]):
+            if p.get("type") in ("BertProcessing", "RobertaProcessing"):
+                start = p["cls"][0] + (start or "")
+            elif p.get("type") == "TemplateProcessing":
+                prefix = []
+                for part in p["single"]:
+                    if "SpecialToken" not in part:
+                        break
+                    name = part["SpecialToken"]["id"]
+                    special = p.get("special_tokens", {}).get(name, {})
+                    tokens = special.get("tokens") or [name]
+                    if "ids" in special and len(tokens) != len(special["ids"]):
+                        raise Unusable("Give --template FILE. The processor lacks the text of a start token.")
+                    prefix.extend(tokens)
+                if prefix:
+                    start = "".join(prefix) + (start or "")
+        starts = start is not None
+    if not starts:
+        return PLAIN
+    # Another token than the usual one stands in the template by its name.
+    return ("{{ bos_token }}" if start == usual else "{{ " + json.dumps(start, ensure_ascii=False) + " }}") + PLAIN
+
+
+def is_plain(path):
+    return path == "plain" or str(path) == "plain" and not path.exists()
+
+
+def read_example(path):
+    """Keep the message out of the stored template and the command in the file."""
+    if path is None:
+        return None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        raise Unusable(f"Cannot read --example {path} as UTF-8 ({error}).") from None
+    if not text.strip():
+        raise Unusable(f"Give --example a file with one message. {path} is empty.")
+    return text.removesuffix("\n")
+
+
+def read_template(path, folder=None):
+    if folder and is_plain(path):
+        return plain_template(folder)
     try:
         text = path and path.read_text(encoding="utf-8")
         if path and not text.strip():

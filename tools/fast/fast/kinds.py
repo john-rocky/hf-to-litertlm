@@ -44,6 +44,9 @@ def unrolled(ports, tensors):
     for name in names:
         layer, _, role = name.partition(".")
         if f"kv_cache_r_{layer}" in ports:
+            if (role == "a_bias" and f"kv_cache_c_{layer}" in ports and {"unit_q", "unit_k", f"{layer}.rate"} <= names
+                    and (f"{layer}.qkv" in names or all(f"{layer}.{part}" in names for part in "qkv"))):
+                return "Olmicro"
             if role == "beta_bias":
                 return "TinyNX"
             if role == "forget" and f"{layer}.output_gate" in names:
@@ -79,10 +82,64 @@ def check_signatures(names):
     return lengths
 
 
-def check_ports(signature):
+class OtherModel(Refused):
+    front = ""
+
+
+def can_edit(container):
+    """Whether the decoder may stay in place, even for a change to another section."""
+    return not layer_inputs(container, editing=True)
+
+
+def for_edit(where):
+    """Open a file whose decoder can stay in place."""
+    from .container import Container
+
+    container = Container(where)
+    if not can_edit(container):
+        raise OtherModel("For a file with per-layer embeddings, write the decoder anew.")
+    return container
+
+
+def layer_inputs(container, *, editing=False):
+    """The runtime type also names the parent architecture of a fine-tune."""
+    from google.protobuf.message import DecodeError
+    from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
+
+    if not any(s.model_type == "tf_lite_per_layer_embedder" for s in container.sections):
+        return False
+    notes = [s for s in container.sections if s.kind == "LlmMetadataProto"]
+    fields = {"model", "model_name", "name", "model_id"}
+    names = [str(x).strip().lower() for items in [container.system, *(s.items for s in container.sections)]
+             for key, x in items.items() if key.lower() in fields]
+    gemma = any(re.search(r"(?<![a-z0-9])gemma[-_ ]?4(?!\d)", name) for name in names)
+    bolt = r"(?:[^/ ]+/)?(?:nvidia[-_ ]+)?nemotron[-_ .]*3[._]5[-_ ]+bolt[-_ ]+e4b(?:-bf16)?"
+    identified = any(re.fullmatch(bolt, name) for name in names)
+    for section in notes:
+        try:
+            meta = LlmMetadata.FromString(bytes(container.data(section)))
+        except DecodeError:
+            continue
+        template = meta.jinja_prompt_template
+        family = meta.llm_model_type.HasField("gemma4")
+        marker = re.search(r"(?m)^ *Template: Nemotron updated Gemma4 chat template, reasoning-off suffix ablation *$", template)
+        if marker and len(notes) == 1:
+            identified |= family
+        elif (family and not identified) or (identified and re.search(r"(?i)\bgemma[-_ ]?4\b|<\|turn>|<\|channel>thought", template)):
+            gemma = True
+    if editing:
+        return identified and not gemma
+    if gemma:
+        raise OtherModel("This tool does not rewrite Gemma 4.")
+    if not identified:
+        raise OtherModel("The file with per_layer_embeddings does not identify the supported decoder.")
+    return True
+
+
+def check_ports(signature, groups=False):
     """Raises Refused where a graph has other inputs or results than a plain decoder."""
     for ports, known, word in ((signature.inputs, PLAIN, "takes the input"), (signature.outputs, RESULTS, "gives the result")):
-        strange = [name for name in ports if not known.match(name)]
+        strange = [name for name in ports if not known.match(name) and not (groups and ports is signature.inputs and name == "per_layer_embeddings")]
         if "kv_cache_r_seen" in strange:
             raise Refused("The decoder carries a position counter (kv_cache_r_seen) between calls. Keep the original file or use a decoder that takes positions as input.")
         if "hidden" in strange and ports is signature.outputs:

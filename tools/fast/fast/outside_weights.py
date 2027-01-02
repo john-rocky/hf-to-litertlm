@@ -27,6 +27,7 @@ from .fields import Graph, content, open_graph
 from .old_graph import OUTSIDE
 from .origin import copied
 from .regraph import listed, read_tables, scale_tensors, written
+from .stop_list import StopList
 
 OP, TYPE = tfl.BuiltinOperator, tfl.TensorType
 MEDIA = "vision", "audio"  # in the model types of their graphs
@@ -474,9 +475,11 @@ def told(name, part):
     return text + (". A CPU now rounds the other factor of some products to 8 bits too, so its answers can differ. On a CPU, go on with OLD" if part.rounds else "")
 
 
-def in_16_bits(notes):
+def in_16_bits(name, notes):
     """Whether these notes of a section ask a GPU for 16-bit numbers: fp16, float16, fp16_fp32_accum."""
-    return "16" in str(notes.get("prefer_activation_type", ""))
+    backends = str(notes.get("backend_constraint", "")).lower()
+    return (name != "tf_lite_vision_adapter" and ("cpu" not in backends or "gpu" in backends)
+            and "16" in str(notes.get("prefer_activation_type", "")))
 
 
 class Moved:
@@ -494,12 +497,12 @@ class Moved:
                 raise Refused(f"The file has two graphs of the kind {what}, and weights outside belong to one.")
             graph = open_graph(container, s)
             if s.model_type in weights:
-                self.reasons.append(f"The {what} keeps its weights outside already." + (" It also asks a GPU for 16-bit numbers, and with both a GPU read a page wrongly in our test." if in_16_bits(s.items) else ""))
+                self.reasons.append(f"The {what} keeps its weights outside already." + (" It also asks a GPU for 16-bit numbers, and with both a GPU read a page wrongly in our test." if in_16_bits(s.model_type, s.items) else ""))
             elif why := obstacle(read_tables(graph)):
                 self.reasons.append(f"The {what} stays as it is. {why}")
             elif (part := apart(graph)) and stays(s.model_type, part):
                 self.reasons.append(f"The {what} keeps its matrices, because LiteRT-LM always computes it on a CPU, which would round more with them outside.")
-            elif part and in_16_bits(s.items):
+            elif part and in_16_bits(s.model_type, s.items):
                 # LightOnOCR-3-0.8B then had 86 of 2,168 letters wrong on the GPU of an Apple M4 Max, and none with the matrices inside (0.21.0, January 2, 2027).
                 self.reasons.append(f"The {what} keeps its matrices, because the file asks a GPU for 16-bit numbers there. With both, a GPU read a page wrongly in our test.")
             elif part:
@@ -507,6 +510,7 @@ class Moved:
             else:
                 self.reasons.append(f"The {what} has no matrix that this form can move. It takes those of {LEAST:,} bytes or more that only products and convolutions read, "
                                     "and leaves a matrix of 16 bits in the graph.")
+        self.stops = StopList(container)
         self.version = max(tuple(container.version), pack.VERSION) if self.parts else container.version
 
     def output_bytes(self):
@@ -518,6 +522,7 @@ class Moved:
         reasons = self.reasons or ([] if self.parts else ["The file has no graph for pictures or sound."])
         return {"tool": tool(), "versions": versions(), "taken": False, "asked_for": [FORM], "changed": bool(self.parts),
                 "rewrite": "weights" if self.parts else "none", "why_not": None if self.parts else " ".join(reasons), "stays": self.reasons,
+                **(self.stops.report() if self.parts else {}),
                 "moved_bytes": {s.model_type: part.size for s, part in self.parts.items()},
                 "inside_bytes": {s.model_type: part.inside for s, part in self.parts.items()},
                 "cpu_rounds_more": sorted({asks(s.model_type) for s, part in self.parts.items() if part.rounds}),
@@ -527,7 +532,8 @@ class Moved:
         if report["why_not"]:
             yield "what      " + report["why_not"]
             return
-        yield "what      Matrices of these graphs get a section of their own, with the same numbers. Every other section is copied."
+        rest = "" if self.stops.section else " Every other section is copied."
+        yield "what      Matrices of these graphs get a section of their own, with the same numbers." + rest
         for s, part in self.parts.items():
             yield f"outside   {told(s.model_type, part)}"
         for sentence in report["stays"]:
@@ -541,6 +547,8 @@ class Moved:
                 parts += [(s.number, s.items, part.graph), ("TFLiteWeights", {"model_type": s.items["model_type"]}, part.weights)]
             else:
                 parts.append((s.number, s.items, lambda s=s: [old.data(s)]))
+        if self.stops.section:
+            parts = self.stops.parts(parts)
         return pack.write_sections(path, parts, copied(old.system, origin), self.version)
 
     def compare(self, path):
@@ -563,6 +571,8 @@ class Moved:
                 if weights.kind != "TFLiteWeights" or plain(weights) != {"model_type": a.items["model_type"]} or sized(weights) != part.size:
                     raise Refused(f"The weights of {a.model_type} are missing.")
                 check(open_graph(old, a), open_graph(new, b), part.size)
+            elif a is self.stops.section:
+                self.stops.check(new)
             elif digest(old, a) != digest(new, b):
                 raise Refused(f"The section {a.kind} changed.")
         return {"same": True, "sections": len(old.sections)}

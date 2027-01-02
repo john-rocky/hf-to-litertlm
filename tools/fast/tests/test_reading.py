@@ -395,6 +395,17 @@ class Pieces(unittest.TestCase):
 
 
 class Read(unittest.TestCase):
+    def test_options_between_file_names(self):
+        from argparse import ArgumentParser
+
+        parser = ArgumentParser()
+        reading.add_read_command(parser.add_subparsers())
+        args = parser.parse_args(["read", "file", "--cpu", "pieces", "--front", "some text", "out"])
+        self.assertEqual((args.file, args.pieces, args.out, args.cpu, args.front), ("file", "pieces", "out", True, "some text"))
+        self.assertIsNone(parser.parse_args(["read", "replies"]).out)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parser.parse_args(["read", "file", "pieces"])
+
     def test_only_a_complete_result_gets_the_name(self):
         from fast.new_file import whole_or_none
 

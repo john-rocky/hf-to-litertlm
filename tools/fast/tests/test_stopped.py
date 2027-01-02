@@ -76,7 +76,7 @@ class Stopped(unittest.TestCase):
             with (mock.patch.object(check_template.importlib.util, "find_spec", return_value=True),
                   mock.patch.object(check_template, "small_model") as small):
                 small.return_value.__enter__.return_value = "small"
-                chat = mock.Mock(offers_tools=False, behind_mark="")
+                chat = mock.Mock(offers_tools=False, behind_mark="", one_question=False, example=None)
                 chat.cases.return_value = chat.read_again.return_value = []
                 with self.assertRaisesRegex(NotFinished, "system ended"):
                     check_template.check_template(None, None, None, chat)
@@ -88,7 +88,8 @@ class Stopped(unittest.TestCase):
         runtime = mock.MagicMock()
         engine = runtime.Engine.return_value.__enter__.return_value
         engine.create_conversation.side_effect = RuntimeError("DEADLINE_EXCEEDED: Session 3 made no progress for 10m")
-        with mock.patch.dict(sys.modules, litert_lm=runtime), self.assertRaisesRegex(RuntimeError, "no progress"):
+        with (mock.patch.dict(sys.modules, litert_lm=runtime), mock.patch.object(answer_tasks, "sizes_of", return_value=({}, 512)),
+              self.assertRaisesRegex(RuntimeError, "no progress")):
             answer_tasks.main("new", "512", "cpu", "2", str(len(answer_tasks.SENTENCES)))
         engine.create_session.assert_not_called()
 
@@ -240,7 +241,7 @@ class Stopped(unittest.TestCase):
                   mock.patch.object(check_original.cpu_budget, "checking", return_value=nullcontext(1)),
                   mock.patch.object(check_original, "compare_with_original", side_effect=error)):
                 original = mock.MagicMock()
-                original.config.hybrid = original.config.inkling = None
+                original.config.hybrid = original.config.inkling = original.config.sage = None
                 _, line = next(check_original.ends_told(check_original.checks("file", mock.Mock(), original, 1)))
             self.assertFalse(line.details["finished"])
             self.assertIn(words, line.sentence)

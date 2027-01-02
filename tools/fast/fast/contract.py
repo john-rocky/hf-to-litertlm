@@ -255,6 +255,10 @@ def oldest_runtime(model, *, cpu=False, runtime=None):
         return first
     from .kv_cache import PORTS
 
+    if "decode" in model.signature_names and "per_layer_embeddings" in model.signature("decode").inputs:
+        if runtime and version(runtime) < version("0.21.0"):
+            raise Unusable("Use LiteRT-LM 0.21.0 or later with per-layer embeddings.")
+        return "0.21.0"
     if "decode" in model.signature_names and any(n.startswith(PORTS) and t.type == "INT8" for n, t in model.signature("decode").inputs.items()):
         return LONG_STEP
     if cpu:

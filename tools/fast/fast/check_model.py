@@ -40,6 +40,9 @@ class AgainstTheOriginal(Comparison):
         from .check_half import for_cpu
 
         file = for_cpu(file)
+        if original.config.channels_apart:
+            from .check_olmicro import states
+            states(file.decoder, original.config)
         super().__init__(file, file, threads)
         for program in self.programs[file].values():
             program.reference = True
@@ -47,6 +50,10 @@ class AgainstTheOriginal(Comparison):
                 boundaries(program, required=True)
         from .check_cache import balanced
         self.original = balanced(file, original, cache=True)
+        self.dash = getattr(original.config, "dash", False)
+        if self.dash:
+            # The synthetic prefix is unmarked. Page transitions are tried in prove_model.
+            self.text.tokens[self.text.tokens == original.config.page_id] = 0
         if 0 < original.config.window < self.size:
             self.decode_positions.add(original.config.window)
 
@@ -70,7 +77,7 @@ class AgainstTheOriginal(Comparison):
         # A recurrent gate can nearly silence the changed projection on the last token.
         # Try the same fault at the other decode positions before lowering the limit.
         if self.original.config.linear_heads and max(self.wrong.gaps.values()) <= LIMIT:
-            extra = [Question(self.wrong.program, at, wrong=True) for at in sorted({0, self.size // 2} - {self.wrong.start})]
+            extra = [Question(self.wrong.program, at, wrong=self.wrong.wrong) for at in sorted({0, self.size // 2} - {self.wrong.start})]
             if extra:
                 self._ask(extra)
                 self.wrong = max([self.wrong, *extra], key=lambda q: max(q.gaps.values()))
@@ -102,6 +109,10 @@ class AgainstTheOriginal(Comparison):
         for layer, pair in enumerate(caches):
             if layer in c.conv_layers:
                 continue
+            if getattr(c, "dash", False):
+                from .check_ocr_dash import index_states
+                for name, x in index_states(layer, pair[2]):
+                    rows[name] = x.swapaxes(0, 1).astype("f4").reshape(n, 1, 1, -1)
             for part, x in zip("kv", pair):
                 name = f"kv_cache_{part}_{layer}"
                 shape = slots_first(np.empty(programs["decode"].port(name)[1], "?"), programs["decode"].slots, name, self.new).shape[1:]
@@ -163,7 +174,7 @@ class AgainstTheOriginal(Comparison):
         return decoder(c, numbers, copies(h) if wide else h, positions, np.arange(n), np.tri(n, dtype="?"),
                        None if wide else empty, None if wide else empty, in_32_bits=not wide or bool(c.parts),
                        history=history if wide else initial, ends=ends, stand=positions, observe=observe,
-                       on_best=None if wide else self._observe)
+                       on_best=None if wide else self._observe, small_steps=numbers.by_series)
 
     def _judge(self, limit):
         immediate = hard_fault(self, limit)
@@ -271,6 +282,11 @@ class Numbers:
         if original.config.mixture:
             original = replace(original, config=placement(original.config, self.experts))
         self.original, self.pool, self.wanted = original, pool, wanted
+        self.by_series = False
+        if original.config.channels_apart:
+            from .check_conditions import _open
+            from .mamba_step import small_steps
+            self.by_series = small_steps(original.config, _open(file).signature("decode").graph)
         self.parts = {name: (stack, first, rows) for name, stack, first, rows in product_rows(file.decoder, original, original.config, self.experts)}
         self.input, self.products = None, {}
         self.remember = self.orders = None
@@ -283,8 +299,10 @@ class Numbers:
             return lambda x: self.mixture(name.removesuffix(".moe"), x)
         if name in self.parts:
             return Part(self, name)
-        if name.endswith((".q_bias", ".k_bias", ".v_bias")):
-            return np.float32(0)  # the products hold it already
+        if name.endswith("_bias") and (part := self.parts.get(name.removesuffix("_bias"))):
+            # A projection can include the bias. A recurrent time offset such as a_bias is separate.
+            if any(m.bias is not None for m in part[0]):
+                return np.float32(0)
         return np.frombuffer(self.original.vectors[name].codes(0, 1), "<f4")
 
     def mixture(self, layer, x):

@@ -1,10 +1,18 @@
 """Invalid nested settings should identify the offending field."""
 import json
+import unittest
 
-from fast import check_checkpoint, check_rounding, read_hf
+from fast import check_checkpoint, check_rounding, hf_config, read_hf
 from fast.errors import Refused
 from tests import corrected_model
 from tests.test_original import Folder, write_original
+
+
+class Silent(unittest.TestCase):
+    def test_both_readers_know_the_same_names(self):
+        """A setting that the writer takes in silence must not stop the check of the finished file."""
+        known = check_checkpoint.METADATA | check_checkpoint.OPTIONS | {"architectures"}
+        self.assertEqual(hf_config.SILENT - known, set())
 
 
 class Nulls(Folder):

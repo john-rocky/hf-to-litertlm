@@ -183,7 +183,7 @@ class Routing(unittest.TestCase):
                 ids, shares = grouped_experts.choice(scores, m, correction)
                 self.assertEqual(ids[0].tolist(), [0, 1])
                 self.assertEqual(ids[1].tolist(), [2, 3] if m.bias else [3, 2])
-                def trial(*args):
+                def trial(*args, softmax=False):
                     yield scores, correction, ids
                 calls = []
                 run = simulate.run

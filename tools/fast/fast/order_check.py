@@ -236,6 +236,9 @@ def compare(before, after, *, headers_only=False):
 def files(old, new):
     """Compare every graph with its trailing buffers and all other section bytes."""
     from .pack import MADE
+    from .stop_list import KIND, StopList
+    from .thought_marks import matches
+    marks = matches(old, new, lines=False)
     ignored = {"uuid", "creation_timestamp", *MADE}
     system = lambda c: {k: v for k, v in c.system.items() if k not in ignored}
     require(old.version == new.version and system(old) == system(new), "The file version or model notes changed.")
@@ -246,6 +249,11 @@ def files(old, new):
         if a.kind == "TFLiteModel":
             if old.data(a) != new.data(b):
                 compare(old.data(a), new.data(b))
+        elif a.kind == KIND:
+            plan = StopList(old, only=None)
+            require((not plan.token or marks) and (plan.packed or old.data(a)) == new.data(b), f"Section {i} differs from the planned reply settings.")
+        elif marks and a.kind == "HF_Tokenizer_Zlib":
+            continue
         else:
             require(old.data(a) == new.data(b), f"Section {i} changed.")
 

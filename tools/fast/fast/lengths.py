@@ -59,6 +59,9 @@ def other_sizes(c, *, proof=True):
         heads.update((count, count + j, count + 2 * j))
         groups.add(count // j)
     wide = set(range(0, c.input_width + 1, c.hidden)) | {c.input_width}  # where the vectors of a wide input begin
+    if c.layer_width:
+        wide.update({c.layers, c.full_width, c.full_width // 2, *(n * c.full_width for n in heads)})
+        wide.update(n * c.layer_width for n in range(1, c.layers + 1))
     if c.places:
         wide.add(c.hidden + 4)
         if c.vectors_between:
@@ -124,7 +127,12 @@ def prompt_sizes(c, tokens):
 def short_cache(c, tokens):
     """{slots: fewer slots}, Unsure where the length of the cache is another size as well. Slots have to stay outside a window. A table with a row
     for every position keeps its rows, for the positions stay those of the long cache."""
+    if getattr(c, "dash", False) or getattr(c, "alibi", ""):
+        # The block thresholds and the two position tables use absolute slots.
+        return {}
     prompt, beside = prompt_sizes(c, tokens), tokens + 67
+    if c.cache == getattr(c, "learned_positions", 0):
+        return {}
     if c.cache <= c.window + (beside if c.linear_heads else 2 * beside):
         return {}
     short = free(c, c.window + beside, prompt)
@@ -224,7 +232,7 @@ class ProofLengths:
         return replace(c, cache=sizes.get(c.cache, c.cache))
 
 
-def rename(graph, other, tokens, others, few, kept=0):
+def rename(graph, other, tokens, others, few, kept=0, rotary_tail=False):
     """Gives a prompt graph for `tokens` tokens the length `few`. `other` is the graph of the same file for `others` tokens.
 
     Raises NotAlike where the graphs do not have the same operators, or differ in a number that does not go with the length."""
@@ -253,7 +261,7 @@ def rename(graph, other, tokens, others, few, kept=0):
         if x.type != y.type or len(x.shape) != len(y.shape) or holds_numbers(x) != holds_numbers(y):
             raise NotAlike
         if (holds_numbers(x) and x.type in ("INT32", "FLOAT32") and len(x.shape) == 3 and x.shape[:2] == (1, tokens)
-                and y.shape == (1, others, x.shape[-1]) and (x.shape[-1] <= 4 or kept and x.type == "FLOAT32")):
+                and y.shape == (1, others, x.shape[-1]) and (x.shape[-1] <= 4 or (kept or rotary_tail) and x.type == "FLOAT32")):
             # Expert choices and the fixed tails of rotary tables repeat a row.
             a, b = x.values(), y.values()
             if not np.all(a == a[:, :1]) or not np.all(b == a[:, :1]):

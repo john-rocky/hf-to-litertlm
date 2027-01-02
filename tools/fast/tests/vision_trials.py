@@ -65,6 +65,8 @@ def geometry(config, size, outer):
         return replace(c, text=64, layers=2 if c.deepstack else 1, deepstack=(0, 1, 2) if c.deepstack else ())
     text.hidden = outer["projector_config"]["n_embed"]
     c = ocr_eye.settings(config, text, [int(size)], 8, frozenset())
+    if isinstance(c, ocr_eye.QueryVision):
+        return replace(c, text=64, layers=2, global_layers=(1,), query_layers=2)
     return replace(c, text=64, layers=2, global_layers=(1,), clip_layers=1)
 
 

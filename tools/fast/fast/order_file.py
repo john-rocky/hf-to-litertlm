@@ -8,6 +8,7 @@ from litert_lm_builder import tflite_schema_py_generated as tfl
 from . import order_runtime, pack
 from .container import Container, Source
 from .errors import Refused
+from .kinds import for_edit
 from .old_graph import Model
 from .order import arrange
 from .order_check import compare, fields, read
@@ -238,7 +239,7 @@ def preview(path, planned=None, runtime=None):
         if planned is not None:
             yield planned
             return
-        container = Container(path)
+        container = for_edit(path)
         for section in container.sections:
             if section.kind == "TFLiteModel":
                 yield Model(container.source, section.begin)
@@ -260,8 +261,9 @@ def write(a, report):
     from .check_answers import answers
     from .order_check import files
     from .origin import graph_words, of_a_file
+    from .stop_list import StopList, returned
 
-    container = Container(a.old)
+    container = for_edit(a.old)
     container.check_hashes()
     counts = report['steps'] = {}
     ready = list(parts(container, counts, a.runtime))
@@ -269,6 +271,14 @@ def write(a, report):
         raise Refused("The file has no callable graph.")
     for name, (old, new) in counts.items():
         print(f"steps     {name} {old} -> {new}")
+    stops = StopList(container, only=None)
+    report.update(stops.report())
+    if marks := report.get("thought_marks"):
+        print(f"thoughts  {marks}")
+    if stops.section:
+        ready = stops.parts(ready)
+    if "stop_list" in report:
+        print(f"stops     {report['stop_list']['what']}")
     waiting = waiting_name(a.new)
     report.update(changed=True, rewrite="order")
     origin = of_a_file(a, pack.digest_of(a.old))
@@ -283,8 +293,10 @@ def write(a, report):
             old = answers(a.old, threads=a.threads)
             new = answers(waiting, threads=a.threads)
             from .coverage import ordered_answers
-            report["test"] = ordered_answers(old, new)
-            if old[:3] != new[:3]:
+            same = returned(a.old, waiting)
+            passed = old[1:3] == new[1:3] and [x[::2] for x in old[0]] == [x[::2] for x in new[0]] and all(same(x[1], y[1]) for x, y in zip(old[0], new[0]))
+            report["test"] = ordered_answers(old, new, passed)
+            if not passed:
                 raise Refused("The CPU answers changed after arranging the graph.")
         output['passed'] = True
     from .coverage import finish

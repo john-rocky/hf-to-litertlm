@@ -14,6 +14,11 @@ def route(scores, mixture, bias):
     if mixture.experts != mixture.padded:
         scores = scores[:, :mixture.experts]
         scores = torch.where(torch.isfinite(scores), scores, -65504.)
+    if mixture.minimum:
+        probabilities = scores.softmax(1)
+        order = torch.argsort(probabilities + bias.reshape(-1), descending=True, stable=True)[:, :mixture.chosen]
+        top = probabilities.gather(1, order)
+        return order, top / top.sum(1, keepdim=True).clamp_min(mixture.minimum)
     ranked = scores
     if mixture.shares == "sigmoid":
         scores = torch.sigmoid(scores)
@@ -26,8 +31,10 @@ def route(scores, mixture, bias):
     if mixture.shares == "sigmoid":
         if mixture.total:
             top = top / (top.sum(1, keepdim=True) + mixture.epsilon) * mixture.total
+        elif mixture.share_scale != 1:
+            top = top * mixture.share_scale
     elif mixture.shares == "all":
-        top = scores.softmax(1).gather(1, order)
+        top = scores.softmax(1).gather(1, order) * mixture.share_scale
     else:
         top = top.softmax(1)
     return order, top

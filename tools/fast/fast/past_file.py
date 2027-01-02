@@ -5,6 +5,7 @@ from .past import COST, NAME
 from .past_template import update
 from .plans import CopySections
 from .report import tool, versions
+from .stop_list import StopList
 
 
 class Past(CopySections):
@@ -21,11 +22,14 @@ class Past(CopySections):
             raise Refused("Keep OLD for image or audio input. Replaying a turn would process the media twice.")
         self.start = update(meta)
         self.runtime = pack.oldest_runtime(container, meta.min_runtime_version)
-        super().__init__(container, {section: meta.SerializeToString(deterministic=True)})
+        data = meta.SerializeToString(deterministic=True)
+        self.stops = StopList(container, data)
+        super().__init__(container, {section: self.stops.packed or data})
 
     def report(self):
         return {
             "tool": tool(), "versions": versions(), "taken": False, "changed": True, "rewrite": "past",
+            **self.stops.report(),
             "meant_for": {"oldest_runtime": self.runtime},
             "past": {"start": self.start, "end": "", "channel": NAME}, "look_at": [COST],
             "needs": {"output_bytes": self.output_bytes(), "with_test": {"temporary_disk_bytes": 0}},

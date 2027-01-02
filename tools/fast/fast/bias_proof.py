@@ -261,7 +261,10 @@ def guard(model):
     if MOE in model.codes:
         for name in model.signature_names:
             for choice in choices(model.signature(name).graph):
-                if (t := choice.correction) is not None and t.place:
+                t = choice.correction
+                if t is not None and choice.kind(choice.made.get(choice.uncorrected)) == "SOFTMAX":
+                    raise Refused("The corrected softmax router needs 32-bit activations because its selected probabilities can all round to zero.")
+                if t is not None and t.place:
                     x = t.values()
                     if centred(x, automatic=True) is not x:
                         raise Refused(f"The expert router loses score differences in 16 bits. Keep 32-bit activations. "

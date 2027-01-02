@@ -181,7 +181,7 @@ def opened(path):
     return Model(container.source, section.begin, lambda group: container.weights_of(section.model_type))
 
 
-def stored(model, matrices):
+def stored(model, matrices, *, prompt_omits=()):
     """Recover every named part from each signature. Check duplicate bindings and scales."""
     found = {}
     for signature in model.signature_names:
@@ -202,6 +202,8 @@ def stored(model, matrices):
                     found[name] = m
                     seen.add(name)
                     start += shape[0]
+        if signature != "decode":
+            seen.update(prompt_omits)
         if missing := set(matrices) - seen:
             raise Refused(f"{signature} lacks {min(missing)}.")
     return found
@@ -232,10 +234,15 @@ def check(path, original, threads):
 
     file = File(path)
     if file.activation_note not in precision.FULL or file.half_products:
-        raise Refused("Small hybrids need 32-bit activations and products.")
+        raise Refused("This check needs 32-bit activations and products.")
     model = opened(path)
     c = original.config
-    found = stored(model, original.weights | original.vectors)
+    sage = getattr(c, "sage", False)
+    if sage and any(op.kind == "FULLY_CONNECTED" and len(op.inputs) > 2 and op.inputs[2] is not None
+                    for name in model.signature_names for op in model.signature(name).graph.operators):
+        yield "weights", Line(False, "A Sage-NCP product has an extra bias.")
+        return
+    found = stored(model, original.weights | original.vectors, prompt_omits=("head", "decoder_norm") if sage else ())
     bits = found["0.q"].bits
     with ThreadPoolExecutor(threads) as pool:
         want = dict(rounded(original.weights, bits, pool, table=found["embed"].bits, output=found["head"].bits)) | original.vectors
@@ -250,12 +257,16 @@ def check(path, original, threads):
 
     programs = {name: Program(file.decoder, name) for name in model.signature_names}
     for program in programs.values():
-        program.document_mask = bool(c.lexical)
+        program.document_mask = not sage and bool(c.lexical)
     kernels = compare_conditions(None, file)
     if kernels is None or kernels.passed:
         kernels = compare_kernels(programs.values(), threads)
     yield "kernels", kernels
     if not kernels.passed:
+        return
+    if sage:
+        from .sage_reference import check_written
+        yield from check_written(file, original, found, programs, threads)
         return
     w = {name: unpack(value) for name, value in found.items()}
     keys = reference.keys_of(original)

@@ -120,7 +120,7 @@ class Lfm(Folder):
 
     def test_lengths(self):
         c = replace(to_config(SETTINGS, 4096), prefill_input="tokens")
-        self.assertEqual(prompt_lengths.of_a_new_file(c), [1024, 128, 64, 16])
+        self.assertEqual(prompt_lengths.of_a_new_file(c), [1024, 128])
         with self.assertRaisesRegex(prompt_lengths.BadLengths, "1024"):
             prompt_lengths.check([2048], c)
 

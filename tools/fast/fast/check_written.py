@@ -22,7 +22,8 @@ def test(a, path, matrices, chat, original, report, clock, by_text, author=None,
         same = report["same_weights"] = compare_file(path, matrices, graph)
     else:
         cpu_table = CPU_TABLE in getattr(a, "form", ())
-        same = report["same_weights"] = compare(path, matrices, graph, original.config.parts, cpu_table=cpu_table)
+        same = report["same_weights"] = compare(path, matrices, graph, original.config.parts, cpu_table=cpu_table,
+                                               by_index=original.config.channels_apart, config=original.config)
     clock.stop("read again")
     result = "every byte as computed" if same["same"] else same["after"].get("why", "NOT as computed")
     print(f"numbers   {same['before']['matrices']} matrices and rows, read again from the new file: {result}", flush=True)
@@ -57,9 +58,15 @@ def test(a, path, matrices, chat, original, report, clock, by_text, author=None,
         yield "opens", opens_alone(path, reason_not_to_ask(a))
 
     for name, line in ends_told(lines()):
+        if "runtime_bytes" in line.details:
+            line = check_memory.with_example(line, getattr(a, "example", None))
         stopped = not line.details.get("finished", True)
         word = line.details.get("status") or (("ok" if line.details.get("shown", True) else "--") if line.passed else "STOPPED" if stopped else "FAILED")
-        print(f"look at   {line.sentence}" if name == "look at" else f"{name:9} {word:7} {line.sentence}", flush=True)
+        sentence = line.sentence
+        if "runtime_bytes" in line.details and original_side.folder.get():
+            # The parent gives the file its final name and updates the report.
+            sentence = sentence.replace(line.details["retry"], "the same command")
+        print(f"look at   {sentence}" if name == "look at" else f"{name:9} {word:7} {sentence}", flush=True)
         clock.stop(name)
         report["test"]["checks"].append({"name": name, "passed": line.passed, "sentence": line.sentence, "seconds": clock.parts[name]} | line.details)
         if "cache_clipping" in line.details and "kv_cache" in report:
@@ -91,21 +98,31 @@ def test(a, path, matrices, chat, original, report, clock, by_text, author=None,
     return True
 
 
-def compare(path, matrices, graph=None, parts=(), *, cpu_table=False):
+def compare(path, matrices, graph=None, parts=(), *, cpu_table=False, by_index=False, config=None):
+    """`by_index`: the decoder is found by the numbers of its tensors in the proved graph, where no other reader of this tool knows its layers."""
     before = collected(matrices) if all(hasattr(m, "codes_hash") for m in matrices.values()) else weights_hash(matrices)
     try:
         if parts:
+            from .hybrid_proof import opened
             from .pass_checks import stored
+            if graph is not None:
+                opened(path).check_constants(Model(Source(graph)))
             after = weights_hash(stored(path, matrices))
             return {"before": before, "after": after, "same": before == after}
-        if graph is not None and ("output_query" in matrices or any(n.endswith(".kva") for n in matrices)):
+        if graph is not None and (any(n in matrices for n in ("output_query", "fusion_alpha", "0.idx_k")) or any(n.endswith(".kva") for n in matrices) or by_index):
             from .bailing_file import reread
             new = reread(path, graph, matrices)
         else:
             new = read(path)
+            if graph is not None:
+                new.model.check_constants(Model(Source(graph)))
+            if new.config.alibi:
+                from .check_classic import check_alibi
+                check_alibi(new.model, new.config, new.config.activation_note)
+        if getattr(config, "dash", False):
+            from .check_ocr_dash import check_marker
+            check_marker(new.model.signature("decode"), config)
         each_once(new.model.table)
-        if graph is not None:
-            new.model.check_constants(Model(Source(graph)))
         if cpu_table:
             from .embedder import table_of
             from .places import width

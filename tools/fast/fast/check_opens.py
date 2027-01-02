@@ -11,7 +11,7 @@ from typing import NamedTuple
 
 from . import progress
 from .check import _own_process
-from .answer_tasks import SENTENCES
+from .answer_tasks import CHAT, SENTENCES
 from .check_answers import _adapter, broken_kernel
 from .check_file import Line
 from .check_stopped import LATE, Limit, TooSlow, context_limit, decoded, delegate_status, gpu_trouble, resource_issue, twice
@@ -21,8 +21,16 @@ REFUSAL = "Following operations are not supported by GPU delegate"
 OPERATOR = re.compile(r"[A-Z][A-Z_0-9.]*: .+")
 PATH_NAMES = {"cpu": "a CPU", "metal": "Metal", "opencl": "OpenCL"}
 OPENED = "The GPU path of this machine opened the file whole"
+TOKENS = 6  # of the short answer
 OPEN_CHECK = "the check opens: the released runtime opens the new file on its GPU path"
 NOW = "Keep the old file for this GPU and report the unsupported operators if this tool wrote the new one."
+
+NOT_IN_16_BITS = "Do not use the new file on this GPU unless it answers there in 32 bits."
+
+
+def now(line):
+    """What to do after a failure. Only a file that the GPU did not open has operators to report."""
+    return NOT_IN_16_BITS if line.details["opened"] else NOW
 
 
 class Probe(NamedTuple):
@@ -32,6 +40,7 @@ class Probe(NamedTuple):
     reasons: tuple = ()
     says: str | None = None
     broken: bool = False  # a kernel of the file does not compile, which is no matter of the machine
+    chat: str | None = None  # the beginning of a reply behind the chat template
 
 
 def _line(probe, begin, passed=None, sentence=None):
@@ -76,6 +85,8 @@ def check_opens(old, new, gpu=False, no_gpu=False, *, threads=None, asked=False)
     if threads is None:
         progress.step(OPEN_CHECK, f"up to {_timeout(size):.0f} seconds")
     probe = _probe(new, size, threads)
+    if probe.opened and overflowed(probe.chat):
+        return _compared(probe, old, new, size, threads, begin)
     if asked and isinstance(probe.sentence, TooSlow):
         probe = _probe(new, size, threads)
         if isinstance(probe.sentence, TooSlow):
@@ -109,12 +120,36 @@ def check_opens(old, new, gpu=False, no_gpu=False, *, threads=None, asked=False)
     return _line(probe, begin, probe.opened)
 
 
+def repeated(text):
+    """One token, as many times as the check asks for. A GPU says this too when its numbers ran over: then it picks the first token of the vocabulary."""
+    return bool(text) and text == text[:len(text)//TOKENS]*TOKENS
+
+
+def overflowed(text):
+    """The first token of the vocabulary can also end a reply, as in Granite 3.3, and then nothing is left of it. None: the chat could not be asked."""
+    return text == "" or repeated(text)
+
+
+def _compared(probe, old, new, size, threads, begin):
+    """Only a file that says something else on a CPU is at fault: a small model can repeat itself."""
+    other = _probe(new, size, threads, on_cpu=True)
+    if not other.chat or repeated(other.chat):
+        return _line(probe, begin, True)
+    words = f"asked in a chat, the file answers {probe.chat!r} on this GPU and {other.chat!r} on the CPU"
+    if old is not None:
+        before = _probe(old, Path(old).stat().st_size, threads)
+        if overflowed(before.chat):
+            return _line(probe, begin, True, f"{words}. The old file does no better on this GPU, so use neither there.")
+    return _line(probe, begin, False, f"{words}. Its numbers may not fit 16 bits. To find out, ask it with "
+                                      "litert-lm run FILE --backend gpu --activation-data-type fp32.")
+
+
 def _timeout(size):
     return 180 + 60 * size / 1_000_000_000
 
 
-def _probe(path, size, threads=None):
-    command = [sys.executable, "-m", __name__, str(Path(path).absolute())]
+def _probe(path, size, threads=None, on_cpu=False):
+    command = [sys.executable, "-m", __name__, str(Path(path).absolute()), *(["cpu"] if on_cpu else [])]
     env = os.environ | {"MESA_SHADER_CACHE_DISABLE": "true"}
     if threads is not None:
         env["LP_NUM_THREADS"] = str(threads)
@@ -125,10 +160,9 @@ def _probe(path, size, threads=None):
                           cwd=Path(__file__).resolve().parents[1]) as process:
             stdout, stderr = process.communicate(timeout=_timeout(size))
     except subprocess.TimeoutExpired as why:
-        log = why.stderr or ""
-        if isinstance(log, bytes):
-            log = log.decode(errors="replace")
-        return _broken(log) or Probe(None, "the GPU open check reached its time limit.", _adapter(log))
+        said, log = (x.decode(errors="replace") if isinstance(x, bytes) else x or "" for x in (why.stdout, why.stderr))
+        probe = _result(1, said, log)  # the answer before the chat stands
+        return probe if probe.opened or probe.broken else Probe(None, "the GPU open check reached its time limit.", _adapter(log))
     except OSError as error:
         return Probe(None, resource_issue(error) or "the GPU open process could not start.")
     return _result(process.returncode, *decoded(process.returncode, stdout, stderr))
@@ -143,17 +177,22 @@ def _result(code, stdout, stderr):
     if broken := _broken(stderr):
         return broken
     adapter = _adapter(stderr)
+    said, asked = {}, False
+    for line in stdout.splitlines():
+        what, _, text = line.partition(" ")
+        asked |= what == "TALK"
+        if what in ("OPEN", "CHAT"):
+            try:
+                text = json.loads(text)
+            except ValueError:
+                continue
+            if isinstance(text, str) or what == "CHAT" and text is None:
+                said[what] = text
+    if "OPEN" in said and (code == 0 or asked and "CHAT" not in said):  # a chat that ends the process is no matter of the graph
+        where = f" ({adapter['name']})" if adapter else ""
+        software = ", using a software driver on the CPU" if adapter and adapter["software"] else ""
+        return Probe(True, f"the runtime opened the whole file on its GPU path{where} and answered{software}.", adapter, says=said["OPEN"], chat=said.get("CHAT"))
     if code == 0:
-        for line in stdout.splitlines():
-            if line.startswith("OPEN "):
-                try:
-                    says = json.loads(line[5:])
-                except ValueError:
-                    continue
-                if isinstance(says, str):
-                    where = f" ({adapter['name']})" if adapter else ""
-                    software = ", using a software driver on the CPU" if adapter and adapter["software"] else ""
-                    return Probe(True, f"the runtime opened the whole file on its GPU path{where} and answered{software}.", adapter, says=says)
         return Probe(None, "the GPU open process ended without an answer.", adapter)
     if code < 0:
         try:
@@ -196,15 +235,25 @@ def _reasons(stderr):
     return tuple(found)
 
 
-def _main(path):
+def _main(path, on="gpu"):
     import litert_lm as lm
 
     greedy = lm.SamplerConfig(top_k=1, top_p=1.0, temperature=0.0, seed=1)
-    with lm.Engine(path, backend=lm.Backend.GPU(), cache_dir=":nocache") as engine:
-        with engine.create_session(apply_prompt_template=False, sampler_config=greedy, max_output_tokens=6) as session:
+    backend = lm.Backend.GPU() if on == "gpu" else lm.Backend.CPU()
+    with lm.Engine(path, backend=backend, cache_dir=":nocache") as engine:
+        with engine.create_session(apply_prompt_template=False, sampler_config=greedy, max_output_tokens=TOKENS) as session:
             session.run_prefill([SENTENCES[0][0]])
             says = session.run_decode().texts[0]
-    print("OPEN " + json.dumps(says), flush=True)
+        print("OPEN " + json.dumps(says) + "\nTALK", flush=True)
+        text = None
+        try:
+            with engine.create_conversation(sampler_config=greedy) as talk:
+                reply = talk.send_message(CHAT[0], max_output_tokens=TOKENS)
+            # A thought stands in a channel of its own, and it is an answer too.
+            text = "".join([*(part.get("text", "") for part in reply["content"]), *(reply.get("channels") or {}).values()])
+        except Exception:
+            pass  # Other checks judge the template.
+        print("CHAT " + json.dumps(text), flush=True)
 
 
 if __name__ == "__main__":

@@ -156,7 +156,7 @@ class DraftCommand(LocalDraftCase):
             "decode": common | {"attention": "rows"},
             "prompt": common | {"attention": "one_operator", "end": "cache", "prompt": "lengths"},
         })
-        self.assertEqual(report["prompt_lengths"], [128, 64, 16])
+        self.assertEqual(report["prompt_lengths"], [128])
         self.assertEqual(report["meant_for"], {"path": "any", "oldest_runtime": "0.21.0"})
         self.assertEqual(set(report["proof"]), {"largest_difference"})
         self.assertGreaterEqual(report["proof"]["largest_difference"], 0)

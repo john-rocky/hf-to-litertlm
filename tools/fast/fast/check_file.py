@@ -84,6 +84,7 @@ class File:
         section = next(s for s in sections if s.beginOffset == self.decoder.begin)
         self.draft_note = _item(section, b"model_drafts")
         backends = _item(section, b"backend_constraint").lower()
+        self.added_cap = _item(section, b"final_logit_softcapping") == "30"
         note = next((item.value.value for item in section.items or [] if item.key == precision.NOTE.encode()), None)
         self.activation_note = note.decode("utf-8", "replace") if isinstance(note, bytes) else note
         self.copied = self.draft_note.startswith("copy ") and "verify" in self.decoder.signatures
@@ -104,6 +105,13 @@ class File:
             raise Refused(f"The hidden state of {path} was spread in a way that this tool does not know ({self.spread}).")
         self.only_on_a_gpu = precision.gpu_only(backends)
         self.helpers = [g for g in graphs if g is not self.decoder]
+
+    @cached_property
+    def model_command(self):
+        from .container import Container
+        from .origin import graph_words
+
+        return graph_words(Container(memoryview(self.map)).system)
 
     def mamba_fault(self):
         """Check both ends of each state before scheduling the graph by depth."""
@@ -525,6 +533,13 @@ def _in_order(graph, signature, gates=None, *, count_experts=False):
     if gates is None:
         gates = dense_gates(graph, sub, check_input=False)
     here = {tensor: (layer + 1, 0) for tensor, layer in _caches(inputs, graph.counter(signature)).items()}
+    # In a parallel layer the projection into GELU reads the layer input.
+    # Number it beside the corresponding attention output, as in a serial layer.
+    gelu = {op.inputs[0] for op in sub.operators if graph.name(op) == "GELU"}
+    for op in reversed(sub.operators) if gelu else ():
+        if graph.name(op) == "CAST" and op.outputs[0] in gelu:
+            gelu.add(op.inputs[0])
+    latest = 0
     for op in sub.operators:
         before = [here[i] for i in op.inputs if i in here]
         layer, step = max(before, default=(0, 0))
@@ -545,6 +560,9 @@ def _in_order(graph, signature, gates=None, *, count_experts=False):
             if op.outputs[0] in turns:
                 found.append(((layer, -1 - step), graph.matrix(sub, op)))
             else:
+                if op.outputs[0] in gelu and layer < latest:
+                    layer, step = latest, 1
+                latest = max(layer, latest)
                 step += name == "FULLY_CONNECTED"
                 if op.outputs[0] not in graph.repeated(signature):
                     matrix = graph.matrix(sub, op)
@@ -570,6 +588,15 @@ def layers(graph):
     if graph.file.passes:
         raise Refused("Use test CHECKPOINT FILE for a looped decoder because its feed-forward layers have no cache to count.")
     names = {n for n in graph.ports("decode")[0] if n.startswith("kv_cache")} - graph.counter("decode")
+    histories = {"kv_cache_c_pool", "kv_cache_c_concept"}
+    if histories <= names:
+        names -= histories
+    indices = {n for n in names if n.startswith(("kv_cache_k_idx_", "kv_cache_v_idx_"))}
+    if indices:
+        count = len(indices)//2
+        if indices != {f"kv_cache_{part}_idx_{i}" for i in range(count) for part in "kv"} or len(names) != 4*count:
+            raise Refused("Each DASH layer needs both layouts of its router keys.")
+        names -= indices
     if blocks := getattr(graph.file, "blocks", ""):
         pairs = {"M": ("mc", "mr"), "*": ("k", "v"), "-": (), "E": ()}
         if not names or set(blocks) - pairs.keys() or names != {f"kv_cache_{part}_{i}" for i, block in enumerate(blocks) for part in pairs[block]}:

@@ -62,6 +62,15 @@ def with_tables(model, config, weights, old=False):
     A table that is no weight, as the graph writer makes it, holds numbers rounded to 32 bits, and so does a graph that finds its angle in pieces. It is
     shown here that they are those of the frequencies in the Config, in every graph the same ones; the comparison number by number then takes
     them as they are."""
+    if getattr(config, "dash", False):
+        from .check_ocr_dash import check_tables
+        check_tables(model, config)
+        return config, weights, config.cache
+    if config.learned_positions:
+        from .given import largest_room
+        if largest_room(config.cache) > config.learned_positions:
+            raise Refused("The context cannot exceed the number of learned positions.")
+        return config, weights, config.learned_positions
     if config.given_rotation:  # front.py shows for these that every graph has the same numbers at every position
         return config, weights, None
     rows = len(weights("cos")) if config.tables else None

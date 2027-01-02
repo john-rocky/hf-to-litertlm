@@ -1,5 +1,5 @@
 """Layer schedules and windows supplied by the authors' configuration classes."""
-from . import qwen_next
+from . import aion, muse_glimmer, olmicro, qwen_next
 from .errors import Refused
 
 
@@ -23,6 +23,10 @@ def check_schedule(c):
 def scheduled(c):
     check_schedule(c)
     kind = c.get("model_type")
+    if kind == aion.KIND:
+        return aion.settings(c)
+    if kind == muse_glimmer.TEXT:
+        return muse_glimmer.defaults(c)
     if kind == qwen_next.KIND:
         c = qwen_next.settings(c)
     if kind not in ("qwen3_5_text", "qwen3_5_moe_text", qwen_next.KIND, "smollm3", "qwen3") or c.get("num_hidden_layers") is None:
@@ -70,7 +74,9 @@ def active_window(c, default):
 
 
 def unturned_layers(c):
-    if c["model_type"] == "flint":
+    if c["model_type"] == muse_glimmer.TEXT:
+        return tuple(i for i, theta in enumerate(c["layer_rope_theta"]) if theta == 0)
+    if c["model_type"] in ("flint", olmicro.KIND):
         return tuple(i for i, kind in enumerate(c["layer_types"]) if kind == "full_attention")
     if c["model_type"] != "smollm3":
         return ()

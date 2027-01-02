@@ -310,7 +310,7 @@ KEPT = "a", "b", "shared_gate", "expert_bias"
 FINE = "head_gate", "expert_router", "bigram", "trigram", "out2", "out3", "erase1", "f1", "g1"
 
 
-def rounded(weights, bits, pool, search="error", scales="32", table=8, output=4, eight=frozenset(), joined_gates=False):
+def rounded(weights, bits, pool, search="error", scales="32", table=8, output=4, eight=frozenset(), joined_gates=False, mixture=None):
     """{name: Matrix} for {name: weights}, using the requested size of scale, and the bits of the token table and of the output matrix.
     The names in `eight` keep 8 bits.
 
@@ -319,7 +319,9 @@ def rounded(weights, bits, pool, search="error", scales="32", table=8, output=4,
     made = {}
     for name, w in weights.items():
         role = name.rpartition(".")[2]
-        if role in KEPT and not (joined_gates and role in ("a", "b")):
+        # Rounding the projection can change which experts win after the correction.
+        router = role == "expert_router" and mixture and mixture.shares == "corrected"
+        if router or role in KEPT and not (joined_gates and role in ("a", "b")):
             yield name, Kept(w)
             continue
         small = bits == 4 and name != "back" and role not in FINE and name not in eight and (name != "embed" or table == 4) and (name != "head" or output == 4)

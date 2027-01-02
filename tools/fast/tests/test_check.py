@@ -590,7 +590,7 @@ class Check(unittest.TestCase):
         self.assertIn("lower than usual", logits.sentence)
         self.assertTrue(compare(wrong, factor)[0].passed)
         # A copy that does no more than rounding: the usual limit, and the control says that it proves nothing.
-        logits, control = compare(file, 1 + 1e-6)
+        logits, control = compare(file, 1 + 1e-7)
         self.assertLessEqual(control.details["largest_difference"], 2 * check_logits.ROUNDING)
         self.assertEqual(logits.details["limit"], check_logits.LIMIT)
         self.assertFalse(control.passed, control.sentence)

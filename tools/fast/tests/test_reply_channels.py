@@ -181,6 +181,18 @@ def fixed(folder, reply, source=NAMED, stop_call=True):
 
 
 class Templates(unittest.TestCase):
+    def test_example_does_not_name_a_channel(self):
+        body = NAMED.replace("analysis", '" + messages[0].content + "')
+        self.assertIsNone(chat_template.Chat(body, {}, example="private724").thought)
+
+    def test_seed_marks_in_a_completed_turn(self):
+        from tests.makers import of_kind
+
+        body = chat_template.read(of_kind("seed_oss"))
+        chat = chat_template.Chat(body, {})
+        self.assertEqual(chat.thought, ("<seed:think>", "</seed:think>"))
+        chat.check()
+
     def check_source(self, folder, config, template):
         sections, notes, chat = metadata.describe(folder, config, template)
         meta = metadata.LlmMetadata.FromString(sections[0][2])
@@ -266,7 +278,7 @@ class Templates(unittest.TestCase):
             config = read_hf.read_settings(folder, 512)[2]
             # The serialized proto includes the complete stored template.
             for body, digest in (
-                (TEMPLATE, "85dc4044cba617a4fec535120f7213691752d6d14d167641eaa34f04bba9411f"),
+                (TEMPLATE, "0011ffc4d57749521cbe345ac4a92342f254f61f92d7d4c7603d7b799efa67a6"),
                 (ALWAYS_MARKED, "ce5e8f9b49997302c3e494434b3f5708cf10dbdb21b16e98401b2c8235ec0eff"),
                 (SINCE_MARKED, "5e362f6b9cc04b85d7a0263bb50cce812ab19cd1e306621e5ed3af9e2a617dec"),
             ):

@@ -13,7 +13,7 @@ from threading import Lock
 import numpy as np
 
 from .check_products import expert_answer
-from .check_template import tokens_of
+from .check_template import sample_options, tokens_of
 from .errors import Unusable
 from .quantize import finite_rows
 from .reference import before_a_text, decoder
@@ -29,7 +29,7 @@ def starts(folder, plan, template, needed=False):
     if hasattr(plan, "starts"):
         return plan.starts
     try:
-        return [tokens[:LONG] for tokens in tokens_of(folder, plan.config, template, sample_talks(plan.chat)[:TALKS])]
+        return [tokens[:LONG] for tokens in tokens_of(folder, plan.config, template, sample_talks(plan.chat)[:TALKS], **sample_options(plan))]
     except Unusable as why:
         if needed:
             raise

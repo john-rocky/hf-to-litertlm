@@ -5,6 +5,8 @@ import os
 from pathlib import Path
 
 from .line_ends import FORM
+from .stop_list import FORM as STOPS
+from .thought_marks import FORM as THOUGHTS
 
 TEXT = "text.original"
 OUTSIDE = "weights.outside"
@@ -45,7 +47,7 @@ def form_name(text):
 def file_form(text):
     if text.endswith(":" + TEXT):
         raise argparse.ArgumentTypeError(f"Give --form {TEXT} without a graph name because it updates the whole file.")
-    return text if text in (FORM, TEXT, KEEP_FULL, OUTSIDE) else form_name(text)
+    return text if text in (FORM, STOPS, THOUGHTS, TEXT, KEEP_FULL, OUTSIDE) else form_name(text)
 
 
 def keep_full(a):
@@ -55,7 +57,7 @@ def keep_full(a):
     a.keep_full = KEEP_FULL in a.form
     if a.keep_full:
         a.form = [name for name in a.form if name != KEEP_FULL]
-        if other := next((name for name in a.form if name.startswith("activations.") or name in (FORM, TEXT)), None):
+        if other := next((name for name in a.form if name.startswith("activations.") or name in (FORM, STOPS, THOUGHTS, TEXT)), None):
             raise Unusable(f"{KEEP_FULL} keeps the numbers of the graph as they are. Give it without --form {other}.")
 
 
@@ -87,6 +89,8 @@ def add_forms(parser, parse=form_name, finished=False, *, order=True):
         help_text += " Add --form order to arrange GPU operations last and show step counts. It is off by default."
     if finished:
         help_text += f" Use {FORM} alone to fix line ends without changing the graph."
+        help_text += f" Use {THOUGHTS} alone to separate thoughts at different strengths of thinking."
+        help_text += f" Use {STOPS} alone to keep the last mark of a reply without changing the graph."
         help_text += f" Use {OUTSIDE} alone to put the matrices of picture and sound graphs into sections of their own."
         help_text += f" Use {TEXT} alone with --original MODEL to update the chat settings and tokenizer."
         help_text += f" Use {KEEP_FULL} for a file that has to go on asking a GPU for 32-bit numbers."
@@ -160,13 +164,13 @@ def add_model_options(p):
                         "--scales, all get what it says. A model that shares its token table with the output or normalizes between passes gets a small 8-bit matrix more. "
                         "Not for models with a norm behind the attention or the feed-forward part (Olmo 2 and 3, LFM 3)")
     p.add_argument("--scales", metavar="WORD[,ROLE:N...]",
-                   help="with --bits 4, weights per scale (default 32). With --rounding text the default is 128, or fit for models with experts, and fewer where needed. "
+                   help="with --bits 4, weights per scale (default 32, more if the scales exceed the graph limit). With --rounding text the default is 128, or fit for models with experts, and fewer where needed. "
                         "fit chooses 128, 64 or 32 for each dense matrix for a large Mac GPU. row takes one 32-bit scale a row, mixed takes 32 for dense gate and up. "
                         "Both need --rounding text. With plain rounding, fit uses a block that divides both expert widths. With text, fit, row and mixed "
                         "take one 16-bit scale a row for experts unless a layer needs finer scales. Add exceptions such as row,down:32. Use 128, 64, 32 or row for a role. A number must divide every "
                         "affected width. An exception applies to every role in its matrix. A role with row needs --rounding text. Use --output-scales for head and embed.")
     p.add_argument("--output-scales", choices=("128", "64", "32", "row"),
-                   help="with --bits 4, how many weights share one scale in the output matrix and in a 4-bit token table (default 32, whatever --scales says). More make the "
+                   help="with --bits 4, how many weights share one scale in the output matrix and in a 4-bit token table (default 32, more if the default layer scales cannot fit even at 128). More make the "
                         "file about one percent smaller and round these matrices more coarsely. row: one 32-bit scale a row, which needs --rounding text")
     p.add_argument("--output-bits", type=int, choices=(4, 8),
                    help="with --bits 4, override the output matrix choice from a short sample (8 by default for Qwen 3.5). 8 bits read more bytes per reply token "
@@ -183,7 +187,7 @@ def add_model_options(p):
                    help=f"room for this many tokens of prompt and answer, a multiple of 4 (default {hf_config.CONTEXT}; a little less where that is also a size of the model, "
                         f"and less if the model was made for less). With `open` the app that opens the file chooses, up to {hf_config.CONTEXT}, "
                         "or up to N with `open:N` where N is a positive multiple of 256")
-    p.add_argument("--template", type=Path, help="a chat template to use in place of the author's")
+    p.add_argument("--template", type=Path, metavar="FILE", help="a chat template to use in place of the author's. `plain` gives the model your text as it is, for a model that only goes on with a text")
     add_past(p)
     p.add_argument("--type", choices=metadata.TYPES, default=metadata.TYPES[0], action=NamedOption,
                    help="the model's type as the runtime calls it. With a name other than generic_model, the runtime may let a GPU round the inputs of the matrices with one "
@@ -220,14 +224,24 @@ def choose_forms(text):
     return names
 
 
-def add_choose_command(parsers):
+def run_choose(a):
     from .choosing import run
+    from .errors import Unusable
+
+    if vars(a).keys() & {"phone", "phone_program", "adb"}:
+        if not (getattr(a, "from_folder", False) and getattr(a, "phone", "") and hasattr(a, "phone_program")):
+            raise Unusable("Give --phone SERIAL and --phone-program PATH together with --from-folder, adding --adb PATH if needed.")
+    return run(a)
+
+
+def add_choose_command(parsers):
     from .pieces import names
 
     p = parsers.add_parser("choose", help="choose a checked 4-bit file", formatter_class=argparse.RawDescriptionHelpFormatter,
                            usage="%(prog)s [-h] MODEL NEW [options]\n"
                                  "       %(prog)s MODEL FOLDER --for-another-gpu [options]\n"
                                  "       %(prog)s --from-folder FOLDER NEW [--threads N] [--json REPORT]\n"
+                                 "                     [--phone SERIAL --phone-program PATH [--adb PATH]]\n"
                                  "       %(prog)s --same-weights OLD NEW [--threads N] [--json REPORT]",
                            description="""choose MODEL NEW
   Write a careful 4-bit file and keep the first useful form that clears
@@ -247,7 +261,8 @@ choose --from-folder FOLDER NEW
   one with the fastest median reply rate. If none passes, keep careful.
   Allow one extra file for delivery.
   Repeat to resume. NEW.work stays until NEW and any report are in place.
-  Only --threads and --json apply here.
+  Use --threads and --json if needed. To time on an Android phone, add
+  --phone SERIAL --phone-program PATH and, if needed, --adb PATH.
 
 choose --same-weights OLD NEW
   OLD is a finished .litertlm file. Write NEW only for faster replies
@@ -265,12 +280,17 @@ If plain rounding loses answers, rounding again by text takes longer.""")
     modes.add_argument("--same-weights", action="store_true", default=argparse.SUPPRESS, help="time the ways to write reply attention on this GPU")
     modes.add_argument("--for-another-gpu", action="store_true", default=argparse.SUPPRESS, help="count on this GPU")
     modes.add_argument("--from-folder", action="store_true", default=argparse.SUPPRESS, help="time on this GPU")
+    p.add_argument("--phone", metavar="SERIAL", default=argparse.SUPPRESS, help="with --from-folder: time on this Android phone")
+    p.add_argument("--phone-program", type=Path, metavar="PATH", default=argparse.SUPPRESS, help="the folder with LiteRT-LM's program for that phone")
+    p.add_argument("--adb", metavar="PATH", default=argparse.SUPPRESS, help="the adb to use with --phone")
     p.add_argument("--kv-cache", choices=("int8",), help="store keys and values in 8 bits in every file built by choose. "
                    "The trusted file given with --from stays as it is. Needs LiteRT-LM 0.21.0 or later")
     p.add_argument("--from", "--fr", "--fro", dest="old", type=Path, metavar="OLD", help="use this trusted .litertlm file as the yardstick and fallback")
     p.add_argument("--work", type=Path, metavar="FOLDER", help="empty or matching work folder instead of NEW.work or FOLDER.work")
     p.add_argument("--forms", "--fo", "--for", type=choose_forms, metavar="LIST", help="try row,down,fit in your order. down uses row,down:32. CPU tries fit first")
-    p.add_argument("--kinds", type=names, metavar="LIST", help="comma-separated kinds for pieces, such as en,fr,python (default as for pieces)")
+    p.add_argument("--original-side", action="store_true", default=argparse.SUPPRESS,
+                   help="also ask the original on a PyTorch GPU and warn if the careful file repeats itself more often")
+    p.add_argument("--kinds", type=names, metavar="LIST", help="kinds of text (en,fr,python) or question sets (sums,only,copies,problems,long), separated by commas. Omit either list to use its defaults")
     p.add_argument("--cpu", action="store_true", help="write for a CPU and use it throughout, with the same comparisons")
     add_threads(p, "writing, timing, reading and asking")
     p.add_argument("--first", type=above_zero, metavar="N", help="ask the first N per set only. A partial run can reject a form but cannot select it")
@@ -278,4 +298,4 @@ If plain rounding loses answers, rounding again by text takes longer.""")
     p.add_argument("--hours", type=float, metavar="H", help="skip light forms estimated to exceed H hours of work including earlier steps")
     p.add_argument("--keep-all", action="store_true", help="keep rejected files in the work folder too")
     p.add_argument("--json", type=Path, metavar="REPORT", help="write the decision, measurements and reasons to a new file")
-    p.set_defaults(run=run)
+    p.set_defaults(run=run_choose)

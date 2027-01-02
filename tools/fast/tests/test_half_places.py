@@ -18,7 +18,7 @@ from test_inplace import OddDecoder, weights_inside
 from test_linear import HIDDEN, SpelledOut
 from test_precision import changed, small
 
-from fast import check_half, half_places, largest, plans, precision
+from fast import check_half, half_places, largest, plans, precision, regraph
 from fast.check_file import File
 from fast.container import Container
 from fast.errors import Refused, Unusable
@@ -39,7 +39,7 @@ def skim(path):
 
 def every(value, **more):
     """A reading in which all values are the same, but for the matrices in `more`, which go by the end of their name."""
-    def read(path, threads):
+    def read(path, threads, *, opened=None):
         found = largest.products(skim(path))
         return {key: (value, next((v for end, v in more.items() if m.name.endswith(end.replace("_", "."))), value)) for key, m in found.items()}, 7, set()
 
@@ -85,6 +85,27 @@ class HalfPlaces(unittest.TestCase):
         self.assertIsNone(check_half.fault(file))
         kinds = lambda f: [[(f.decoder.name(op), *map(int, op.inputs), *map(int, op.outputs)) for op in sub.operators] for sub in f.decoder.model.subgraphs]
         self.assertEqual(kinds(check_half.for_cpu(file)), kinds(File(self.old)))
+
+    def test_the_probe_reads_the_file_that_was_opened(self):
+        old, other, held = (self.folder / f"{name}.litertlm" for name in ("before-probe", "other", "held"))
+        old.write_bytes(Path(self.old).read_bytes())
+        other.write_bytes(Path(self.old).read_bytes())
+        from fast import check_stopped
+
+        run = check_stopped.run_checked
+
+        def replaced(*args, **kwargs):
+            old.rename(held)
+            other.rename(old)
+            try:
+                return run(*args, **kwargs)
+            finally:
+                old.rename(other)
+                held.rename(old)
+
+        box = Container(old)
+        with patch.object(check_stopped, "run_checked", replaced), self.assertRaisesRegex(Refused, "file changed"):
+            plan_edits(box, [half_places.FORM], threads=1)
 
     def test_values_decide_by_kind(self):
         """One matrix over the line keeps the same matrix of every layer in 32 bits, and nothing else."""
@@ -450,15 +471,42 @@ class HalfPlaces(unittest.TestCase):
         whole, short, used, _ = largest.used_graphs(s := skim(self.old), found := largest.products(s))  # here a matrix is in `decode` alone
         self.assertEqual((whole, short, used), ("prefill_64", "prefill_64", {"prefill_64": 64, "decode": 1}))
         self.assertTrue(any(m.places.keys() == {"decode"} for m in found.values()))
-        told = []
-        for put in (largest.put_first, lambda *_: None):
-            with patch.object(largest, "put_first", put):
-                largest.measure(path, 1, self.folder, told.append)
-        first, seventh = (t for t in told if "peaks" in t)
-        self.assertEqual(first["tokens"], seventh["tokens"])
-        self.assertEqual([row[:-2] for row in first["peaks"]], [row[:-2] for row in seventh["peaks"]])
-        np.testing.assert_allclose([row[-2:] for row in first["peaks"]], [row[-2:] for row in seventh["peaks"]], rtol=.02)
-        self.assertTrue(all(min(row[-2:]) > 0 for row in first["peaks"]))
+        told, calls, now, run, put_first, written = [], [], {}, largest.run, largest.put_first, regraph.written
+
+        def moved(model, name):
+            now.update(first=next(s.signatureKey.decode() for s in model.signatureDefs if s.subgraphIndex == 0), name=name)
+            put_first(model, name)
+
+        def both(model, places):  # the same graphs in their old order, too
+            put_first(model, now["first"])
+            (self.folder / f"{now['name']}.tflite").write_bytes(b"".join(written(model, places)))
+            put_first(model, now["name"])
+            return written(model, places)
+
+        def compared(interpreter, into, inputs):
+            states = {n: interpreter.tensor(i)().copy() for n, i in into.items() if n not in inputs}
+            run(interpreter, into, inputs)
+            outputs = interpreter.get_signature_runner(now["name"]).get_output_details()
+            calls.append((now["name"], len(told), inputs | states, {n: interpreter.get_tensor(d["index"]) for n, d in outputs.items()}))
+
+        with patch.object(largest, "put_first", moved), patch.object(regraph, "written", both), patch.object(largest, "run", compared):
+            largest.measure(path, 1, self.folder, told.append)
+        self.assertTrue(all(min(row[-2:]) > 0 for row in told[-1]["peaks"]))
+        self.assertEqual(sum(inputs["tokens"].size for *_, inputs, _ in calls), told[-1]["tokens"])
+        from ai_edge_litert.interpreter import Interpreter
+
+        for name in ("prefill_64", "prefill_16", "decode"):
+            runner = Interpreter(model_path=str(self.folder / f"{name}.tflite"), num_threads=1).get_signature_runner(name)
+            before = None, {}
+            for _, text, inputs, got in (x for x in calls if x[0] == name):
+                for n in before[1].keys() & inputs.keys() if before[0] == text else ():  # the state is the one that the call before it gave
+                    np.testing.assert_array_equal(inputs[n], before[1][n])
+                wanted = runner(**inputs)
+                self.assertEqual(wanted.keys(), got.keys())
+                self.assertIn(largest.OUTPUT, wanted)
+                for n, value in wanted.items():
+                    np.testing.assert_allclose(got[n], value, rtol=.02, atol=0 if n == largest.OUTPUT else .01 * np.abs(value).max(), err_msg=f"{name} {n}")
+                before = text, got
 
     def read(self, path):
         """(the lines of a reading in this process, {(name, shape): (into, out of)})"""
@@ -534,23 +582,14 @@ class HalfPlaces(unittest.TestCase):
             self.assertEqual([i for ids in long[2:] for i in ids[1:]], text)
 
     def test_every_token_is_read_and_no_position_past_the_last(self):
-        from ai_edge_litert import interpreter
+        seen, run = set(), largest.run
 
-        seen = set()
-
-        class Told(interpreter.Interpreter):
-            def get_signature_runner(self, name):
-                run = super().get_signature_runner(name)
-
-                def call(**inputs):
-                    seen.update(zip(inputs["input_pos"].reshape(-1).tolist(), inputs["tokens"].reshape(-1).tolist(), strict=True))
-                    return run(**inputs)
-
-                call.get_input_details = run.get_input_details
-                return call
+        def told(interpreter, into, inputs):
+            seen.update(zip(inputs["input_pos"].reshape(-1).tolist(), inputs["tokens"].reshape(-1).tolist(), strict=True))
+            run(interpreter, into, inputs)
 
         for slots, prompts in ((60, (32,)), (48, (1,)), (8, (4,)), (1, (1,))):
-            with self.subTest(slots=slots), patch.object(interpreter, "Interpreter", Told):
+            with self.subTest(slots=slots), patch.object(largest, "run", told):
                 seen.clear()
                 tiny_file.write_tiny_file(path := str(self.folder / f"{slots}.litertlm"), cache=slots, prompts=prompts, layers=1)
                 self.read(path)

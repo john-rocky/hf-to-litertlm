@@ -152,11 +152,38 @@ class Asking(unittest.TestCase):
                 "id": row["id"], "error": "could not answer", "text": "", "thought": "", "tokens": None, "cut": False,
             }
             return asking._line(SimpleNamespace(stdout=[json.dumps(found)]))
-        return {"id": row["id"], "text": row["answer"], "thought": "", "tokens": 4, "cut": index in self.cut}
+        return {"id": row["id"], "text": "A story." if row["set"] == "long" else row["answer"], "thought": "", "tokens": 4, "cut": index in self.cut}
 
     def ask(self, **options):
         with mock.patch.object(asking, "version", return_value="0.21.0"):
             return asking.ask(self.file, self.out, ["sums"], first=4, cpu=True, **options)
+
+    def test_careful_becomes_the_reference_after_an_early_stop(self):
+        self.rows = questions.questions(["sums"], 110)
+        self.plan = [ask_prompt.for_replies(r) | ask_prompt.record(r["question"], 20) for r in self.rows]
+        reference = self.out.with_name("eight")
+
+        @contextmanager
+        def engine(path, settings):
+            def groups(start, order=None):
+                for i in (order or range(len(self.plan)))[start:]:
+                    row = self.reply(i)
+                    if wrong and i >= 100:
+                        row["text"] = "0"
+                    yield [row]
+
+            yield SimpleNamespace(ready={"ready": self.plan, **questions.digests(self.rows), "dated": False}, gpu=None, groups=groups)
+
+        with mock.patch.dict(os.environ, FAST_ASK_AUTOMATIC="1"), mock.patch.object(asking, "engine", engine):
+            wrong = False
+            asking.ask(self.file, reference, ["sums"], first=110, cpu=True)
+            self.calls.clear()
+            wrong = True
+            asking.ask(self.file, self.out, ["sums"], first=110, cpu=True, against=reference)
+            self.assertLess(len(self.calls), 110)
+            self.out.rename(self.part)
+            asking.ask(self.file, self.out, ["sums"], first=110, cpu=True)
+        self.assertEqual(sorted(self.calls), list(range(110)))
 
     def test_two_files_stop_at_the_same_problem(self):
         from contextlib import ExitStack
@@ -164,7 +191,7 @@ class Asking(unittest.TestCase):
         from fast.choose_steps import connections
         from fast.stop_early import Together
 
-        names, count = questions.DEFAULTS, 20
+        names, count = questions.SHORT, 20
         rows = [questions.question(name, i, name, answer) for name in names
                 for i, answer in enumerate(questions.answers(name, count), 1)]
         plan = [ask_prompt.for_replies(r) | ask_prompt.record(r["question"], 20) for r in rows]
@@ -208,7 +235,7 @@ class Asking(unittest.TestCase):
         together()
         for path in (old, new):
             self.assertEqual(calls[path], list(range(75)))
-        self.assertIn("problems lost", json.loads(after.read_text().splitlines()[-1])["why"])
+        self.assertIn("NEW lost 15 answers of the reference in the set problems", json.loads(after.read_text().splitlines()[-1])["why"])
         for path, out in ((old, before), (new, after)):
             out.rename(Path(str(out) + ".part"))
             asking.ask(path, out, names, count, cpu=True)
@@ -343,6 +370,21 @@ class Asking(unittest.TestCase):
             rows = self.ask()
         self.assertEqual([r["right"] for r in rows], [False, False, False, True])
         self.assertEqual(right.load(self.out)[0]["day"], "2000-01-02")
+
+    def test_second_batch_candidate(self):
+        self.rows = questions.questions(["sums2"], 30)
+        self.plan = [ask_prompt.for_replies(r) | ask_prompt.record(r["question"], 20) for r in self.rows]
+        self.runtime_errors = set(range(30))
+
+        @contextmanager
+        def engine(path, settings):
+            yield SimpleNamespace(ready={"ready": self.plan, **questions.digests(self.rows), "dated": False},
+                                  gpu=None, groups=lambda start, order: ([self.reply(i)] for i in order[start:]))
+
+        with (mock.patch.dict(os.environ, FAST_ASK_DAY="2000-01-02", FAST_ASK_AUTOMATIC="1", FAST_ASK_CANDIDATE="1"),
+              mock.patch.object(asking, "engine", engine)):
+            asking.ask(self.file, self.out, ["sums2"], first=30, cpu=True)
+        self.assertIn("runtime failed", json.loads(self.out.read_text().splitlines()[-1])["why"])
 
     def test_three_errors_leave_three_saved_replies(self):
         self.runtime_errors = {0, 1, 2}

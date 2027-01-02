@@ -1,5 +1,7 @@
 """The two state updates on a GPU and the independent recurrence for the proof."""
 
+import math
+
 import numpy as np
 from flatbuffers import flexbuffers
 
@@ -8,7 +10,6 @@ from .delta_block import split
 from .graph import BOOL, OP
 from .operators import activated, rms_norm
 
-STEP_ROUNDING = 5e-7  # what EXP, a sum with 1 and LOG may lose in 32 bits
 
 def convolve(g, row, previous, name, count):
     _, t, n = g.shapes[row]
@@ -52,16 +53,28 @@ def projections(call, index, x, last):
     return split(g, call.linear(x, name + "mamba", width + c.channels + h), [width, c.channels, h])
 
 
+# 2 * atanh(t) / t in powers of t * t, up to t = 1/3, within 1.6e-7 of its size.
+SERIES = 1.9999996708723606, 0.6667600283772155, 0.39589461674590226, 0.3422605048265855
+
+
+def small_step(g, x):
+    """log(1 + exp(x)) = max(x, 0) + log(1 + exp(-|x|)), and the logarithm as 2 * atanh(t) with t = u / (2 + u), u = exp(-|x|).
+
+    A sum with 1 loses a small u: at a step of 1e-5 a hundredth of it in 32 bits, and a GPU's logarithm near 1 may be off by more. Here every
+    number keeps its own size."""
+    u = g.each(OP.EXP, g.multiply(g.each(OP.ABS, x), g.number(-1)))
+    t = g.op(OP.DIV, [u, g.add(u, g.number(2))], g.shapes[x])
+    square = g.multiply(t, t)
+    y = g.number(SERIES[-1])
+    for a in SERIES[-2::-1]:
+        y = g.add(g.multiply(square, y), g.number(a))
+    return g.add(g.each(OP.RELU, x), g.multiply(t, y))
+
+
 def time_step(g, c, name, time):
     """log(1 + exp(time + bias)), head by head."""
     time = g.add(time, g.weight(name + "dt_bias", [c.mamba_heads]))
-    safe = g.op(OP.MINIMUM, [time, g.number(80)], g.shapes[time])
-    dt = g.each(OP.LOG, g.add(g.each(OP.EXP, safe), g.number(1)))
-    if c.blocks:
-        # Softplus is at least its input. Above the cap they agree to float32 precision.
-        return g.op(OP.MAXIMUM, [time, dt], g.shapes[time])
-    large = g.op(OP.GREATER, [time, g.number(20)], g.shapes[time], BOOL)
-    return g.select(large, time, dt)
+    return small_step(g, time)
 
 
 def recurrence(g, inputs, previous):
@@ -165,27 +178,33 @@ def layer(call, index, x, last):
     return gated(call, name, g.reshape(y, g.shapes[z]), z)
 
 
-def rounded_step(x):
-    """log(1 + exp(x)) by the graph's operators in the interpreter. In 32 bits a sum with 1 and its logarithm keep about 1e-7,
-    so a very small step is off by a large part of itself. More than that is a fault."""
-    from ai_edge_litert.interpreter import Interpreter
+def small_steps(c, graph):
+    """Whether a Mamba or Olmicro graph computes its steps with the series of small_step."""
+    from .old_graph import constant
 
-    from .graph import Model
+    if not (c.mamba_heads or c.channels_apart):
+        return False
+    added = {x.values().item() for op in graph.operators if op.kind == "ADD" for x in op.inputs
+             if constant(graph, x) and x.type == "FLOAT32" and math.prod(x.shape) == 1}
+    return added.issuperset(np.float32(SERIES[:-1]).tolist())
 
-    model = Model()
-    g = model.graph("step")
-    a = g.tensor(x.shape)
-    capped = g.op(OP.MINIMUM, [a, g.number(80)], x.shape)
-    soft = g.each(OP.LOG, g.add(g.each(OP.EXP, capped), g.number(1)))
-    model.signature(g, {"x": a}, {"y": g.op(OP.MAXIMUM, [a, soft], x.shape)})
-    y = Interpreter(model_content=model.serialize(), num_threads=1).get_signature_runner("step")(x=x.astype("f4"))["y"].astype("f8")
-    exact = np.logaddexp(0, x)
-    if not (np.abs(y - exact) <= STEP_ROUNDING + 1e-6 * exact).all():
-        raise RuntimeError("The interpreter computes log(1 + exp(x)) too coarsely for this check.")
+
+def steps(xp, x, by_series):
+    """log(1 + exp(x)), or what the graph writes for it. The series is off by 1.6e-7 of its value, which a comparison in 64 bits sees."""
+    if not by_series:
+        return xp.logaddexp(0, x)
+    u = xp.exp(-abs(x))
+    t = u / (u + 2)
+    y = float(np.float32(SERIES[-1]))
+    for a in SERIES[-2::-1]:
+        y = t * t * y + float(np.float32(a))
+    y = (x + abs(x)) / 2 + t * y
+    if xp is np and not (abs(y - np.logaddexp(0, x)) <= 1e-6 * y).all():
+        raise RuntimeError("The series for the steps of the Mamba layers is wrong.")
     return y
 
 
-def plain(c, weight, x, name, initial, epsilon, ends=None, in_32_bits=False):
+def plain(c, weight, x, name, initial, epsilon, ends=None, by_series=False):
     from .reference import arrays
 
     xp = arrays(x)
@@ -196,7 +215,7 @@ def plain(c, weight, x, name, initial, epsilon, ends=None, in_32_bits=False):
         width = c.mamba_heads * c.mamba_width
         z, channels, time = xp.split(w("mamba").times(x), [width, width + c.channels], axis=-1)
     if initial is None:
-        return _scan(c, w, z, channels, time, None, None, epsilon, ends, in_32_bits)
+        return _scan(c, w, z, channels, time, None, None, epsilon, ends, by_series)
     previous, matrix = initial
     if c.mamba_width == 80:
         # Keep the plain recurrence on whole heads. Only the cache uses five matrices.
@@ -210,13 +229,13 @@ def plain(c, weight, x, name, initial, epsilon, ends=None, in_32_bits=False):
         saved = {}
         output = np.empty_like(z)
         for i in range(len(x)):
-            states, output[i] = _scan(c, w, z[i], rows[i], time[i], start, matrix[i], epsilon, ends, in_32_bits)
+            states, output[i] = _scan(c, w, z[i], rows[i], time[i], start, matrix[i], epsilon, ends, by_series)
             for end, value in states.items():
                 if end not in saved:
                     saved[end] = np.empty((len(x), *value.shape), value.dtype)
                 saved[end][i] = value
     else:
-        saved, output = _scan(c, w, z, rows, time, start, matrix, epsilon, ends, in_32_bits)
+        saved, output = _scan(c, w, z, rows, time, start, matrix, epsilon, ends, by_series)
     if c.mamba_width == 80:
         for end, state in saved.items():
             parts = state.reshape(*heads, c.state_size, 5, 16)
@@ -225,7 +244,7 @@ def plain(c, weight, x, name, initial, epsilon, ends=None, in_32_bits=False):
     return ((rows, saved[t-1], saved[t]) if ends is None else (rows, saved)), output
 
 
-def _scan(c, w, z, rows, time, start, matrix, epsilon, ends, in_32_bits):
+def _scan(c, w, z, rows, time, start, matrix, epsilon, ends, by_series):
     from .reference import ACTIVATIONS, arrays, norm
 
     xp, shape = arrays(z), z.shape[:-1]
@@ -237,7 +256,7 @@ def _scan(c, w, z, rows, time, start, matrix, epsilon, ends, in_32_bits):
     b, query = (xp.repeat(a.reshape(*shape, c.groups, s), h // c.groups, axis=-2) for a in (b, query))
     u = u.reshape(*shape, h, d)
     time = time + w("dt_bias")
-    dt = rounded_step(time) if in_32_bits and c.blocks else xp.logaddexp(0, time)
+    dt = steps(xp, time, by_series)
     y = u * w("skip").reshape(h, 1)
     rate = w("rate")
     if matrix is None:

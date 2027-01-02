@@ -80,12 +80,12 @@ def plain_picks(file, tokenizer, original, threads, tokens, wanted):
         def empty(*args):
             return np.zeros((c.kv_heads, len(tokens), c.head_dim), "f4")
 
-        reader = Scores(span=wanted)
+        reader = Scores(span=wanted, suppress_eos=getattr(c, "dash", False))
         def weight(name):
             return reader if name == "head" else numbers(name)
 
         steps = decoder(c, weight, numbers.vectors(np.array(tokens)), positions, positions, np.tri(len(tokens), dtype="?"),
-                        empty, empty, history=before_a_text(c), in_32_bits=True)
+                        empty, empty, history=before_a_text(c), in_32_bits=True, small_steps=numbers.by_series)
         for layer in range(c.layers):
             progress.part(f"the numbers of the file, layer {layer + 1} of {c.layers}")
             next(steps)
@@ -96,7 +96,7 @@ def plain_picks(file, tokenizer, original, threads, tokens, wanted):
         head = Stacks({"head": (stack, first)})
         if stack[0].bits in (4, 8):
             reader.x = cpu_inputs(reader.x)
-        ids, = score([reader], lambda start, n: head.rows("head", start, n), count, c.logit_scale, bias=stack[0].bias)
+        ids, = score([reader], lambda start, n: head.rows("head", start, n), count, c.logit_scale, bias=stack[0].bias, cap=c.logit_cap)
         if (ids < 0).any():
             return Line(False, "the plain decoder found non-finite next-token scores")
         winners = ids.reshape(-1, 1).tolist()
@@ -199,6 +199,11 @@ def next_scores(original, tokens, threads, products=None, *, picks=False, head=N
     from .check_products import expert_answer
 
     c, n = products.config if products else original.config, len(tokens)
+    if getattr(c, "sage", False):
+        from .sage_reference import original_scores
+        with ThreadPoolExecutor(threads) as pool:
+            scores = original_scores(original, tokens, pool, head)
+        return np.where(np.isfinite(scores).all(1), scores.argmax(1), -1) if picks else scores
     if getattr(c, "inkling", False):
         from .inkling_reference import original_decoder
 
@@ -221,7 +226,7 @@ def next_scores(original, tokens, threads, products=None, *, picks=False, head=N
                 return products.experts(int(layer), x, scores, pool)
             return expert_answer(original, int(layer), x, scores, pool)[0]
 
-        reader = Scores() if picks else None
+        reader = Scores(suppress_eos=getattr(c, "dash", False)) if picks else None
 
         def weight(name):
             if name == "head" and (head is not None or reader):
@@ -242,7 +247,7 @@ def next_scores(original, tokens, threads, products=None, *, picks=False, head=N
             for last in steps:
                 pass
         if reader:
-            return score([reader], original.weights["head"].rows, c.vocab, c.logit_scale, products=products)[0]
+            return score([reader], original.weights["head"].rows, c.vocab, c.logit_scale, products=products, bias=weight("head_bias") if c.head_bias else None, cap=c.logit_cap)[0]
     return last
 
 

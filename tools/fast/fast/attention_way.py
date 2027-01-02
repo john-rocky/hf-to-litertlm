@@ -4,6 +4,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from contextlib import contextmanager
 from functools import cache
@@ -84,11 +85,12 @@ def rewrite(old, path, threads, flags, row, digest):
     output = report["output"]
     if report["input"]["sha256"] != digest or Path(output["path"]) != path or any(output[k] != row[k] for k in ("bytes", "sha256")):
         raise Unusable("The files differ from the rewrite report.")
+    row["lost"] = report.get("stop_list", {}).get("lost", "")
     row.update({k: report[k] for k in ("form", "graph_checks", "same_weights", "reasons") if k in report})
 
 
 def trial(folder, threads, *paths, final=False):
-    series = "final" if final else paths[-1].stem
+    series = "final" if final is True else final or paths[-1].stem
     runs = [[] for path in paths]
     for i in range(choosing.LAUNCHES):
         for side, path in enumerate(paths):
@@ -137,8 +139,12 @@ def compare(old, new, row, room):
         raise Unusable("No hardware GPU comparison.")
     row["gpu"] = old["gpu"]
     replies = {name: (x["reply"], y["reply"]) for name, (x, y) in pairs.items() if "reply" in x and "reply" in y}
-    for name, (x, y) in replies.items():
+    for name, (x, y) in replies.items():  # comparable gives NEW first
         differs = differs_at(x, y)
+        if differs and row.get("lost") and all(isinstance(t, str) for t in (*x, *y)):
+            after, before = "".join(x), "".join(y)
+            if any(after == before + mark for mark in row["lost"]):
+                continue  # the mark that the stop list of OLD cuts
         if differs and differs <= ALONE:  # a graph that loses its own tokens goes wrong at once; later, two words of nearly the same score can change places
             raise Unusable(f"The reply for {name} at {room} differs at token {differs}.")
         if differs:
@@ -232,13 +238,20 @@ def choose(old, folder, threads, report):
             report["final"] = {current: before, winner["way"]: a, second["way"]: b, "tie": tie}
             base.update(rates(before))
             if not (first_ok or second_ok):
-                report["why_not"] = "Neither way beat OLD in the final round. Kept OLD."
-                print(report["why_not"])
-                return
+                if len(passed) > 2:
+                    path, winner = passed[2]
+                    before, a = trial(folder, threads, old, path, final="retry")
+                    report["final"]["retry"] = {current: before, winner["way"]: a}
+                    base.update(rates(before))
+                    first_ok = faster(a, before) and seconds(rates(a)) <= 1.03 * seconds(base)
+                if not first_ok:
+                    report["why_not"] = "No way beat OLD in the final rounds. Kept OLD."
+                    print(report["why_not"])
+                    return
+            elif second_ok and (not first_ok or faster(b, a) or tie and (second["bytes"], second["way"]) < (winner["bytes"], winner["way"])):
+                path, winner, a = other, second, b
             if tie:
                 print("Reply rates still overlap. Taking the smaller file.")
-            if not first_ok or faster(b, a) or tie and (second["bytes"], second["way"]) < (winner["bytes"], winner["way"]):
-                path, winner, a = other, second, b
             winner = dict(winner, **rates(a), reference=rates(before), launches=dict(careful=before, new=a))
     if digest_of(path) != winner["sha256"] or digest_of(old) != base["sha256"]:
         raise Unusable("A model changed during the comparison.")
@@ -264,6 +277,9 @@ def run(a):
     try:
         for left in new.parent.glob(PREFIX + "*"):
             if not left.is_symlink() and left.is_dir():
+                if (left / "result.json").is_file():
+                    print(f"Check the report at {left / 'result.json'} before removing {left}.")
+                    continue
                 size = sum(p.lstat().st_size for p in left.rglob("*") if not p.is_symlink() and p.is_file())
                 print(f"Remove {left} ({size:,} bytes) if its run has stopped.")
         if a.json and a.json.resolve() == new.resolve():
@@ -273,6 +289,7 @@ def run(a):
                 raise Unusable(f"Give an unused name on the same drive as NEW for {target}.")
         folder = Path(tempfile.mkdtemp(prefix=PREFIX, dir=new.parent))
         mine = folder.stat()
+        pending = None
         try:
             report = dict(exit=0, backend="gpu", tool=__version__, runtime=version("litert-lm-api"))
             path, temp = choose(old, folder, a.threads, report), folder / "result.json"
@@ -283,13 +300,17 @@ def run(a):
                     json.dump(report, out, indent=1, allow_nan=False)
                     flush(out)
             if path:
+                if a.json:
+                    pending = path.stat()
                 exclusive_move(path, new)
                 print(f"Written   {new} with {report['selected']}." + ("" if a.json else " No JSON report was requested."))
             if a.json:
                 with reporting(a.json):
                     exclusive_move(temp, a.json)
         finally:
-            if os.path.samestat(mine, folder.lstat()):
+            if pending and temp.exists() and new.exists() and os.path.samestat(pending, new.lstat()) and not os.path.lexists(a.json):
+                print(f"{new} was written. Its report stays at {temp}.", file=sys.stderr)
+            elif os.path.samestat(mine, folder.lstat()):
                 shutil.rmtree(folder)
     except PackageNotFoundError:
         raise Unusable("Install the released runtime to time and test the files.") from None

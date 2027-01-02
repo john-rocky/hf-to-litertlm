@@ -28,7 +28,7 @@ NEW = ("flint_sink.column", "flint_mask.broadcast", "flint_router.unit")
 
 def packed(folder, name, *switches, bits=4):
     path = folder / (name + ".litertlm")
-    code, log = run_model(folder, path, "--bits", bits, "--threads", 1, "--context", 256,
+    code, log = run_model(folder, path, "--bits", bits, "--threads", 1, "--context", 256, "--prompt-lengths", "128,64,16",
                           *(arg for s in switches for arg in ("--form", s)))
     if code:
         raise AssertionError(log)

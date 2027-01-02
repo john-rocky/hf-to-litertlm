@@ -96,7 +96,7 @@ class Graphs(unittest.TestCase):
     def test_tokens(self):
         c = config(3, 4, 8)
         graph = decoder.write_graph(*choose(c, ()), LENS)
-        self.assertEqual(hashlib.sha256(graph).hexdigest(), "f50bc25b239435f89e72447ca69493fa231567cfa75f80699e92b3bf0475fba8")
+        self.assertEqual(hashlib.sha256(graph).hexdigest(), "51520af0d23544588b84b0b72d8a72d308534fb354e34f195800bf724930b992")
         self.assertEqual(decoder.write_graph(*choose(c, (TOKENS,)), LENS), graph)
         outside = replace(c, decode_input="embeddings")
         self.assertEqual(decoder.write_graph(*choose(outside, (TOKENS,)), LENS), graph)

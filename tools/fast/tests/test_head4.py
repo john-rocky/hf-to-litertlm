@@ -1,4 +1,5 @@
 """The optional INT4 output matrix, on the small decoder and a graph with an extra operator."""
+import hashlib
 import json
 import shlex
 import subprocess
@@ -26,7 +27,7 @@ from fast.container import Container
 from fast.embedder import EMBEDDER, equal
 from fast.fields import open_graph
 from fast.new_file import named_by_result, waiting_name
-from fast.pack import write_sections
+from fast.pack import PAGE, head as header, write_sections
 from fast.plans import plan_for, test_written
 from fast.read_lm import read
 from fast.regraph import read_tables, written
@@ -42,6 +43,15 @@ def command(*args, code=0, stdout=False):
     if done.returncode != code:
         raise AssertionError(f"{done.returncode} instead of {code}\n{done.stdout}\n{done.stderr}")
     return done.stdout if stdout else (done.stderr or done.stdout)
+
+
+def with_new_sums(path):
+    """Name the sums that the sections have now, so that a test is about the numbers and not about a broken download."""
+    c = Container(path)
+    table = [(s.number, s.items | ({"sha256": hashlib.sha256(bytes(c.data(s))).hexdigest()} if "sha256" in s.items else {}), s.begin, s.end) for s in c.sections]
+    with path.open("r+b") as stream:
+        stream.seek(32)
+        stream.write(header(c.system, table).ljust(PAGE - 32, b"\0"))
 
 
 def move_scales(model, places):
@@ -202,9 +212,11 @@ class Head(unittest.TestCase):
                 data[after.at + 5] ^= 1
                 bad = self.folder / "wrong-table.litertlm"
                 bad.write_bytes(data)
+                with_new_sums(bad)
                 line = json.loads(command("test", *self.options[:-1], self.old, bad, "--json", code=1))["checks"][0]
                 self.assertEqual((line["name"], line["passed"]), ("weights", False))
-                self.assertIn("token table is not the one of the old file", line["sentence"])
+                # The second one where the two files have the same graphs, so that the edit is checked in place.
+                self.assertRegex(line["sentence"], "token table is not the one of the old file|tables of the token vectors: they are not those of the old file")
 
     def test_two_buffers(self):
         self.make(vectors=True)

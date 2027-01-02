@@ -227,11 +227,24 @@ def _token_numbers(graph, flow, call, padding, is_mamba=False):
             known.update(s.outputs)
 
 
+def output_cap(flow, config):
+    """Only the configured output projection may end in a scaled tanh."""
+    if not config or not config.logit_cap:
+        return None
+    if "logits" not in flow.outputs.values():
+        return None
+    found = flow.logit_cap()
+    if not found or found[1:] != (np.float32(config.logit_cap), np.float32(config.logit_scale / config.logit_cap)):
+        raise Refused("Check the output multiplier and the final logit cap.")
+    return found[0]
+
+
 def _check(graph, flow, copied=(), front=None, config=None):
     from . import mamba, recurrent
 
     linear = recurrent.operations(flow) | mamba.operations(flow)
     gates = verified(flow, linear)
+    cap = output_cap(flow, config)
     caches = [x for name, x in flow.inputs.items() if name.startswith("kv_cache_") and not (config and name in config.place_ports)]
     numbers = places.numbers(flow, config) if config and config.places else hidden_values(flow)[0] | flow.forward(caches)[2]
     casts = set()
@@ -242,6 +255,10 @@ def _check(graph, flow, copied=(), front=None, config=None):
             table = LOOKUPS[s.kind]
             if s.inputs[table] in flow.fixed and len(flow.tensors[s.inputs[table]].shape) == 2:
                 casts.update(token_indices(flow, graph, flow.inputs["tokens"], s.inputs[1 - table]))
+    dash = set()
+    if getattr(config, "dash", False):
+        from .check_ocr_dash import router_steps
+        dash = router_steps(flow, config)
     products = {s.index for s in flow.steps if s.kind == "BATCH_MATMUL"}
     scores = {s.index for s in flow.backward([s.inputs[0] for s in flow.steps if s.kind == "SOFTMAX"], products)[0]}
     states = {x for x, name in flow.outputs.items() if name.startswith(("kv_cache_c_", "kv_cache_lc_", "kv_cache_mc_"))}
@@ -249,7 +266,7 @@ def _check(graph, flow, copied=(), front=None, config=None):
     padding = {s.outputs[0] for s in flow.steps if states and s.kind == "NOT_EQUAL" and s.inputs[0] == flow.inputs.get("tokens")
                and s.inputs[1] in flow.fixed and flow.size(s.inputs[1]) == 1}
     for s in flow.steps:
-        if s.index in gates or s.outputs[0] in padding or s.index in linear or s.operator in copied:
+        if s.index == cap or s.index in gates or s.outputs[0] in padding or s.index in linear or s.operator in copied:
             continue
         if linear and s.kind in ("SUB", "ABS", "RESHAPE") and set(s.inputs) <= flow.fixed | padding and s.index in gathered:
             padding.update(s.outputs)
@@ -272,6 +289,8 @@ def _check(graph, flow, copied=(), front=None, config=None):
             continue
         if s.kind in ("ABS", "RELU"):
             raise Refused(f"The layers use {s.kind} outside a recognized softplus or expert branch in graph {graph}.")
+        if s.index in dash or config and config.layer_width and config.cap and s.kind == "TANH":
+            continue
         if s.kind not in KNOWN or whole:
             raise Refused(f"The layers have an operator {s.kind} (graph {graph}), which is no part of a decoder that this tool writes: the new graph would leave it out.")
         if s.kind == "SELECT_V2" and s.outputs[0] in states and s.inputs[0] not in numbers and s.inputs[2] in flow.fixed:

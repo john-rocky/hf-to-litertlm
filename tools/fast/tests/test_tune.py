@@ -33,6 +33,31 @@ if READY:
     from fast.tune_steps import learned, stored
 
 
+class Frozen(unittest.TestCase):
+    def test_shared_bytes_in_another_signature(self):
+        source = SimpleNamespace(read=lambda at, n: bytes(n))
+
+        def tensor(name, bits, codes, scales):
+            q = SimpleNamespace(number=lambda *args: 0, vector=lambda i: (scales, 2) if scales and i == 2 else (None, 0))
+            return SimpleNamespace(name="weight:" + name, type=f"INT{bits}", shape=(2, 4),
+                                   place=(codes, bits, None), quantization=q)
+
+        four = tensor("0.o", 4, 10, 30)
+        eight = tensor("0.down", 8, 8, 30)
+        model = SimpleNamespace(signature_names=["decode", "prompt"], source=source)
+        model.signature = lambda name: SimpleNamespace(graph=SimpleNamespace(model=model, tensors=[four] if name == "decode" else [eight]))
+        old = SimpleNamespace(model=model, matrices={"0.o": four}, container=SimpleNamespace(source=source))
+        for codes, scales in ((1, 0), (0, 1)):
+            with self.subTest(codes=codes), self.assertRaisesRegex(Refused, "8-bit"):
+                tune_file.places(old, {"0.o": (bytes([codes]) * 4, bytes([scales]) * 8)})
+        self.assertEqual(len(tune_file.places(old, {"0.o": (bytes(4), bytes(8))})), 2)
+        zeros = tensor("0.down", 8, 128, 64)
+        zeros.quantization.vector = lambda i: (30, 2) if i == 3 else (64, 2)
+        for eight in (tensor("0.down", 8, 24, None), zeros):
+            with self.subTest(place=eight.place), self.assertRaisesRegex(Refused, "8-bit"):
+                tune_file.places(old, {"0.o": (bytes(4), b"1" + bytes(7))})
+
+
 @unittest.skipUnless(READY, "tune needs PyTorch")
 class Tune(unittest.TestCase):
     def setUp(self):
@@ -225,6 +250,35 @@ class Tune(unittest.TestCase):
         self.assertEqual(len(set(pairs)), 1500)
         self.assertFalse(set(pairs) & counted())
         self.assertEqual(questions, made(1500))
+
+    def test_learned_positions(self):
+        from test_classic import checkpoint
+
+        checkpoint(self.folder, "gpt2")
+        model = self.teacher()
+        prompts = [[3, 5], [1, 2, 4, 6], [7, 9]]
+        alone = [tensor_writing.replies(model, [p], 5)[0] for p in prompts]
+        self.assertEqual(tensor_writing.replies(model, prompts, 5), alone)
+
+    def test_phi_bias(self):
+        from test_classic import checkpoint, logits
+
+        raw, weights = checkpoint(self.folder, "phi")
+        model = self.teacher()
+        tokens = [3, 5, 6]
+        hidden, = model.targets([tokens])
+        model.rest()
+        np.testing.assert_allclose(model.scores(hidden).numpy(), logits(raw, weights, tokens), atol=1e-5)
+
+    def test_glimmer_cap(self):
+        from muse_glimmer_model import checkpoint, forward
+
+        raw, weights = checkpoint(self.folder)
+        model = self.teacher(128)
+        tokens = [3, 5, 6]
+        hidden, = model.targets([tokens])
+        expected = forward(raw["text_config"], weights, np.array(tokens))
+        np.testing.assert_allclose(model.scores(hidden).numpy(), expected, atol=1e-5)
 
     def test_answers(self):
         """The likeliest replies with caches are those of whole readings, in one batch or alone, with every kind of layer."""
@@ -502,13 +556,32 @@ class Tune(unittest.TestCase):
             self.assertEqual(signal.getsignal(signal.SIGHUP), before)
 
     def test_a_matrix_in_8_bits(self):
-        """`model --long-outputs 8` leaves one, by itself in models with Mamba-2 layers. The refusal names the way on."""
-        self.round(False)
-        old = read_lm.read(self.folder / "old.litertlm")
-        matrices = dict(old.matrices) | {"1.down": mock.Mock(bits=8)}
+        """The gates of LFM3 always keep 8 bits. They rest, and the others learn."""
+        old = self.round(False, kind="lfm3")
+        def frozen(file):
+            return {n: (m.codes(0, m.shape[0]), m.scales(0, m.shape[0])) for n, m in file.matrices.items()
+                    if n.partition(".")[0].isdigit() and m.bits == 8}
+
+        eight = frozen(old)
+        self.assertTrue(eight)
+        training = self.training(old, pieces=16)
+        self.assertTrue(engine.prove(training.student, training.batch[0][0], 1))
+        before, after, _ = training.run(24)
+        self.assertLess(after, before)
+        changes = training.student.changes()
+        self.assertFalse(changes.keys() & eight.keys())
+        notes = {"made_with": "tune 24 steps", "model_tuned": "tune 24 steps", "trained_sha256": tune_file.fingerprint(changes)}
+        tune_file.write(self.path, old, changes, notes)
+        tune_file.verify(self.path, old, changes, notes)
+        new = read_lm.read(self.path)
+        self.assertEqual(frozen(new), eight)
+
+    def test_a_matrix_in_2_bits(self):
+        old = self.round(False)
+        matrices = dict(old.matrices) | {"1.down": mock.Mock(bits=2)}
         a = mock.Mock(room=None, minutes=None, steps=None, old=self.folder / "old.litertlm", new=self.path, json=None, model=str(self.folder))
         with mock.patch.object(tune.read_lm, "read", return_value=mock.Mock(matrices=matrices, container=old.container, config=old.config)):
-            self.assertRaisesRegex(Refused, "1 of its matrices in 8 bits, first of all down of layer 1. .*--long-outputs 4", tune.run, a)
+            self.assertRaisesRegex(Refused, "1 of its matrices in 2 bits, first of all down of layer 1", tune.run, a)
 
     def test_experts(self):
         """All experts in a few products give what one after the other gives, slopes included. Without a gate they are refused."""

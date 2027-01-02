@@ -62,6 +62,13 @@ class Checks(unittest.TestCase):
         self.assertIsNone(reply_channels.decoded_marks(chat, lambda probes: ["?"]))
         self.assertIn("thoughts and answers appear together", chat.mark_warning)
 
+    def test_one_question_keeps_both_parts(self):
+        chat = Chat(TEMPLATE, {}, one_question=True)
+        chat.check()
+        self.assertEqual(chat.prompt_marks, inkling_chat.Parts.default)
+        self.assertEqual(chat.answer_end, inkling_chat.END)
+        self.assertFalse(chat.read_again())
+
     def test_json(self):
         value = {"b": [True, None], "a": "x"}
         body = '{{ value | tojson(sort_keys=true, separators=(",", ":")) }}'

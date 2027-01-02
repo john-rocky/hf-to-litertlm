@@ -13,6 +13,8 @@ PLAIN_GRANITE = dict(shared_intermediate_size=FFN, num_local_experts=0, position
 from tests.laguna_model import checkpoint as small_checkpoint
 SMALL, EXAMPLE = small_checkpoint(None)
 OWN = {  # what config.json of a type says besides BASE
+    "internlm2": dict(bias=False, rope_scaling=dict(type="dynamic", factor=2.)),
+    "internlm3": dict(bias=False, qkv_bias=False, head_dim=WIDTH, rope_scaling=dict(rope_type="dynamic", factor=6.)),
     "dory2": dict(max_position_embeddings=512, hidden_act="relu2", head_dim=WIDTH, linear_conv_kernel_dim=4, linear_num_householder=3, linear_key_head_dim=16,
                   linear_num_key_heads=2, linear_num_value_heads=4, linear_value_head_dim=16, n_input_layers=1, n_recurrent_layers=3,
                   n_output_layers=3, n_recurrent_loops=4, loop_input_mixing=True, loop_conditioning_max_loops=4, loop_conditioning_hidden_size=32,
@@ -21,11 +23,24 @@ OWN = {  # what config.json of a type says besides BASE
                   moe_intermediate_size=32, shared_expert_intermediate_size=64, mlp_only_layers=[0, 1],
                   no_rope_layer_indices=[0, 1, 3], softmax_type="learnable", router_score_function="sigmoid", norm_topk_prob=True),
     "bailing_hybrid": bailing_fixture.SETTINGS,
+    "olmicro": dict(head_dim=WIDTH, layer_types=["linear_attention"] * 3 + ["full_attention"], linear_num_key_heads=1, linear_num_value_heads=2, linear_key_head_dim=128,
+                    linear_value_head_dim=32, linear_conv_kernel_dim=4, linear_allow_neg_eigval=True, embed_scale=8.0, embedding_norm_eps=1e-6,
+                    use_attention_gate=True, use_head_qk_norm=True, attention_bias=False, rope_theta=None, rope_parameters=dict(rope_theta=None)),
     "minicpm5_moe": dict(head_dim=WIDTH, num_attention_heads=2 * HEADS, rope_theta=5_000_000., n_routed_experts=EXPERTS, n_shared_experts=1,
                          num_experts_per_tok=2, moe_intermediate_size=32, first_k_dense_replace=1,
                          routed_scaling_factor=3.66, use_gated_attention=True),
     "qwen3": dict(head_dim=WIDTH),
+    "seed_oss": dict(head_dim=WIDTH),
+    "ernie4_5_moe": dict(moe_num_experts=EXPERTS, moe_k=2, moe_num_shared_experts=1, moe_intermediate_size=32),
+    "qwen3_vl_moe_text": dict(num_experts=EXPERTS, num_experts_per_tok=2, moe_intermediate_size=32),
+    "aion_instruct": dict(head_dim=WIDTH, sliding_window=9, layer_types=["sliding_attention", "full_attention"] * 2),
     "laguna": SMALL,
+    "muse_glimmer_text": dict(
+        hidden_activation="silu", attention_bias=False, head_dim=WIDTH, rms_norm_eps=1e-5, post_norm_eps=1e-8,
+        qk_scale_factor=3.87, output_multiplier=0.19611613513818404, final_logit_softcapping=20.,
+        layer_types=["sliding_attention"] * 3 + ["full_attention"], sliding_window=6, rope_theta=None,
+        layer_rope_theta=[500000.] * 3 + [0], rope_parameters=dict(rope_type="default", rope_theta=500000.),
+    ),
     "qwen2_moe": dict(num_experts=EXPERTS, num_experts_per_tok=2, moe_intermediate_size=32, shared_expert_intermediate_size=FFN, decoder_sparse_step=2),
     "olmoe": dict(num_experts=EXPERTS, num_experts_per_tok=2, intermediate_size=32),
     "mixtral": dict(num_local_experts=EXPERTS, num_experts_per_tok=2, intermediate_size=32),
@@ -77,3 +92,5 @@ OWN = {  # what config.json of a type says besides BASE
 from tests import corrected_model, latent_model
 OWN.update({k: corrected_model.settings(k) for k in corrected_model.CLASSES})
 OWN.update({k: latent_model.settings(k) for k in latent_model.CLASSES})
+
+OWN["deepseek_v2"] = latent_model.settings("deepseek_v2")

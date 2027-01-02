@@ -52,10 +52,10 @@ import time
 import traceback
 from contextlib import nullcontext
 
-from fast.arguments import OUTSIDE, TEXT, add_forms, add_in_place, add_open_context, add_original, add_threads
+from fast.arguments import OUTSIDE, STOPS, TEXT, THOUGHTS, add_forms, add_in_place, add_open_context, add_original, add_threads
 from fast.errors import Refused, Unusable
 from fast.coverage import finish, remember
-from fast.line_ends import FORM, HOW, WHAT
+from fast.line_ends import FORM, WHAT
 
 DONE, FAILED, UNUSABLE, REFUSED, FAULT = 0, 1, 2, 3, 4
 PACKAGES = {"numpy": "numpy", "flatbuffers": "flatbuffers", "google.protobuf": "protobuf", "litert_lm_builder": "litert-lm-builder"}
@@ -99,7 +99,9 @@ def plan_of(a, path, forms=(), preview=False):
 
     lengths, threads = getattr(a, "prompt_lengths", None), getattr(a, "threads", None)
     more = {"open_context": True} if getattr(a, "context", None) else {}
-    if more and (TEXT in a.form or FORM in a.form or a.past or a.in_place):
+    if more and STOPS in a.form:
+        raise Unusable(f"--context open writes the decoder again. Give it without --form {STOPS}.")
+    if more and (TEXT in a.form or FORM in a.form or THOUGHTS in a.form or a.past or a.in_place):
         raise Unusable("--context open writes the decoder again. Give it without --in-place, --past and the forms that only change the tokenizer.")
     if TEXT in a.form or a.past:
         if TEXT in a.form and a.keep_table:
@@ -108,6 +110,8 @@ def plan_of(a, path, forms=(), preview=False):
             raise Unusable("Give --past author without --keep-table or --gpu. Only the chat metadata changes.")
         return plan_for(path, a.form, a.path, a.runtime, in_place=a.in_place, original=a.original, template=a.template, lengths=lengths, past=a.past, threads=threads)
     names = [name for name in (*a.form, *forms) if name != "order"]
+    if THOUGHTS in names and getattr(a, "gpu", False):
+        raise Unusable(f"Give --form {THOUGHTS} without --gpu because the graph stays as it is.")
     if OUTSIDE in names and getattr(a, "gpu", False):
         raise Unusable(f"Give --form {OUTSIDE} without --gpu, because it compares the two files on a CPU only.")
     if a.change:
@@ -118,8 +122,10 @@ def plan_of(a, path, forms=(), preview=False):
 def reading(a):
     if TEXT in a.form:
         return "reading   the chat settings and tokenizer"
-    if a.past:
+    if a.past or THOUGHTS in a.form:
         return "reading   the chat template and channels"
+    if STOPS in a.form:
+        return "reading   the stop list and tokenizer"
     if OUTSIDE in a.form:
         return "reading   the graphs for pictures and sound"
     return "reading   the tokenizer" if FORM in a.form else BEFORE
@@ -135,7 +141,7 @@ def check_decoder(path, args):
         return
     container = Container(path)
     stream = sys.stderr if args.command == "look" and args.json else None
-    if args.form not in ([TEXT], [FORM], [OUTSIDE]):  # these keep the decoder as it is
+    if args.form not in ([TEXT], [FORM], [STOPS], [THOUGHTS], [OUTSIDE]):  # these keep the decoder as it is
         args.texture_notice = check_input(container, args.path, stream=stream)
     if args.command == "file" and not (args.form or args.change or args.prompt_lengths or args.in_place or args.context):
         if any(s.items.get("model_drafts", "").startswith("eagle3 ") for s in container.sections):
@@ -151,7 +157,7 @@ def check_decoder(path, args):
         if args.command == "file" and args.context:
             return no_change("--context open cannot be used with Dory 2. For another room, run model on the original checkpoint with --context N.", FAILED)
         message = warning(container)
-        if args.form in ([TEXT], [FORM], [OUTSIDE]) or section(container) and not args.prompt_lengths:
+        if args.form in ([TEXT], [FORM], [STOPS], [THOUGHTS], [OUTSIDE]) or section(container) and not args.prompt_lengths:
             if message:
                 print("look at   " + message, file=sys.stderr)
             return
@@ -168,6 +174,9 @@ def full_floats(a, plan):
     from fast import half_places, half_products, precision
     from fast.skim import Skim
 
+    if whole := getattr(plan, "whole", None):  # a mend leaves the numbers of the graph as they are, so this is advice and no question
+        way = full_floats(a, whole)
+        return way and way._replace(stops=False)
     in_place, old, keep = getattr(plan, "plan", None), getattr(plan, "old", None), getattr(a, "keep_full", False)
     if hasattr(in_place, "skim"):
         way = None if keep else precision.way_out(in_place.section, in_place.skim, a.form, a.path, container=in_place.container, runtime=a.runtime)
@@ -178,7 +187,7 @@ def full_floats(a, plan):
         if keep or a.prompt_lengths and not (a.form or getattr(a, "context", None)):
             return None
         skim, anew = Skim(old.model), a.prompt_lengths or getattr(a, "context", None)  # an edit in place keeps the old lengths
-        products = half_products.refusal(old.config) is None or not anew and half_places.possible(skim, old.container, old.section)
+        products = half_products.refusal(old.config) is None or plan.can_edit and not anew and half_places.possible(skim, old.container, old.section)
         forms = *a.form, *getattr(plan, "kept", ())
         way = precision.way_out(old.section, Skim(plan.new) if getattr(plan, "new", None) else skim, forms, a.path, container=old.container, rewrite=True, products=products, runtime=a.runtime)
     else:
@@ -222,9 +231,17 @@ def notes(path):
 
 def look(a):
     if set(a.form) == {"order"} and not a.prompt_lengths and not a.context:
+        from fast.container import Container
         from fast.order_file import preview
+        from fast.stop_list import StopList
+
         pair = preview(a.file, runtime=a.runtime)
-        print(json.dumps({"decode": pair}) if a.json else f"steps     decode {pair[0]} -> {pair[1]}")
+        report = StopList(Container(a.file), only=None).report()
+        print(json.dumps({"decode": pair, **report}) if a.json else f"steps     decode {pair[0]} -> {pair[1]}")
+        if not a.json and (marks := report.get("thought_marks")):
+            print(f"thoughts  {marks}")
+        if not a.json and (stops := report.get("stop_list")):
+            print(f"stops     {stops['what']} {stops['command']}")
         return DONE
     if not a.form and not a.change and not a.prompt_lengths and not a.context and not a.file.startswith("https://"):
         from fast.copy_file import description
@@ -257,9 +274,15 @@ def look(a):
     except NeedsOriginal as why:
         if a.form or a.change or a.prompt_lengths or a.in_place or not (made := notes(a.file)):
             raise
-        why = f"{why} To change its graph, run the model command again."
+        why = str(why)
+        if "`model`" not in why:
+            why += " To change its graph, run the model command again."
         print(json.dumps(made | no_change(why, DONE), indent=1) if a.json else "\n".join([f"{k.replace('_', ' ')} {v}" for k, v in made.items()] + [f"look at   {why}"]))
         return DONE
+    if "order" in a.form:
+        plan = getattr(plan, "whole", None) or plan
+        if not hasattr(plan, "new"):
+            raise Unusable("First edit the file, then order the result.")
     report = a.change.describe(plan.report()) if a.change else plan.report()
     system = (plan.old.container if hasattr(plan, "old") else plan.container).system
     note = system.get("model_tuned", system.get("made_with", ""))
@@ -269,7 +292,9 @@ def look(a):
             print(f"made with {note}")
     if "order" in a.form:
         from fast.order_file import preview
-        pair = preview(a.file, getattr(plan, "new", None), a.runtime)
+        pair = preview(a.file, plan.new, a.runtime)
+        if not report["changed"]:
+            report.update(changed=True, why_not=None, rewrite="whole")
         report["steps"] = {"decode": pair}
         report["asked_for"] = [*report["asked_for"], "order"]
     if question := full_floats(a, plan):
@@ -278,17 +303,20 @@ def look(a):
         print(json.dumps(report, indent=1))
         return DONE
     print("\n".join(plan.words(report, a.why)))
+    if (marks := report.get("thought_marks")) and marks != report.get("why_not"):
+        print(f"thoughts  {marks}")
     if notice := report.get("tokenizer_notice"):
         print(f"tokenizer {notice}")
-    if report.get("tokenizer"):
-        print(f"tokenizer {WHAT} {HOW}")
+    for key, label in (("tokenizer", "tokenizer"), ("stop_list", "stops")):
+        if mend := report.get(key):
+            print(f"{label:9} {mend['what']} {mend.get('command', '')}".rstrip())
     if "order" in a.form:
         print(f"steps     decode {pair[0]} -> {pair[1]}")
     if report.get("config", {}).get("mamba_heads") and not report["config"].get("blocks") and not a.prompt_lengths:
         print("write     use --form mamba.step to request this graph")
     if question:
         print(f"look at   {question.text}")
-    if report["changed"] and report["rewrite"] not in ("tokenizer", "text", "past", "weights"):
+    if report["changed"] and report["rewrite"] not in ("tokenizer", "metadata", "text", "past", "weights"):
         from fast.ready import words
         print("\n".join(words(a.file, any(v for k, v in vars(a).items() if k not in ("command", "file", "run", "why", "json", "seen", "threads", "texture_notice")), choose=bool(question and question.stops))))
     return DONE
@@ -367,6 +395,8 @@ def rewrite(a, report):
     except lift.TokenRange as error:
         report["sixteen"] = dict(passed=False, sentence=str(error), details=dict(operator=error.operator))
         raise
+    if "order" in a.form:
+        plan = getattr(plan, "whole", None) or plan  # the order changes the graph, so the whole file is written
     a.gpu_only = plan.gpu_only
     if question := full_floats(a, plan):
         report["numbers_in_32_bits"] = question.text
@@ -379,6 +409,8 @@ def rewrite(a, report):
         raise Unusable("First edit the file, then order the result.")
     a.prompt_lengths = a.prompt_lengths or getattr(plan, "requested_lengths", None)  # the note of the new file names them again
     report |= a.change.describe(plan.report()) if a.change else plan.report()
+    if (marks := report.get("thought_marks")) and marks != report.get("why_not"):
+        print(f"thoughts  {marks}")
     if notice := report.get("tokenizer_notice"):
         print(f"tokenizer {notice}", flush=True)
     progress.step("hashing the old file")
@@ -393,18 +425,23 @@ def rewrite(a, report):
         else:
             print(f"{report.get('why_not') or FAST_ALREADY} Nothing was written.")
         return DONE
-    if not a.no_test and report["rewrite"] not in ("tokenizer", "past"):
+    if not a.no_test and report["rewrite"] not in ("tokenizer", "metadata", "past"):
         need_runtime()
     print("\n".join(plan.words(report, a.why)), flush=True)
     if report.get("tokenizer"):
         print(f"tokenizer {WHAT}", flush=True)
+    if stops := report.get("stop_list"):
+        print(f"stops     {stops['what']}", flush=True)
     passed = write_and_test(a, plan, report)
     if passed is False and (line := low_scores(report.get("test", {}).get("checks", []))) and line.get("faults"):
         passed = second_round(a, line, report)
     print("written   {path}, {bytes} bytes, sha256 {sha256}".format(**report["output"]))
     path = report["output"]["path"]
     finish(report, a, passed)
-    if report["rewrite"] in ("tokenizer", "past", "weights"):
+    if report["rewrite"] in ("tokenizer", "metadata", "past", "weights"):
+        if report["rewrite"] == "weights" and passed is None and all(c.get("again", True) for c in report["test"]["checks"]):
+            gpu = any(c["name"] == "media" for c in report["test"]["checks"])
+            print(f"unchecked The test stopped before it finished. Run it again with {test_command(a.old, path, gpu=gpu)}")
         return DONE if passed else FAILED
     if report["rewrite"] == "text":
         if a.no_test:
@@ -560,7 +597,7 @@ def is_right(a, plan, path, report):
             from fast.check_line_ends import check
 
             runtime = not a.no_test and is_here("litert_lm") and is_here("jinja2")
-            report["tokenizer"]["checked"] = check(plan.lines, path, runtime)
+            report["tokenizer"]["checked"] = check(plan.lines, path, runtime, plan.stops and plan.stops.tokenizer)
         head = a.change.check(path) if a.change else None
         comparison = {"checked_embedder": True} if a.change and a.change.embedder_tables and not report["taken"] else {}
         same = report["same_weights"] = plan.compare(path, **comparison)
@@ -582,9 +619,9 @@ def is_right(a, plan, path, report):
             else:
                 print(f"numbers   the new file, read again: {what}", flush=True)
         if report["rewrite"] == "tokenizer":
-            report["test"] = {"passed": same["same"], "tokenizer_only": True}
+            report["test"] = {"passed": same["same"], "tokenizer_only": not (plan.stops and plan.stops.section)}
             return same["same"]
-        if report["rewrite"] == "past":
+        if report["rewrite"] in ("metadata", "past"):
             report["test"] = {"passed": same["same"], "metadata_only": True}
             print("sections  The chat settings match the plan. Every other section matches OLD.")
             return same["same"]
@@ -592,9 +629,11 @@ def is_right(a, plan, path, report):
             sentence = "No runtime has read the new file."
             if not a.no_test:
                 from fast.check_media import compare
+                from fast.outside_weights import asks
 
                 progress.step("asking both files about a picture or a sound on a CPU")
-                sentence = compare(a.old, path, a.threads, report["cpu_rounds_more"])
+                moved = {kind: kind in report["cpu_rounds_more"] for kind in map(asks, report["moved_bytes"])}
+                sentence = compare(a.old, path, a.threads, moved)
             report["test"] = {"passed": True, "weights_moved_only": True, "runtime": sentence}
             print("answers   " + sentence, flush=True)
             return True
@@ -619,6 +658,8 @@ def is_right(a, plan, path, report):
         if not why:
             raise
         name = "tokenizer" if report.get("tokenizer") and "checked" not in report["tokenizer"] else "test"
+        if isinstance(e, NotFinished) and e.check:
+            name = e.check
         check = {"name": name, "passed": False, "sentence": why, "finished": False}
         if isinstance(e, NotFinished) and not e.again:
             check["again"] = False
@@ -665,7 +706,7 @@ def arguments():
     add_threads(p)
     p.set_defaults(run=file)
     for command, (module, function, text) in OTHERS.items():  # loaded only when they are called: they need packages of their own
-        if sys.argv[1:2] == [command]:
+        if sys.argv[1:2] == [command] or command == "test" and sys.argv[1:2] == ["check"]:
             add = getattr(importlib.import_module(module), function)
             if command == "pick":
                 add(parsers, write_and_test)
@@ -756,8 +797,9 @@ def _main():
                 return a.run(a)
             if a.command in ("look", "file") and a.template:
                 raise Unusable(f"Give --template together with --form {TEXT}, because only that form changes the chat template.")
-            if FORM in getattr(a, "form", ()) and len(a.form) > 1:
-                raise Unusable(f"Give --form {FORM} alone to keep the graph as it is.")
+            for form in (FORM, STOPS, THOUGHTS):
+                if form in getattr(a, "form", ()) and len(a.form) > 1:
+                    raise Unusable(f"Give --form {form} alone to keep the graph as it is.")
             if getattr(a, "original", None) is not None or getattr(a, "keep_table", False) or "head.int4" in getattr(a, "form", ()):
                 from fast.head4 import prepared
 

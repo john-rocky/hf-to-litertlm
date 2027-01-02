@@ -15,6 +15,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -231,13 +232,17 @@ def answer_all(path, threads, tell):
 
 def same_answers(old, new, threads=4):
     """Raises Refused where the released runtime gives another text for the new file, or a score that differs in a single bit."""
-    lines, _, used, how = same_lines("answers", old, new, threads, _another_answer)
+    from .stop_list import returned
+
+    same = returned(old, new)
+    lines, _, used, how = same_lines("answers", old, new, threads, partial(_another_answer, same))
+    but = " but for the last mark that the old stop list cuts" if same.lost else ""
     texts, behind = [x for x in lines if "graph" not in x], [x for x in lines if "graph" in x]
     graphs = [x["graph"] for x in behind if x["graph"]]
     many = f"each of {len(behind)} long texts" if len(behind) > 1 else "a long text"
     through = f" ({', '.join(graphs)}, which the questions leave out)" if graphs else ""
     return {
-        "what": f"greedy answers of the released runtime on a CPU, at most 64 tokens each, letter by letter, and the scores of a sentence behind {many}{through}, bit by bit{how}; the graphs that ran give the same, and the comparison of the numbers speaks for all graphs",
+        "what": f"greedy answers of the released runtime on a CPU, at most 64 tokens each, letter by letter{but}, and the scores of a sentence behind {many}{through}, bit by bit{how}; the graphs that ran give the same, and the comparison of the numbers speaks for all graphs",
         "threads": used,
         "answers": [x["answer"] for x in texts],
         "backend": "cpu", "old_backend": "cpu",
@@ -249,9 +254,9 @@ def same_answers(old, new, threads=4):
     }
 
 
-def _another_answer(a, b):
+def _another_answer(same, a, b):
     for x, y in zip(a, b):
-        if x != y:
+        if x | {"answer": ""} != y | {"answer": ""} or not same(x["answer"], y["answer"]):
             return f"The new file gives another answer to {x['question']!r}: {y['answer'][:80]!r}, and the old one {x['answer'][:80]!r}."
 
 

@@ -379,8 +379,10 @@ def compare_files(old, new, graph_of, claims, changed_notes={}, runtime="", *, c
     """`old` and `new` are open Containers, graph_of(container) the section with the edited graph, changed_notes what the header says about
     that section in place of the old notes. `runtime` is the release that the new file asks for, where an edit
     needs a later one. Everything else has to be equal."""
-    from .line_ends import KIND, only_line_ends
+    from .line_ends import KIND, LineEnds, only_line_ends
     from .origin import NAME, named_model
+    from .stop_list import StopList
+    from .thought_marks import matches
 
     of_the_file = "uuid", "creation_timestamp", *MADE  # these do not speak of the model
     notes = [{k: v for k, v in c.system.items() if k not in of_the_file} for c in (old, new)]
@@ -395,6 +397,7 @@ def compare_files(old, new, graph_of, claims, changed_notes={}, runtime="", *, c
         raise Refused("The new file does not have the sections and notes of the old one.")
     new.check_hashes()
     changed = graph_of(old), graph_of(new)
+    marks = matches(old, new, runtime)
     for a, b in zip(*sections):
         notes = [{k: v for k, v in s.items.items() if k != "sha256"} for s in (a, b)]
         if a is changed[0]:
@@ -404,10 +407,19 @@ def compare_files(old, new, graph_of, claims, changed_notes={}, runtime="", *, c
         # Weights that only the edited graph reads may lie in other places. They are compared one by one, with the graph.
         if a is changed[0] or a.kind == "TFLiteWeights" and readers(old, a) == [changed[0]]:
             continue
+        if a.kind == ABOUT:
+            plan = StopList(old, only=None, lines=LineEnds(old))
+            before, after = plan.packed or old.data(a), new.data(b)
+            if (not plan.token or marks) and (before == after or runtime and only_later(before, after, a.number, runtime)):
+                continue
+            raise Refused("The section LlmMetadataProto differs from the planned reply settings.")
+        if marks and a.kind == KIND:
+            continue
         if a.kind == KIND and old.data(a) != new.data(b) and only_line_ends(old.data(a), new.data(b)):
             continue
-        if digest(old, a) != digest(new, b) and not (runtime and a.kind == ABOUT and only_later(old.data(a), new.data(b), a.number, runtime)):
-            raise Refused(f"The section {a.kind} of the new file is not that of the old one.")
+        if digest(old, a) == digest(new, b):
+            continue
+        raise Refused(f"The section {a.kind} of the new file is not that of the old one.")
     graph = open_graph(new, changed[1])
     if schedule:
         schedule.original_order(graph)

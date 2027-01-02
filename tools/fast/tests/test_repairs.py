@@ -17,7 +17,7 @@ def write_report(new, name, line):
     """What the command model reports and names when one line of its test ends like this."""
     a = SimpleNamespace(no_test=False, no_sums=False, bits=4, threads=1, path=None, no_gpu=True, new=new, gpu=False)
     clock = SimpleNamespace(parts={name: 0, "opens": 0}, stop=lambda name: None)
-    original = SimpleNamespace(kind="llama", folder=None, config=SimpleNamespace(parts=()))
+    original = SimpleNamespace(kind="llama", folder=None, config=SimpleNamespace(parts=(), channels_apart=False))
     output, report = {}, {"form": {"decode": {}}}
     Path(waiting_name(new)).touch()
     with (named_by_result(new, output),

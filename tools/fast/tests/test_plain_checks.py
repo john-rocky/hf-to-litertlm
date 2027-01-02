@@ -113,6 +113,15 @@ def lines(path, chat, author, text, threads):
         return dict(check_original.checks(path, chat, author, threads, text))
 
 
+def apart(found):
+    """The lines without the sizes of the control's differences, and these sizes. On an Apple M4 Max they can change a little with the number of threads."""
+    line = found["control"]
+    judge = [dict(j) for j in line.details["judge"]]
+    sizes = [line.details["largest_difference"], *(j.pop(k) for j in judge for k in ("difference", "graph_to_64"))]
+    details = {k: v for k, v in line.details.items() if k != "largest_difference"} | {"judge": judge}
+    return found | {"control": line._replace(details=details)}, sizes
+
+
 class Checks(Folder):
     def test_expert_errors(self):
         for block in (0, 32):
@@ -165,7 +174,9 @@ class Checks(Folder):
                     other = path.with_suffix(".four.litertlm")
                     write(other, author, text, 4)
                     self.assertEqual(other.read_bytes(), path.read_bytes())
-                    self.assertEqual(checked, lines(other, chat, author, text, 4))
+                    (one, sizes), (four, others) = apart(checked), apart(lines(other, chat, author, text, 4))
+                    self.assertEqual(one, four)
+                    np.testing.assert_allclose(sizes, others, rtol=1e-2)
 
     def test_weights(self):
         author = checkpoint(self.folder)
@@ -257,11 +268,11 @@ class Checks(Folder):
         pieces = np.random.default_rng(117).integers(3, 98, (9, 256))[:2, :32]
         pieces[:, 0] = 1
         path = self.folder / "gated.litertlm"
-        # The digest of the Python sources is left out, so that the bytes stay the same.
+        # The digest of the Python sources is left out, so that the bytes stay the same. The first two pages hold the notes and the chat template, which can grow.
         with patch.object(model, "of_a_model", return_value={}), patch.object(model, "text_pieces", return_value=pieces.tolist()):
-            status, told = run_model(self.folder, path, "--context", 256, "--threads", 1, "--bits", 4, "--rounding", "text", "--scales", 32, "--form", "gate.one_row")
+            status, told = run_model(self.folder, path, "--context", 256, "--threads", 1, "--bits", 4, "--rounding", "text", "--scales", 32, "--form", "gate.one_row", "--prompt-lengths", "128,64,16")
         self.assertEqual(status, 0, told)
-        self.assertEqual(hashlib.sha256(path.read_bytes()[16384:]).hexdigest(), "dc1005c0da0b124a5a18f4651897539984e849ee33bc45ae74f9b882e3e6507a")
+        self.assertEqual(hashlib.sha256(path.read_bytes()[32768:]).hexdigest(), "b3548fc1c71c6667b082bdfe21b461cda76f5c91122724818e8ca5fa2d2d8542")
         file = File(path)
         self.assertEqual(check_rounding.compare_with_original(file, self.folder, 1).sentence,
                          "45 matrices with 392,192 numbers have the rows of the original in their places; those that a text rounded have up to 2.6 times the squared "

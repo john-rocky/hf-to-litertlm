@@ -13,7 +13,7 @@ from .given import Open, context_for, largest_room, opened, place_holder
 from .model_command import add_model_command, check_precision
 from .check_advice import retry_options
 from .check_stopped import NotFinished
-from .check_template import check_template
+from .check_template import check_template, sample_options
 from .check_written import test
 from .container import Source, Container
 from .decoder import write_graph
@@ -26,7 +26,7 @@ from .layers_from import open_layers, report_scales
 from .languages import kinds
 from .loops import running
 from .model_report import PlanReport, coarse_experts, stored_scales
-from .model_rounding import Rounding, settle_the_ends, text_pieces
+from .model_rounding import Rounding, settle_the_ends, shared_table, text_pieces
 from .names import gpu_result, test_command
 from .new_file import check_names, named_by_result, need_runtime, report_path, save_report, waiting_name
 from .media import Media
@@ -41,7 +41,7 @@ from .report import ROLES, Clock, experts_in_words, hashing, peak_memory, proces
 from .prove_new import ExpertWeights
 from .rewrite import prove_graph, without_precision
 from .second_round import second_round
-from .template_render import read_template
+from .template_render import read_example, read_template
 
 
 FAMILY = {"qwen3": "qwen3", "qwen2p5": "qwen2"}  # {type of the runtime: model_type in config.json}; a MiniCPM5 says llama there
@@ -101,6 +101,12 @@ def convert(a, report, clock, source=None):
         return _convert(a, report, clock, source)
     finally:
         tiles.current.reset(token)
+
+
+def default_plain(folder, config):
+    from .chat_template import read
+
+    return config.ungated and read(folder, optional=True) is None
 
 
 def _convert(a, report, clock, source=None):
@@ -180,6 +186,9 @@ def _convert(a, report, clock, source=None):
     if why := device_choice.unfit(settings[2], a):
         device_choice.processor(a, why)
     hf_config.check_options(settings[2], a)
+    if getattr(settings[2], "dash", False):
+        # The draft reader cannot carry the index caches or the page guard.
+        a.no_draft_file = True
     if getattr(a, "kv_cache", None):
         from .kv_balance import eligible
         eligible(a, settings[0], settings[2])
@@ -193,13 +202,23 @@ def _convert(a, report, clock, source=None):
         if a.output_scales == "row":
             raise Unusable("--output-scales row requires --rounding text. With one scale a row, weights that are rounded one by one can cost a model its answers.")
     print(f"model     {source.in_words()}", flush=True)
+    if second := source.left_out():
+        print(f"look at   {second}", flush=True)
     a.checkpoint = None if source.revision else checkpoint_state(source.folder, source.read)
-    if getattr(a, "default_cells", False) and settings[0]["model_type"] == pictures.ocr.TEXT:
-        a.picture_cells = (256,)
+    if getattr(a, "default_cells", False):
+        a.picture_cells = pictures.usual_cells(a, settings)
     settle_the_ends(a, settings[0], by_text)
+    # Choose the default before recording the command and sizing the expert tables.
+    config = settings[2]
+    if a.bits == 4 and not by_text and word is None and not config.parts and not getattr(config, "hybrid", None):
+        tied = settings[0].get("tie_word_embeddings", hf_config.DECODERS[settings[0]["model_type"]].tied)
+        blocks.check_size(config, read_hf.shapes(config), hf_config.passes(settings[0]), tied, a, automatic=True)
     if a.long_outputs and a.bits != 4:
         raise Unusable("--long-outputs requires --bits 4.")
     a.long_outputs = a.long_outputs or (8 if a.bits == 4 and settings[2].mamba_heads else None)
+    if a.template is None and default_plain(source.folder, config):
+        a.template = "plain"  # the built-in template, even beside a file named plain
+        print("template  No chat template was supplied. Using --template plain to continue the text.", flush=True)
     if a.text or a.template:
         progress.step("hashing the text and template files")
     a.origin = of_a_model(a, source)
@@ -219,7 +238,7 @@ def _convert(a, report, clock, source=None):
     if not plan.check_scores:
         print("\n".join(plan.words(a)), flush=True)
     clock.stop("graph")
-    sentence, note = check_chat(plan, source.folder, read_template(a.template), a.type)
+    sentence, note = check_chat(plan, source.folder, read_template(a.template, source.folder), a.type)
     print(f"template  {sentence}", flush=True)
     if note and not plan.check_scores:
         print(f"look at   {note}", flush=True)
@@ -233,7 +252,7 @@ def _convert(a, report, clock, source=None):
             cpu_budget.build(plan.config, plan.lengths, a, report, plan.tied, sum(map(len, pieces)))
         if layers and by_text:
             layers.check_text(source.folder, plan, pieces)
-        starts = a.long_outputs == 8 and long_outputs.starts(source.folder, plan, read_template(a.template), needed=by_text)
+        starts = a.long_outputs == 8 and long_outputs.starts(source.folder, plan, read_template(a.template, source.folder), needed=by_text)
         rounding = Rounding(a, pieces, layers, starts)
         clock.stop("template")
         source.get_weights(lambda text: print(f"download  {text}", flush=True))
@@ -264,7 +283,8 @@ def _convert(a, report, clock, source=None):
     finish(report, a, passed)
     best_form.weak_sums(report)
     if passed is None and report.get("why_not"):
-        print(f"unchecked {report['why_not']}")
+        if not getattr(a, "original_side", None) or not best_form.too_large_to_check(report):
+            print(f"unchecked {report['why_not']}")
         return 1
     if half_products.requested(report["form"]["decode"]) and passed is not False:
         if a.no_gpu or a.no_test or passed is None:
@@ -286,7 +306,7 @@ def _convert(a, report, clock, source=None):
 def check_chat(plan, folder, template, kind):
     """Keep the tool settings only when the runtime writes the author's prompts."""
     progress.step("checking the chat template")
-    args = {}
+    args = sample_options(plan)
     if hasattr(plan, "passage"):
         args["passage"] = plan.passage
     if isinstance(getattr(plan, "media", None), pictures.Pictures):
@@ -316,6 +336,11 @@ def write_and_test(a, plan, folder, rounding, report, clock):
     with ThreadPoolExecutor(a.threads) as pool:
         matrices = rounding.matrices(plan.original, pool, plan.reader) | plan.original.vectors
         rounding.choose_output(plan, matrices, pool, report, clock)
+        if a.rounding == "text" and "first_round" not in report:
+            count = report["rows_taken_back"] = sum(rounding.taken.values())
+            if count:
+                unit = "row" if count == 1 else "rows"
+                print(f"rounding  Took back {count:,} {unit} for plain rounding (first in {next(iter(rounding.taken))}).", flush=True)
         if plan.check_scores:
             plan = attention_scores.review(plan, a, folder, matrices, report)
             print("\n".join(plan.words(a)), flush=True)
@@ -467,6 +492,8 @@ class Plan(PlanReport):
         self.media = Media(a.media) if a.media else None
         if getattr(a, "pictures", False):
             self.media = pictures.Pictures(folder)
+        if getattr(config, "dash", False) and not getattr(a, "pictures", False):
+            raise Refused("Use --pictures for Unlimited-OCR-2 with one page per conversation.")
         if self.media and getattr(a, "past", "prompt") == "author":
             raise Refused("Leave out --past author. It is for models without pictures or sound.")
         self.config = self.media.configure(settings, config, a) if self.media else replace(config, prefill_input="tokens", decode_input="tokens")
@@ -497,8 +524,10 @@ class Plan(PlanReport):
             if a.rounding != "plain" or a.layers_from or a.scales != "32" or a.output_scales or a.spread:
                 raise Refused("Use plain rounding with default scales and the original layers for a small hybrid.")
             self.oldest_runtime = "0.21.0"
+        if config.channels_apart:
+            self.oldest_runtime = passes.RUNTIME  # as for Dory 2, which has the same operator for its states
         self.spread = a.spread
-        tied = settings.get("tie_word_embeddings", hf_config.DECODERS[self.kind].tied)
+        tied = shared_table(settings)
         if a.spread:
             if why := spread.fits(config):
                 raise Refused(f"--spread is not for this model: {why}.")
@@ -513,16 +542,25 @@ class Plan(PlanReport):
             self.tied = tied
             if report is not None:
                 cpu_budget.build(self.config, self.lengths, a, report, tied)
-            self.sections, notes, self.chat = metadata.describe(folder, c, read_template(a.template), a.type, self.media, past=getattr(a, "past", "prompt"))
+            self.sections, notes, self.chat = metadata.describe(
+                folder, c, read_template(a.template, folder), a.type, self.media, past=getattr(a, "past", "prompt"),
+                one_question=getattr(a, "one_question", False), example=read_example(getattr(a, "example", None)))
             if isinstance(self.media, pictures.Pictures) and self.chat.calls is pictures.picture_chat.CALL:
                 notes = [x for x in notes if x != metadata.CALLS_ARE_TEXT]
                 notes.append("Tool calls with nested objects or escaped strings come back as text.")
-            self.notes = [self.media.note(x) if self.media else x for x in hf_config.notes(settings, whole)] + notes
+            self.notes = [self.media.note(x) if self.media else x for x in read_hf.checkpoint_notes(settings, whole)] + notes
+            if config.channels_apart:
+                self.notes.append("Olmicro asks the GPU for 32-bit activations because 16 bits can lose the norm epsilon and small decays.")
 
         requested = getattr(a, "prompt_lengths", None)
         if requested is not None:
             prompt_lengths.check(requested, self.config)
         c = self.config
+        if getattr(c, "sage", False) and self.bits == 4:
+            from .sage_weights import layout
+            for columns in sorted({shape[1] for _, _, shape, how, _ in layout(c) if how in ("split", "matrix")}):
+                check_width(columns, 32, "Use --bits 8.")
+            widths = {}
         if c.query_rank:
             widths["o"] = math.gcd(c.heads * c.kv_rank, c.linear_heads * c.linear_value)
         if getattr(config, "hybrid", None):
@@ -530,7 +568,8 @@ class Plan(PlanReport):
                 raise prompt_lengths.BadLengths("This model reads its prompts 16 tokens at a time. Omit --prompt-lengths.")
             self.lengths = [16]
         else:
-            self.lengths = requested or of_a_new_file(c, LENGTHS)
+            lengths = (64, 16) if getattr(c, "sage", False) else LENGTHS
+            self.lengths = requested or of_a_new_file(c, lengths)
             prompt_lengths.check(self.lengths, c)
         for name, columns in widths.items() if self.bits == 4 else ():
             check_width(columns, weights_per_scale(self.scales, name) or 32 * (a.rounding == "plain"))  # before the weights are fetched
@@ -542,6 +581,11 @@ class Plan(PlanReport):
             self.config = replace(self.config, kv_scales=tuple((.03125, .0625) if i in layers else () for i in range(config.layers)))
             self.oldest_runtime = "0.21.0"
         try:
+            if getattr(c, "sage", False):
+                from .sage import plan
+                prepare()
+                plan(self, a, names)
+                return
             if getattr(c, "inkling", False):
                 from .inkling_file import plan
                 prepare()
@@ -560,7 +604,11 @@ class Plan(PlanReport):
             chooser = forms.choose
             if getattr(config, "hybrid", None):
                 from .small_hybrids import choose as chooser
+            if config.channels_apart:
+                from .olmicro import choose as chooser
             switches = [s for s in (*a.form, *names) if s != "order" and not s.startswith("picture_")]
+            if c.mamba_heads and not c.blocks and "mamba.step" not in switches:
+                switches.insert(0, "mamba.step")
             if c.query_rank and requested and any(n & (n - 1) for n in requested) and not any(s.rpartition(":")[2] in KIMI_BLOCKS for s in switches):
                 switches.insert(0, "kimi.rows")  # the blocks take powers of two only, and nobody asked for blocks
             self.form, self.reasons = chooser(self.config, self.kind, a.bits, a.path, a.runtime, switches, **({"exact_lengths": True} if requested else {}))
@@ -581,6 +629,8 @@ class Plan(PlanReport):
                 self.reasons = prompt_lengths.explain(self.reasons, self.lengths)
             if self.kind == "minicpm5_moe" and any("activations" in parts for parts in self.form.values()):
                 raise Refused("Omit the activation form to keep the MiniCPM5 router in 32 bits.")
+            if config.learned_positions and config.activation_note in precision.FULL and any("activations" in parts for parts in self.form.values()):
+                raise Refused("Omit the activation form to keep attention scores in 32 bits.")
             if config.blocks and any("activations" in parts for parts in self.form.values()):
                 raise Refused("Nemotron-H requires 32-bit activations. Omit the activation form.")
             self.config = forms.model_layout(self.config, self.form)
@@ -639,6 +689,10 @@ class Plan(PlanReport):
         if isinstance(self.media, pictures.Pictures):
             self.media.open_weights()
         self.original, self.author, self.reader = read_hf.read_model(folder, context_for(self.config.cache), a.passes), None, None
+        if getattr(self.config, "dash", False):
+            note = self.original.notes[-1]
+            self.notes.append(note)
+            print(f"routing   {note}", flush=True)
         if self.kind == "qwen3":
             if self.config.qk_norm != self.original.config.qk_norm:
                 self.config = replace(self.config, qk_norm=self.original.config.qk_norm)

@@ -8,6 +8,7 @@ from itertools import batched, chain
 
 from google.protobuf.message import DecodeError
 
+from . import internlm_words
 from .check_text import _fields
 from .errors import Refused
 
@@ -51,7 +52,7 @@ def read(data):
 
 def merges(pieces, ids):
     """SentencePiece ranks the resulting word, whichever pair made it."""
-    pairs, scores = [], {}
+    pairs, level, uses = [], {}, {}
     unused = {word: score for word, score, kind in pieces if kind == 5}
     for word, score, kind in pieces:
         if kind == 1:
@@ -61,13 +62,36 @@ def merges(pieces, ids):
                     if left in unused or right in unused or any(rank >= score and (piece.endswith(left) or piece.startswith(right))
                                                                for piece, rank in unused.items()):
                         raise Refused(f"An unused SentencePiece token can change the BPE merge for {word!r}.")
-                    other = scores.setdefault(score, word)
-                    if other != word and (other + word).strip(SPACE):
-                        raise Refused(f"The runtime cannot give BPE merges for {other!r} and {word!r} the same score.")
+                    level.setdefault(score, {}).setdefault(word, []).append((left, right))
+                    uses.setdefault(left, []).append((score, word, right, 1))
+                    uses.setdefault(right, []).append((score, word, left, 0))
                     # At equal scores SentencePiece grows a run of spaces from the left.
                     first = ids[left] if word.strip(SPACE) else -len(left)
                     pairs.append((-score, first, ids[right], left, right))
+    for score, words in level.items():
+        if len(words) > 1 and "".join(words).strip(SPACE):
+            same_order(score, words, uses)
     return [(left, right) for _, _, _, left, right in sorted(pairs)]
+
+
+def same_order(score, words, uses):
+    """Of two words with one score SentencePiece makes the left one first, the runtime one of them everywhere. The result is the same unless
+    the two meet: one takes a piece that the other needs, at once or with a word of a higher score that grows out of it."""
+    needs = {}  # the first tied word to take a piece on each side
+    for word, cuts in words.items():
+        taken, grown, seen = {(side, cut[side]) for cut in cuts for side in (0, 1)}, [word], {word}
+        while grown:
+            for rank, longer, partner, side in uses.get(grown.pop(), ()):
+                if rank > score:
+                    taken.add((side, partner))
+                    if longer not in seen:
+                        seen.add(longer)
+                        grown.append(longer)
+        for side, piece in taken:
+            other = needs.get((1 - side, piece))
+            if other and other != word:
+                raise Refused(f"The runtime cannot give BPE merges for {other!r} and {word!r} the same score.")
+            needs.setdefault((side, piece), word)
 
 
 def model(pieces, ids, trainer):
@@ -80,6 +104,10 @@ def model(pieces, ids, trainer):
         return dict(type="Unigram", vocab=[(word, score) for word, score, _ in pieces], unk_id=unknown, byte_fallback=fallback)
     return dict(type="BPE", vocab=ids, merges=merges(pieces, ids), unk_token=pieces[unknown][0], fuse_unk=True,
                 byte_fallback=fallback, dropout=None, continuing_subword_prefix=None, end_of_word_suffix=None, ignore_merges=False)
+
+
+def first_space(normal, settings):
+    return settings.get("add_prefix_space", settings.get("add_dummy_prefix_space", normal.get(3, True)))
 
 
 def spaces(normal, legacy, prefix, base, tokens):
@@ -127,7 +155,8 @@ def spaces(normal, legacy, prefix, base, tokens):
                 decoder=dict(type="Sequence", decoders=after))
 
 
-def added_tokens(pieces, ids, settings, added, count, unigram):
+def added_tokens(pieces, ids, settings, added, count, unigram, apart=False):
+    """With `apart` nothing but the text itself reaches a BPE model of SentencePiece. Then a user-defined piece, which never joins its neighbors, is an added token."""
     tokens = {}
 
     def add(item, number=None, special=False):
@@ -164,8 +193,10 @@ def added_tokens(pieces, ids, settings, added, count, unigram):
         raise Refused("Give a list of tokens for additional_special_tokens.")
     for item in extra:
         add(item, special=True)
-    for word, _, kind in pieces:
-        if kind == 4 and word not in tokens:
+    for i, (word, _, kind) in enumerate(pieces):
+        if kind == 4 and word not in tokens and apart and " " not in word:
+            add(dict(content=word, normalized=True), i)  # in one search with all of its kind, in the text whose spaces are ▁ already
+        elif kind == 4 and word not in tokens:
             raise Refused(f"The user-defined piece {word!r} is not an added token, so this kind of tokenizer.model cannot be converted exactly.")
         if kind == 5 and word in tokens:
             raise Refused(f"The tokenizer settings would make the unused SentencePiece token {word!r} readable.")
@@ -200,7 +231,10 @@ def processor(settings, special, ids, llama):
 def check(settings):
     name = settings.get("tokenizer_class")
     llama = name in ("LlamaTokenizer", "LlamaTokenizerFast")
-    if settings.get("auto_map") or not llama and name not in ("T5Tokenizer", "T5TokenizerFast"):
+    if name in internlm_words.CLASSES:
+        internlm_words.check(settings)
+        llama = True
+    elif settings.get("auto_map") or not llama and name not in ("T5Tokenizer", "T5TokenizerFast"):
         raise Refused(f"The model has no tokenizer.json and {name!r} is not a plain Llama or T5 tokenizer.")
     for key in ("sp_model_kwargs", "do_lower_case", "strip_accents", "split_special_tokens", "extra_special_tokens",
                 "spaces_between_special_tokens", "clean_up_tokenization_spaces"):
@@ -233,8 +267,8 @@ def examples(data, table):
             yield f"a{key}b"
 
 
-def compare(data, doc, table, prefix, marker_examples):
-    """Check piece numbers and decoded text against the configured SentencePiece model."""
+def compare(data, doc, table, prefix, marker_examples, texts_too=True):
+    """Check piece numbers and decoded text against the configured SentencePiece model. A class that edits the decoded text itself is held to the numbers only."""
     from sentencepiece import SentencePieceProcessor, sentencepiece_model_pb2
     from tokenizers import Tokenizer
 
@@ -255,15 +289,18 @@ def compare(data, doc, table, prefix, marker_examples):
             if text in special:
                 ids = [special[text]]
                 back = text
-            if result.ids != ids or converted.decode(result.ids, skip_special_tokens=False) != back:
+            if result.ids != ids or texts_too and converted.decode(result.ids, skip_special_tokens=False) != back:
                 raise Refused(f"The converted tokenizer disagrees with SentencePiece on {text!r}.")
 
 
-def convert(path, settings, special, added, rows):
+def convert(path, settings, special, added, rows, notes=None):
     llama = check(settings)
     try:
         data = path.read_bytes()
         pieces, trainer, normal = read(data)
+        intern = settings.get("tokenizer_class") in internlm_words.CLASSES
+        if intern:
+            normal = internlm_words.prepare(settings, pieces, trainer, normal, notes)
         count = settings.get("extra_ids", 0 if llama else 100)
         if type(count) is not int or not 0 <= count <= rows - len(pieces) or llama and count:
             raise Refused("The SentencePiece vocabulary and extra_ids do not fit the token table.")
@@ -276,18 +313,21 @@ def convert(path, settings, special, added, rows):
         pieces.extend((f"<extra_id_{i}>", 0., 3) for i in reversed(range(count)))
         ids = {word: i for i, (word, _, _) in enumerate(pieces)}
         vocab = ids.copy()
-        tokens = added_tokens(pieces, ids, special | settings, added, count, trainer.get(3, 1) == 1)
+        own = {} if intern else settings
+        apart = trainer.get(3, 1) == 2 and not (first_space(normal, own) or normal.get(4, True) or normal.get(2))
+        tokens = added_tokens(pieces, ids, special | settings, added, count, trainer.get(3, 1) == 1, apart)
         base = model(pieces, vocab, trainer)
-        legacy = settings.get("legacy") is not False
-        prefix = settings.get("add_prefix_space", settings.get("add_dummy_prefix_space", normal.get(3, True)))
+        legacy, prefix = own.get("legacy") is not False, first_space(normal, own)
         layout = spaces(normal, legacy, prefix, base, tokens)
+        if intern:
+            internlm_words.decoder(settings, layout["decoder"]["decoders"])
         doc = dict(version="1.0", truncation=None, padding=None, added_tokens=tokens, model=base,
                    post_processor=processor(settings, special, ids, llama), **layout)
     except (ValueError, KeyError, TypeError, AttributeError, IndexError, struct.error):
         raise Refused("The SentencePiece model or its tokenizer settings are damaged or incomplete.") from None
     try:
-        marker_examples = (f"a{word}b" for word, _, kind in pieces if kind == 4 and not legacy)
-        compare(data, doc, normal.get(2), prefix, marker_examples)
+        marker_examples = (x for word, _, kind in pieces if kind == 4 and not legacy for x in (f"a{word}b", word.replace(SPACE, " ")))
+        compare(data, doc, normal.get(2), prefix, marker_examples, not intern)
     except ImportError:
         raise Refused("Install sentencepiece and tokenizers to check the converted tokenizer.") from None
     except (RuntimeError, ValueError, TypeError, DecodeError) as e:

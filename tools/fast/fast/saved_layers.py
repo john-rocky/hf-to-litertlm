@@ -4,6 +4,7 @@ import json
 import os
 from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from zipfile import BadZipFile
 
 import numpy as np
@@ -12,7 +13,7 @@ from .optional_torch import torch
 from . import by_inputs
 from .errors import Unusable
 from .original_side import remember, stamp
-from .publish import is_still, staging_directory
+from .publish import exclusive_move, is_still, staging_directory
 
 
 def identity(a, original, pieces, head_only):
@@ -32,6 +33,7 @@ class Saved:
 
     def __init__(self, a, original, pieces, head_only):
         self.state, self.start, self.counts = None, 0, []
+        self.taken = {}
         self.original = original
         self.key = identity(a, original, pieces, head_only)
         self.shared = shared = getattr(a, "original_side", None)
@@ -39,9 +41,12 @@ class Saved:
         mark = self.path / "source"
         self.file = self.path / "state"
         if not self.path.exists():
-            self.path.mkdir(mode=0o700)
-            with mark.open("x") as stream:
-                stream.write(self.key)
+            with TemporaryDirectory(dir=self.path.parent) as folder:
+                ready = Path(folder) / "layers"
+                ready.mkdir(mode=0o700)
+                with (ready / "source").open("x") as stream:
+                    stream.write(self.key)
+                exclusive_move(ready, self.path)
             remember(shared, mark, mark)
         elif self.path.is_symlink() or mark.is_symlink() or not mark.is_file() or mark.read_text() != self.key:
             raise Unusable(f"{self.path} already exists and does not match this run. Choose another output name.")
@@ -77,6 +82,7 @@ class Saved:
                     if not 0 < self.start <= original.config.layers + int(a.output_bits == 4):
                         raise ValueError("invalid visit number")
                     self.counts = data["counts"].tolist()
+                    self.taken = json.loads(str(data["taken"])) if "taken" in data else {}
                     keys = data["keys"].tolist()
                     if keys:
                         self.state = [{k: torch.from_numpy(data[f"{i}.{k}"]) for k in keys} for i in range(len(pieces))]
@@ -124,7 +130,7 @@ class Saved:
         state = reading.state if layer + 1 < self.original.config.layers + int(reading.head) else []
         arrays = {f"{i}.{k}": row.numpy() for i, piece in enumerate(state) for k, row in piece.items()}
         with self.output(self.file) as out:
-            np.savez(out, start=layer+1, counts=reading.counts, keys=list(state[0]) if state else [], **arrays)
+            np.savez(out, start=layer+1, counts=reading.counts, taken=json.dumps(self.taken), keys=list(state[0]) if state else [], **arrays)
 
     def write(self, name, data):
         with self.output(self.path / name) as out:

@@ -4,10 +4,11 @@ from math import prod
 
 import numpy as np
 
-from . import picture_graph as pg
-from .graph import INT32, OP, Model, filled, tfl
+from . import operators, picture_graph as pg
+from .graph import INT32, OP, Model, filled, frequencies, tfl
 from .ocr_eye import SAM, CLIP, PATCH, POSITIONS, CLASS, LINE, END, PROJECT, absolute, relative, fit, cubic
-from .qwen_graph import gelu, layer_norm, projected
+from .ocr_eye import OVERVIEW, QKV, QUERY_LAYERS, QUERY_NORM, TILE, QueryVision
+from .qwen_graph import gelu, layer_norm, projected, shifted
 
 
 class Filters(pg.Bound):
@@ -24,6 +25,8 @@ class Filters(pg.Bound):
 
 
 def matrix(c, weights, name):
+    if name.endswith(JOINT):
+        return joint(c, weights, name.removesuffix(JOINT), ".weight")
     x = weights[name]
     return x.transpose(0, 2, 3, 1).reshape(len(x), -1) if x.ndim == 4 else x
 
@@ -183,9 +186,9 @@ def view(g, c, weights, pixels):
     return g.reshape(result, [b, side, side, c.text])
 
 
-def lines(g, weights, x):
+def lines(g, weights, x, key=LINE):
     _, h, w, d = g.shapes[x]
-    newline = g.constant(np.tile(weights[LINE], (h, 1)), [1, h, 1, d])
+    newline = g.constant(np.tile(weights[key], (h, 1)), [1, h, 1, d])
     return g.reshape(g.concat([x, newline], 2), [1, h*(w+1), d])
 
 
@@ -211,6 +214,14 @@ def small(g, c, x):
 def build(c, weights):
     g = Model().graph("serving_default")
     images = g.tensor([1, *c.image, 3], name="images")
+    if isinstance(c, QueryVision):
+        return build_queries(g, c, weights, images)
+    if not c.clip_layers:
+        x = g.subtract(images, g.constant(c.mean, [1, 1, 1, 3]))
+        x = g.multiply(x, g.constant(1/np.array(c.std), [1, 1, 1, 3]))
+        cells = g.reshape(sam(g, c, weights, x), [1, c.slots, c.text])
+        features = projected(g, c, weights, cells, PROJECT+"layers", c.text)
+        return pg.signed(g, {"images": images}, {"features": features})
     rows = []
 
     def normalized(x):
@@ -269,7 +280,9 @@ def costs(c):
     scales = sum(g.shapes[i][0]*12 for i in g.weights.values()) if c.bits == 8 else 0
     # Zero constants may coincide here. Count learned rows and tables separately.
     stored = values*c.bits//8 + scales + sum(prod(shape)*4 for name, shape in c.shapes()
-                                            if name not in g.weights and "patch_embedding" not in name)
+                                            if name not in g.weights and "patch_embedding" not in name and not name.endswith(PARTS))
+    if isinstance(c, QueryVision):
+        stored += 4*sum(table_sizes(c, n, c.views.count(n)) for n in set(c.views))
     for n in ([c.size//16, c.tile//16] if c.grid[0] else [c.size//16]):
         for i in range(c.layers):
             side = n if i in c.global_layers else c.window
@@ -279,3 +292,97 @@ def costs(c):
     return dict(operators=len(g.sub.operators)+len(g.weights), largest_bytes=largest, attention_bytes=scores,
                 live_bytes=peak, matrix_values=values, stored_bytes=stored, expanded_bytes=4*values,
                 estimated_bytes=stored+peak+4*values)
+
+
+# DeepSeek-OCR-2: behind SAM, a decoder of the Qwen2 kind reads the cells of a view and one learned query for each of them.
+JOINT = "self_attn.qkv"
+PARTS = tuple(f".{name}.weight" for name in QKV)
+
+
+def joint(c, weights, prefix, kind):
+    """The rows for q, k and v as one matrix, or one bias. Those of q carry the factor of the scores."""
+    q, *others = (weights[prefix + "self_attn." + name + kind] for name in QKV)
+    return np.concatenate([q*np.float32(c.head**-.5), *others])
+
+
+def visible(n):
+    """Which keys a row reads, for n cells and the n queries behind them. A cell reads every cell and no query.
+    A query reads every cell, itself and the queries before it."""
+    row, key = np.indices((2*n, 2*n))
+    return (key < n) | (row >= n) & (key <= row)
+
+
+def query_tables(g, c, n):
+    """The turns of 2 n places, and the mask for the query heads that share a key head, one below the other."""
+    angle = np.tile(np.arange(2*n)[:, None]*frequencies(c.theta, c.head).astype("f8"), 2)
+    sign = np.repeat([-1, 1], c.head//2)  # pg.rotate then needs no negation
+    cos, sin = (g.constant(x, [1, 1, 2*n, c.head]) for x in (np.cos(angle), np.sin(angle)*sign))
+    each = c.query_heads // c.key_heads
+    mask = np.where(visible(n), 0, -10000)
+    return cos, sin, g.constant(np.tile(mask, (each, 1)), [1, 1, each*2*n, 2*n])
+
+
+def table_sizes(c, n, views):
+    """The numbers in the constants of query_tables, and the copies of the queries for every view but the first."""
+    return 2*2*n*c.head + c.query_heads//c.key_heads*(2*n)**2 + (views-1)*n*c.clip
+
+
+def query_attention(g, c, weights, x, layer, tables):
+    cos, sin, mask = tables
+    n, d, h, k = g.shapes[cos][2], c.head, c.query_heads, c.key_heads
+    views = g.shapes[x][1] // n
+    rows = shifted(g, pg.linear(g, x, layer + JOINT, (h+2*k)*d), joint(c, weights, layer, ".bias"))
+    rows = g.transpose(g.reshape(rows, [views, n, h+2*k, d]), [0, 2, 1, 3])
+
+    def heads(start, count):
+        return g.reshape(g.slice(rows, [0, start, 0, 0], [views, count, n, d]), [1, views*count, n, d])
+
+    q, key, value = heads(0, h), heads(h, k), heads(h+k, k)
+    q, key = (pg.rotate(g, t, cos, sin, True) for t in (q, key))
+    # A key head stands for h / k query heads in a row. Their rows make one product with it, so k and v are not copied.
+    q = g.reshape(q, [1, views*k, h//k*n, d])
+
+    def attended(q, key, value):
+        scores = g.add(g.product(q, key), mask)
+        return g.op(OP.BATCH_MATMUL, [g.softmax(scores), value], g.shapes[q], options=tfl.BatchMatMulOptionsT())
+
+    out = pg.grouped(g, pg.textures.heads_per_group(views*k, n, d), attended, q, key, value)
+    out = g.transpose(g.reshape(out, [views, h, n, d]), [0, 2, 1, 3])
+    return pg.linear(g, g.reshape(out, [1, views*n, h*d]), layer + "self_attn.o_proj.weight", c.clip)
+
+
+def queried(g, c, weights, cells):
+    """Each view by itself. Its rows are numbered from the first cell to the last query."""
+    views, side, _, d = g.shapes[cells]
+    n = side**2
+    table = weights[OVERVIEW if side == c.size//64 else TILE]
+    x = g.concat([g.reshape(cells, [views, n, d]), g.constant(np.tile(table, (views, 1)), [views, n, d])], 1)
+    x = g.reshape(x, [1, 2*views*n, d])
+    tables = query_tables(g, c, n)
+    for i in range(c.query_layers):
+        p = QUERY_LAYERS + f"{i}."
+        y = pg.norm(g, x, weights[p+"input_layernorm.weight"], c.epsilon)
+        x = g.add(x, query_attention(g, c, weights, y, p, tables))
+        y = pg.norm(g, x, weights[p+"post_attention_layernorm.weight"], c.epsilon)
+        gate, up = (pg.linear(g, y, p+f"mlp.{name}_proj.weight", c.query_inner) for name in ("gate", "up"))
+        y = g.multiply(operators.activated(g, gate, "silu"), up)
+        x = g.add(x, pg.linear(g, y, p+"mlp.down_proj.weight", d))
+    x = g.slice(g.reshape(x, [views, 2*n, d]), [0, n, 0], [views, n, d])
+    x = pg.norm(g, g.reshape(x, [1, views*n, d]), weights[QUERY_NORM], c.epsilon)
+    return projected(g, c, weights, x, PROJECT+"layers", c.text)
+
+
+def build_queries(g, c, weights, images):
+    """The rows of the tiles from left to right and from top to bottom, those of the overview, and the separator."""
+    def view(pixels):
+        x = g.subtract(g.multiply(pixels, g.number(2, [1]*4)), g.number(1, [1]*4))
+        return queried(g, c, weights, sam(g, c, weights, x))
+
+    rows, page = [], images
+    h, w = c.grid
+    if h:
+        grid = g.slice(images, [0]*4, [1, h*c.tile, w*c.tile, 3]) if c.prepared else images
+        rows.append(view(blocks(g, grid, c.tile)))
+        page = g.slice(images, [0, h*c.tile, 0, 0], [1, c.size, c.size, 3]) if c.prepared else small(g, c, images)
+    rows += [view(page), g.constant(weights[END], [1, 1, c.text])]
+    return pg.signed(g, {"images": images}, {"features": g.concat(rows, 1)})

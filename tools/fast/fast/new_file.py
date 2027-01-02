@@ -97,6 +97,10 @@ def _staged(path):
     with staging_directory(path) as (folder, install):
         temporary = os.path.join(folder, "complete")
         with open(temporary, "x", encoding="utf-8") as out:
+            if "FAST_TUNE_ROUND" in os.environ:
+                from .tune_round import made
+
+                made(temporary)
             yield out
             out.flush()
             os.fsync(out.fileno())

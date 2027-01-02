@@ -148,24 +148,31 @@ class HiddenSlots(unittest.TestCase):
             missing[row] = 0
             self.assertGreater(padded._apart(missing, want), padded.HALF)
 
-    def test_a_nearly_silent_row_behind_many_layers(self):
-        """Behind fifty layers such a row can be off by more than it holds. Everything else keeps its line."""
+    def test_single_rows_behind_many_layers(self):
+        """Behind fifty layers such a row can be off by more than it holds. It is named, and so is a lost one. Many of them, or anything else, are a fault at once."""
         numbers = np.random.default_rng(0)
         want = numbers.normal(size=(8, 32, 32))
         want[3, 7] *= 0.05
-        want[5] *= 0.1
         rounded = want + numbers.normal(size=want.shape) * 0.02
         rounded[3, 7] = want[3, 7] + numbers.normal(size=32) * 0.15
         self.assertGreater(padded._apart(rounded, want), padded.HALF)
-        self.assertLess(padded._apart(rounded, want, True), padded.HALF)
-        for lost in ((3, 8), (0, 0), (5,), (slice(None), slice(None), 9)):  # two usual rows, a weak head, a channel
-            missing = rounded.copy()
-            missing[lost] = 0
-            self.assertGreater(padded._apart(missing, want, True), padded.HALF, lost)
-        number = rounded.copy()
-        number[np.unravel_index(np.abs(want).argmax(), want.shape)] = 0
-        for wrong in (number, want * 1.11, want[:, ::-1], want.swapaxes(1, 2)):
-            self.assertGreater(padded._apart(wrong, want, True), padded.HALF)
+        self.assertEqual(padded._few_rows(rounded, want, padded.HALF), [(3, 7)])
+
+        def rows(change):
+            other = rounded.copy()
+            change(other)
+            self.assertGreater(padded._apart(other, want), padded.HALF)
+            return padded._few_rows(other, want, padded.HALF)
+
+        def lose(*where):
+            return lambda x: x.__setitem__(where, 0)
+
+        self.assertEqual(rows(lose(0, 4)), [(0, 4), (3, 7)])
+        self.assertEqual(rows(lose(*np.unravel_index(np.abs(want).argmax(), want.shape))), sorted([(3, 7), tuple(map(int, np.unravel_index(np.abs(want).argmax(), want.shape)[:2]))]))
+        for where in ((5,), (slice(None), slice(None), 9), (slice(0, 3), 1)):  # a head, a channel, a row in three heads beside the silent one
+            self.assertIsNone(rows(lose(*where)), where)
+        for wrong in (want * 1.11, want[:, ::-1], want.swapaxes(1, 2), want[1:], np.where(want == want.max(), np.nan, want)):
+            self.assertIsNone(padded._few_rows(wrong, want, padded.HALF))
 
     def test_an_old_graph_is_proved_with_its_own_number(self):
         with mock.patch.object(operators, "HIDDEN", -1e4):

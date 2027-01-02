@@ -1,0 +1,1501 @@
+{
+  "llava": {
+    "config": {
+      "architectures": [
+        "LlavaForConditionalGeneration"
+      ],
+      "ignore_index": -100,
+      "image_token_index": 32000,
+      "model_type": "llava",
+      "pad_token_id": 32001,
+      "projector_hidden_act": "gelu",
+      "text_config": {
+        "_name_or_path": "lmsys/vicuna-7b-v1.5",
+        "architectures": [
+          "LlamaForCausalLM"
+        ],
+        "max_position_embeddings": 4096,
+        "model_type": "llama",
+        "rms_norm_eps": 1e-05,
+        "torch_dtype": "float16",
+        "vocab_size": 32064
+      },
+      "tie_word_embeddings": false,
+      "torch_dtype": "float16",
+      "transformers_version": "4.36.0.dev0",
+      "vision_config": {
+        "hidden_size": 1024,
+        "image_size": 336,
+        "intermediate_size": 4096,
+        "model_type": "clip_vision_model",
+        "num_attention_heads": 16,
+        "num_hidden_layers": 24,
+        "patch_size": 14,
+        "projection_dim": 768,
+        "vocab_size": 32000
+      },
+      "vision_feature_layer": -2,
+      "vision_feature_select_strategy": "default",
+      "vocab_size": 32064
+    },
+    "preprocessor_config": {
+      "crop_size": {
+        "height": 336,
+        "width": 336
+      },
+      "do_center_crop": true,
+      "do_convert_rgb": true,
+      "do_normalize": true,
+      "do_rescale": true,
+      "do_resize": true,
+      "image_mean": [
+        0.48145466,
+        0.4578275,
+        0.40821073
+      ],
+      "image_processor_type": "CLIPImageProcessor",
+      "image_std": [
+        0.26862954,
+        0.26130258,
+        0.27577711
+      ],
+      "processor_class": "LlavaProcessor",
+      "resample": 3,
+      "rescale_factor": 0.00392156862745098,
+      "size": {
+        "shortest_edge": 336
+      }
+    },
+    "processor_config": {
+      "image_token": "<image>",
+      "num_additional_image_tokens": 1,
+      "patch_size": 14,
+      "processor_class": "LlavaProcessor",
+      "vision_feature_select_strategy": "default"
+    },
+    "chat_template": {
+      "chat_template": "{%- for m in messages %}{% if m.role != 'system' %}{{ m.role | upper }}{{ ': ' }}{% endif %}{% for p in m.content if p.type == 'image' %}{{ '<image>\n' }}{% endfor %}{% for p in m.content if p.type == 'text' %}{% if m.role == 'assistant' %}{% generation %}{{ p.text + ' ' }}{% endgeneration %}{% else %}{{ p.text + ' ' }}{% endif %}{% endfor %}{% endfor %}{% if add_generation_prompt %}{{ 'ASSISTANT:' }}{% endif %}"
+    },
+    "generation_config": {
+      "_from_model_config": true,
+      "bos_token_id": 1,
+      "eos_token_id": 2,
+      "pad_token_id": 32001,
+      "transformers_version": "4.36.0.dev0"
+    },
+    "tensors": {
+      "language_model.lm_head.weight": [
+        "F16",
+        [
+          32064,
+          4096
+        ],
+        1
+      ],
+      "language_model.model.embed_tokens.weight": [
+        "F16",
+        [
+          32064,
+          4096
+        ],
+        1
+      ],
+      "language_model.model.layers.*.input_layernorm.weight": [
+        "F16",
+        [
+          4096
+        ],
+        32
+      ],
+      "language_model.model.layers.*.mlp.down_proj.weight": [
+        "F16",
+        [
+          4096,
+          11008
+        ],
+        32
+      ],
+      "language_model.model.layers.*.mlp.gate_proj.weight": [
+        "F16",
+        [
+          11008,
+          4096
+        ],
+        32
+      ],
+      "language_model.model.layers.*.mlp.up_proj.weight": [
+        "F16",
+        [
+          11008,
+          4096
+        ],
+        32
+      ],
+      "language_model.model.layers.*.post_attention_layernorm.weight": [
+        "F16",
+        [
+          4096
+        ],
+        32
+      ],
+      "language_model.model.layers.*.self_attn.k_proj.weight": [
+        "F16",
+        [
+          4096,
+          4096
+        ],
+        32
+      ],
+      "language_model.model.layers.*.self_attn.o_proj.weight": [
+        "F16",
+        [
+          4096,
+          4096
+        ],
+        32
+      ],
+      "language_model.model.layers.*.self_attn.q_proj.weight": [
+        "F16",
+        [
+          4096,
+          4096
+        ],
+        32
+      ],
+      "language_model.model.layers.*.self_attn.v_proj.weight": [
+        "F16",
+        [
+          4096,
+          4096
+        ],
+        32
+      ],
+      "language_model.model.norm.weight": [
+        "F16",
+        [
+          4096
+        ],
+        1
+      ],
+      "multi_modal_projector.linear_1.bias": [
+        "F16",
+        [
+          4096
+        ],
+        1
+      ],
+      "multi_modal_projector.linear_1.weight": [
+        "F16",
+        [
+          4096,
+          1024
+        ],
+        1
+      ],
+      "multi_modal_projector.linear_2.bias": [
+        "F16",
+        [
+          4096
+        ],
+        1
+      ],
+      "multi_modal_projector.linear_2.weight": [
+        "F16",
+        [
+          4096,
+          4096
+        ],
+        1
+      ],
+      "vision_tower.vision_model.embeddings.class_embedding": [
+        "F16",
+        [
+          1024
+        ],
+        1
+      ],
+      "vision_tower.vision_model.embeddings.patch_embedding.weight": [
+        "F16",
+        [
+          1024,
+          3,
+          14,
+          14
+        ],
+        1
+      ],
+      "vision_tower.vision_model.embeddings.position_embedding.weight": [
+        "F16",
+        [
+          577,
+          1024
+        ],
+        1
+      ],
+      "vision_tower.vision_model.encoder.layers.*.layer_norm1.bias": [
+        "F16",
+        [
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.layer_norm1.weight": [
+        "F16",
+        [
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.layer_norm2.bias": [
+        "F16",
+        [
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.layer_norm2.weight": [
+        "F16",
+        [
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.mlp.fc1.bias": [
+        "F16",
+        [
+          4096
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.mlp.fc1.weight": [
+        "F16",
+        [
+          4096,
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.mlp.fc2.bias": [
+        "F16",
+        [
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.mlp.fc2.weight": [
+        "F16",
+        [
+          1024,
+          4096
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.k_proj.bias": [
+        "F16",
+        [
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.k_proj.weight": [
+        "F16",
+        [
+          1024,
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.out_proj.bias": [
+        "F16",
+        [
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.out_proj.weight": [
+        "F16",
+        [
+          1024,
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.q_proj.bias": [
+        "F16",
+        [
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.q_proj.weight": [
+        "F16",
+        [
+          1024,
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.v_proj.bias": [
+        "F16",
+        [
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.v_proj.weight": [
+        "F16",
+        [
+          1024,
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.post_layernorm.bias": [
+        "F16",
+        [
+          1024
+        ],
+        1
+      ],
+      "vision_tower.vision_model.post_layernorm.weight": [
+        "F16",
+        [
+          1024
+        ],
+        1
+      ],
+      "vision_tower.vision_model.pre_layrnorm.bias": [
+        "F16",
+        [
+          1024
+        ],
+        1
+      ],
+      "vision_tower.vision_model.pre_layrnorm.weight": [
+        "F16",
+        [
+          1024
+        ],
+        1
+      ]
+    }
+  },
+  "llava_onevision": {
+    "config": {
+      "architectures": [
+        "LlavaOnevisionForConditionalGeneration"
+      ],
+      "ignore_index": -100,
+      "image_grid_pinpoints": [
+        [
+          384,
+          384
+        ],
+        [
+          384,
+          768
+        ],
+        [
+          384,
+          1152
+        ],
+        [
+          384,
+          1536
+        ],
+        [
+          384,
+          1920
+        ],
+        [
+          384,
+          2304
+        ],
+        [
+          768,
+          384
+        ],
+        [
+          768,
+          768
+        ],
+        [
+          768,
+          1152
+        ],
+        [
+          768,
+          1536
+        ],
+        [
+          768,
+          1920
+        ],
+        [
+          768,
+          2304
+        ],
+        [
+          1152,
+          384
+        ],
+        [
+          1152,
+          768
+        ],
+        [
+          1152,
+          1152
+        ],
+        [
+          1152,
+          1536
+        ],
+        [
+          1152,
+          1920
+        ],
+        [
+          1152,
+          2304
+        ],
+        [
+          1536,
+          384
+        ],
+        [
+          1536,
+          768
+        ],
+        [
+          1536,
+          1152
+        ],
+        [
+          1536,
+          1536
+        ],
+        [
+          1536,
+          1920
+        ],
+        [
+          1536,
+          2304
+        ],
+        [
+          1920,
+          384
+        ],
+        [
+          1920,
+          768
+        ],
+        [
+          1920,
+          1152
+        ],
+        [
+          1920,
+          1536
+        ],
+        [
+          1920,
+          1920
+        ],
+        [
+          1920,
+          2304
+        ],
+        [
+          2304,
+          384
+        ],
+        [
+          2304,
+          768
+        ],
+        [
+          2304,
+          1152
+        ],
+        [
+          2304,
+          1536
+        ],
+        [
+          2304,
+          1920
+        ],
+        [
+          2304,
+          2304
+        ]
+      ],
+      "image_token_index": 151646,
+      "model_type": "llava_onevision",
+      "projector_hidden_act": "gelu",
+      "text_config": {
+        "_name_or_path": "Qwen/Qwen2-0.5B-Instruct",
+        "architectures": [
+          "Qwen2ForCausalLM"
+        ],
+        "bos_token_id": 151643,
+        "eos_token_id": 151645,
+        "hidden_size": 896,
+        "intermediate_size": 4864,
+        "max_window_layers": 24,
+        "model_type": "qwen2",
+        "num_attention_heads": 14,
+        "num_hidden_layers": 24,
+        "num_key_value_heads": 2,
+        "rope_theta": 1000000.0,
+        "tie_word_embeddings": true,
+        "torch_dtype": "bfloat16",
+        "vocab_size": 152000
+      },
+      "tie_word_embeddings": false,
+      "torch_dtype": "float16",
+      "transformers_version": "4.45.0.dev0",
+      "use_image_newline_parameter": true,
+      "video_token_index": 151647,
+      "vision_aspect_ratio": "anyres_max_9",
+      "vision_config": {
+        "hidden_size": 1152,
+        "image_size": 384,
+        "intermediate_size": 4304,
+        "model_type": "siglip_vision_model",
+        "num_attention_heads": 16,
+        "num_hidden_layers": 26,
+        "patch_size": 14,
+        "vision_use_head": false
+      },
+      "vision_feature_layer": -1,
+      "vision_feature_select_strategy": "full"
+    },
+    "preprocessor_config": {
+      "do_convert_rgb": true,
+      "do_normalize": true,
+      "do_pad": true,
+      "do_rescale": true,
+      "do_resize": true,
+      "image_grid_pinpoints": [
+        [
+          384,
+          384
+        ],
+        [
+          384,
+          768
+        ],
+        [
+          384,
+          1152
+        ],
+        [
+          384,
+          1536
+        ],
+        [
+          384,
+          1920
+        ],
+        [
+          384,
+          2304
+        ],
+        [
+          768,
+          384
+        ],
+        [
+          768,
+          768
+        ],
+        [
+          768,
+          1152
+        ],
+        [
+          768,
+          1536
+        ],
+        [
+          768,
+          1920
+        ],
+        [
+          768,
+          2304
+        ],
+        [
+          1152,
+          384
+        ],
+        [
+          1152,
+          768
+        ],
+        [
+          1152,
+          1152
+        ],
+        [
+          1152,
+          1536
+        ],
+        [
+          1152,
+          1920
+        ],
+        [
+          1152,
+          2304
+        ],
+        [
+          1536,
+          384
+        ],
+        [
+          1536,
+          768
+        ],
+        [
+          1536,
+          1152
+        ],
+        [
+          1536,
+          1536
+        ],
+        [
+          1536,
+          1920
+        ],
+        [
+          1536,
+          2304
+        ],
+        [
+          1920,
+          384
+        ],
+        [
+          1920,
+          768
+        ],
+        [
+          1920,
+          1152
+        ],
+        [
+          1920,
+          1536
+        ],
+        [
+          1920,
+          1920
+        ],
+        [
+          1920,
+          2304
+        ],
+        [
+          2304,
+          384
+        ],
+        [
+          2304,
+          768
+        ],
+        [
+          2304,
+          1152
+        ],
+        [
+          2304,
+          1536
+        ],
+        [
+          2304,
+          1920
+        ],
+        [
+          2304,
+          2304
+        ]
+      ],
+      "image_mean": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "image_processor_type": "LlavaOnevisionImageProcessor",
+      "image_std": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "processor_class": "LlavaOnevisionProcessor",
+      "resample": 3,
+      "rescale_factor": 0.00392156862745098,
+      "size": {
+        "height": 384,
+        "width": 384
+      }
+    },
+    "processor_config": {
+      "image_token": "<image>",
+      "num_image_tokens": 729,
+      "processor_class": "LlavaOnevisionProcessor",
+      "video_token": "<video>",
+      "vision_feature_select_strategy": "full"
+    },
+    "chat_template": {
+      "chat_template": "{% for message in messages %}{{'<|im_start|>' + message['role'] + ' '}}{# Render all images first #}{% for content in message['content'] | selectattr('type', 'equalto', 'image') %}{{ '<image>' }}{% endfor %}{# Render all video then #}{% for content in message['content'] | selectattr('type', 'equalto', 'video') %}{{ '<video>' }}{% endfor %}{# Render all text next #}{% if message['role'] != 'assistant' %}{% for content in message['content'] | selectattr('type', 'equalto', 'text') %}{{ '\n' + content['text'] }}{% endfor %}{% else %}{% for content in message['content'] | selectattr('type', 'equalto', 'text') %}{% generation %}{{ '\n' + content['text'] }}{% endgeneration %}{% endfor %}{% endif %}{{'<|im_end|>'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}{% endif %}"
+    },
+    "generation_config": {
+      "_from_model_config": true,
+      "bos_token_id": 151643,
+      "eos_token_id": 151645,
+      "transformers_version": "4.45.0.dev0"
+    },
+    "tensors": {
+      "image_newline": [
+        "F16",
+        [
+          896
+        ],
+        1
+      ],
+      "language_model.model.embed_tokens.weight": [
+        "F16",
+        [
+          152000,
+          896
+        ],
+        1
+      ],
+      "language_model.model.layers.*.input_layernorm.weight": [
+        "F16",
+        [
+          896
+        ],
+        24
+      ],
+      "language_model.model.layers.*.mlp.down_proj.weight": [
+        "F16",
+        [
+          896,
+          4864
+        ],
+        24
+      ],
+      "language_model.model.layers.*.mlp.gate_proj.weight": [
+        "F16",
+        [
+          4864,
+          896
+        ],
+        24
+      ],
+      "language_model.model.layers.*.mlp.up_proj.weight": [
+        "F16",
+        [
+          4864,
+          896
+        ],
+        24
+      ],
+      "language_model.model.layers.*.post_attention_layernorm.weight": [
+        "F16",
+        [
+          896
+        ],
+        24
+      ],
+      "language_model.model.layers.*.self_attn.k_proj.bias": [
+        "F16",
+        [
+          128
+        ],
+        24
+      ],
+      "language_model.model.layers.*.self_attn.k_proj.weight": [
+        "F16",
+        [
+          128,
+          896
+        ],
+        24
+      ],
+      "language_model.model.layers.*.self_attn.o_proj.weight": [
+        "F16",
+        [
+          896,
+          896
+        ],
+        24
+      ],
+      "language_model.model.layers.*.self_attn.q_proj.bias": [
+        "F16",
+        [
+          896
+        ],
+        24
+      ],
+      "language_model.model.layers.*.self_attn.q_proj.weight": [
+        "F16",
+        [
+          896,
+          896
+        ],
+        24
+      ],
+      "language_model.model.layers.*.self_attn.v_proj.bias": [
+        "F16",
+        [
+          128
+        ],
+        24
+      ],
+      "language_model.model.layers.*.self_attn.v_proj.weight": [
+        "F16",
+        [
+          128,
+          896
+        ],
+        24
+      ],
+      "language_model.model.norm.weight": [
+        "F16",
+        [
+          896
+        ],
+        1
+      ],
+      "multi_modal_projector.linear_1.bias": [
+        "F16",
+        [
+          896
+        ],
+        1
+      ],
+      "multi_modal_projector.linear_1.weight": [
+        "F16",
+        [
+          896,
+          1152
+        ],
+        1
+      ],
+      "multi_modal_projector.linear_2.bias": [
+        "F16",
+        [
+          896
+        ],
+        1
+      ],
+      "multi_modal_projector.linear_2.weight": [
+        "F16",
+        [
+          896,
+          896
+        ],
+        1
+      ],
+      "vision_tower.vision_model.embeddings.patch_embedding.bias": [
+        "F16",
+        [
+          1152
+        ],
+        1
+      ],
+      "vision_tower.vision_model.embeddings.patch_embedding.weight": [
+        "F16",
+        [
+          1152,
+          3,
+          14,
+          14
+        ],
+        1
+      ],
+      "vision_tower.vision_model.embeddings.position_embedding.weight": [
+        "F16",
+        [
+          729,
+          1152
+        ],
+        1
+      ],
+      "vision_tower.vision_model.encoder.layers.*.layer_norm1.bias": [
+        "F16",
+        [
+          1152
+        ],
+        26
+      ],
+      "vision_tower.vision_model.encoder.layers.*.layer_norm1.weight": [
+        "F16",
+        [
+          1152
+        ],
+        26
+      ],
+      "vision_tower.vision_model.encoder.layers.*.layer_norm2.bias": [
+        "F16",
+        [
+          1152
+        ],
+        26
+      ],
+      "vision_tower.vision_model.encoder.layers.*.layer_norm2.weight": [
+        "F16",
+        [
+          1152
+        ],
+        26
+      ],
+      "vision_tower.vision_model.encoder.layers.*.mlp.fc1.bias": [
+        "F16",
+        [
+          4304
+        ],
+        26
+      ],
+      "vision_tower.vision_model.encoder.layers.*.mlp.fc1.weight": [
+        "F16",
+        [
+          4304,
+          1152
+        ],
+        26
+      ],
+      "vision_tower.vision_model.encoder.layers.*.mlp.fc2.bias": [
+        "F16",
+        [
+          1152
+        ],
+        26
+      ],
+      "vision_tower.vision_model.encoder.layers.*.mlp.fc2.weight": [
+        "F16",
+        [
+          1152,
+          4304
+        ],
+        26
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.k_proj.bias": [
+        "F16",
+        [
+          1152
+        ],
+        26
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.k_proj.weight": [
+        "F16",
+        [
+          1152,
+          1152
+        ],
+        26
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.out_proj.bias": [
+        "F16",
+        [
+          1152
+        ],
+        26
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.out_proj.weight": [
+        "F16",
+        [
+          1152,
+          1152
+        ],
+        26
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.q_proj.bias": [
+        "F16",
+        [
+          1152
+        ],
+        26
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.q_proj.weight": [
+        "F16",
+        [
+          1152,
+          1152
+        ],
+        26
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.v_proj.bias": [
+        "F16",
+        [
+          1152
+        ],
+        26
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.v_proj.weight": [
+        "F16",
+        [
+          1152,
+          1152
+        ],
+        26
+      ],
+      "vision_tower.vision_model.post_layernorm.bias": [
+        "F16",
+        [
+          1152
+        ],
+        1
+      ],
+      "vision_tower.vision_model.post_layernorm.weight": [
+        "F16",
+        [
+          1152
+        ],
+        1
+      ]
+    }
+  },
+  "llava_next": {
+    "config": {
+      "architectures": [
+        "LlavaNextForConditionalGeneration"
+      ],
+      "ignore_index": -100,
+      "image_grid_pinpoints": [
+        [
+          336,
+          672
+        ],
+        [
+          672,
+          336
+        ],
+        [
+          672,
+          672
+        ],
+        [
+          1008,
+          336
+        ],
+        [
+          336,
+          1008
+        ]
+      ],
+      "image_token_index": 32000,
+      "model_type": "llava_next",
+      "projector_hidden_act": "gelu",
+      "text_config": {
+        "_name_or_path": "mistralai/Mistral-7B-Instruct-v0.2",
+        "architectures": [
+          "MistralForCausalLM"
+        ],
+        "intermediate_size": 14336,
+        "max_position_embeddings": 32768,
+        "model_type": "mistral",
+        "num_key_value_heads": 8,
+        "rms_norm_eps": 1e-05,
+        "rope_theta": 1000000.0,
+        "sliding_window": null,
+        "vocab_size": 32064
+      },
+      "torch_dtype": "float16",
+      "transformers_version": "4.39.0.dev0",
+      "use_image_newline_parameter": true,
+      "vision_config": {
+        "hidden_size": 1024,
+        "image_size": 336,
+        "intermediate_size": 4096,
+        "model_type": "clip_vision_model",
+        "num_attention_heads": 16,
+        "num_hidden_layers": 24,
+        "patch_size": 14,
+        "projection_dim": 768,
+        "vocab_size": 32000
+      },
+      "vision_feature_layer": -2,
+      "vision_feature_select_strategy": "default",
+      "vocab_size": 32064
+    },
+    "preprocessor_config": {
+      "aspect_ratio_setting": "anyres",
+      "crop_size": {
+        "height": 336,
+        "width": 336
+      },
+      "do_center_crop": true,
+      "do_convert_rgb": true,
+      "do_normalize": true,
+      "do_pad": true,
+      "do_rescale": true,
+      "do_resize": true,
+      "image_grid_pinpoints": [
+        [
+          336,
+          672
+        ],
+        [
+          672,
+          336
+        ],
+        [
+          672,
+          672
+        ],
+        [
+          1008,
+          336
+        ],
+        [
+          336,
+          1008
+        ]
+      ],
+      "image_mean": [
+        0.48145466,
+        0.4578275,
+        0.40821073
+      ],
+      "image_processor_type": "LlavaNextImageProcessor",
+      "image_std": [
+        0.26862954,
+        0.26130258,
+        0.27577711
+      ],
+      "processor_class": "LlavaNextProcessor",
+      "resample": 3,
+      "rescale_factor": 0.00392156862745098,
+      "size": {
+        "shortest_edge": 336
+      }
+    },
+    "processor_config": {
+      "image_token": "<image>",
+      "num_additional_image_tokens": 1,
+      "patch_size": 14,
+      "processor_class": "LlavaNextProcessor",
+      "vision_feature_select_strategy": "default"
+    },
+    "chat_template": {
+      "chat_template": "{% for message in messages %}{% if message['role'] == 'system' %}{{ '<<SYS>>\n' + message['content'][0]['text'] + '\n<</SYS>>\n\n' }}{% elif message['role'] == 'user' %}{{ '[INST] ' }}{# Render all images first #}{% for content in message['content'] | selectattr('type', 'equalto', 'image') %}{{ '<image>\n' }}{% endfor %}{# Render all text next #}{% for content in message['content'] | selectattr('type', 'equalto', 'text') %}{{ content['text'] }}{% endfor %}{{' [/INST]' }}{% elif message['role'] == 'assistant' %}{{ ' ' + message['content'][0]['text'] + '</s> '}}{% else %}{{ raise_exception('Only user and assistant roles are supported!') }}{% endif %}{% endfor %}"
+    },
+    "generation_config": {
+      "_from_model_config": true,
+      "bos_token_id": 1,
+      "eos_token_id": 2,
+      "transformers_version": "4.39.0.dev0"
+    },
+    "tensors": {
+      "image_newline": [
+        "F16",
+        [
+          4096
+        ],
+        1
+      ],
+      "language_model.lm_head.weight": [
+        "F16",
+        [
+          32064,
+          4096
+        ],
+        1
+      ],
+      "language_model.model.embed_tokens.weight": [
+        "F16",
+        [
+          32064,
+          4096
+        ],
+        1
+      ],
+      "language_model.model.layers.*.input_layernorm.weight": [
+        "F16",
+        [
+          4096
+        ],
+        32
+      ],
+      "language_model.model.layers.*.mlp.down_proj.weight": [
+        "F16",
+        [
+          4096,
+          14336
+        ],
+        32
+      ],
+      "language_model.model.layers.*.mlp.gate_proj.weight": [
+        "F16",
+        [
+          14336,
+          4096
+        ],
+        32
+      ],
+      "language_model.model.layers.*.mlp.up_proj.weight": [
+        "F16",
+        [
+          14336,
+          4096
+        ],
+        32
+      ],
+      "language_model.model.layers.*.post_attention_layernorm.weight": [
+        "F16",
+        [
+          4096
+        ],
+        32
+      ],
+      "language_model.model.layers.*.self_attn.k_proj.weight": [
+        "F16",
+        [
+          1024,
+          4096
+        ],
+        32
+      ],
+      "language_model.model.layers.*.self_attn.o_proj.weight": [
+        "F16",
+        [
+          4096,
+          4096
+        ],
+        32
+      ],
+      "language_model.model.layers.*.self_attn.q_proj.weight": [
+        "F16",
+        [
+          4096,
+          4096
+        ],
+        32
+      ],
+      "language_model.model.layers.*.self_attn.v_proj.weight": [
+        "F16",
+        [
+          1024,
+          4096
+        ],
+        32
+      ],
+      "language_model.model.norm.weight": [
+        "F16",
+        [
+          4096
+        ],
+        1
+      ],
+      "multi_modal_projector.linear_1.bias": [
+        "F16",
+        [
+          4096
+        ],
+        1
+      ],
+      "multi_modal_projector.linear_1.weight": [
+        "F16",
+        [
+          4096,
+          1024
+        ],
+        1
+      ],
+      "multi_modal_projector.linear_2.bias": [
+        "F16",
+        [
+          4096
+        ],
+        1
+      ],
+      "multi_modal_projector.linear_2.weight": [
+        "F16",
+        [
+          4096,
+          4096
+        ],
+        1
+      ],
+      "vision_tower.vision_model.embeddings.class_embedding": [
+        "F16",
+        [
+          1024
+        ],
+        1
+      ],
+      "vision_tower.vision_model.embeddings.patch_embedding.weight": [
+        "F16",
+        [
+          1024,
+          3,
+          14,
+          14
+        ],
+        1
+      ],
+      "vision_tower.vision_model.embeddings.position_embedding.weight": [
+        "F16",
+        [
+          577,
+          1024
+        ],
+        1
+      ],
+      "vision_tower.vision_model.encoder.layers.*.layer_norm1.bias": [
+        "F16",
+        [
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.layer_norm1.weight": [
+        "F16",
+        [
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.layer_norm2.bias": [
+        "F16",
+        [
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.layer_norm2.weight": [
+        "F16",
+        [
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.mlp.fc1.bias": [
+        "F16",
+        [
+          4096
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.mlp.fc1.weight": [
+        "F16",
+        [
+          4096,
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.mlp.fc2.bias": [
+        "F16",
+        [
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.mlp.fc2.weight": [
+        "F16",
+        [
+          1024,
+          4096
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.k_proj.bias": [
+        "F16",
+        [
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.k_proj.weight": [
+        "F16",
+        [
+          1024,
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.out_proj.bias": [
+        "F16",
+        [
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.out_proj.weight": [
+        "F16",
+        [
+          1024,
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.q_proj.bias": [
+        "F16",
+        [
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.q_proj.weight": [
+        "F16",
+        [
+          1024,
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.v_proj.bias": [
+        "F16",
+        [
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.encoder.layers.*.self_attn.v_proj.weight": [
+        "F16",
+        [
+          1024,
+          1024
+        ],
+        24
+      ],
+      "vision_tower.vision_model.post_layernorm.bias": [
+        "F16",
+        [
+          1024
+        ],
+        1
+      ],
+      "vision_tower.vision_model.post_layernorm.weight": [
+        "F16",
+        [
+          1024
+        ],
+        1
+      ],
+      "vision_tower.vision_model.pre_layrnorm.bias": [
+        "F16",
+        [
+          1024
+        ],
+        1
+      ],
+      "vision_tower.vision_model.pre_layrnorm.weight": [
+        "F16",
+        [
+          1024
+        ],
+        1
+      ]
+    }
+  }
+}

@@ -25,7 +25,6 @@ from pathlib import Path
 from . import __version__, interrupted, original_side, progress
 from .asking import DIFFERENT
 from .check import _own_process
-from .check_stopped import software_adapter
 from .errors import Unusable
 from .names import failed_name, waiting_name
 from .publish import CannotReserve, give_name, is_still, staging_directory
@@ -53,6 +52,9 @@ class Job:
         self.last = self.last | {"done": False, "interrupted": True}
 
 
+PLAIN_FILE = "plain.jinja"  # in the folder of `model`, for the questions to the original
+
+
 class CancelPeer(Exception):
     """The reference failed. Keep the candidate's prefix without charging a retry."""
 
@@ -63,6 +65,8 @@ class NoComparison(Unusable):
 
 def limit_for(words, automatic, cpu_retry):
     kind = words[0]
+    if kind == "original":
+        return 3600
     if kind == "benchmark" and words[3] == "gpu":
         from .check_opens import _timeout
 
@@ -84,7 +88,7 @@ def connections(stack):
 
 
 def program(kind):
-    if kind == "benchmark":
+    if kind in ("benchmark", "original"):
         return [sys.executable, "-B", "-m", "fast.choosing"]
     return [sys.executable, "-B", FAST]
 
@@ -100,7 +104,13 @@ def benchmark_log(kind, out, step):
             yield log
         finally:
             log.seek(0)
-            if step.get("exit") == 0 and (driver := software_adapter(log.read().decode("utf-8", "replace"))):
+            from .check_answers import _adapter
+
+            adapter = _adapter(log.read().decode("utf-8", "replace"))
+            if adapter:
+                step["gpu"] = adapter
+            if step.get("exit") == 0 and adapter and adapter["software"]:
+                driver = adapter["name"]
                 step["exit"] = 1
                 log.seek(0, os.SEEK_END)
                 log.write(f"\n{driver} computes on the CPU and says nothing about the speed of a GPU.\n".encode())
@@ -279,10 +289,15 @@ class Work:
         self.day = self.data.setdefault("day", date.today().isoformat())
         source = tool()["sha256"]
         if self.data.setdefault("tool_sha256", source) != source:
-            raise Unusable(f"The tool changed, so use its previous version or start in another work folder.")
-        self.clear_journals()
+            left = f" Its folder {self.data['phone_folder'][0]} is still on the phone, and only that version removes it." if "phone_folder" in self.data else ""
+            raise Unusable("The tool changed, so use its previous version or start in another work folder." + left)
         self.steps = self.data["steps"]
         self.latest = {s["key"]: s for s in self.steps}
+        if self.automatic and "careful" in self.latest:
+            from .best_form import check_saved
+
+            check_saved(self)
+        self.clear_journals()
         self.after = lambda: None
         self.started = time.monotonic()
         self.spent = self.data.get("seconds", 0)
@@ -415,6 +430,10 @@ class Work:
                 folder = Path(step["folder"])
                 if folder.parent != self.folder or not folder.is_dir() or folder.is_symlink() or identity(folder) != step.get("folder_id"):
                     continue
+                if "round" in step:
+                    from .learn_again import finish_round
+
+                    finish_round(step)
                 if "log" in step:
                     original_side.discard(folder, step["log"])
                 for name, record in step["outputs"].items():
@@ -441,6 +460,8 @@ class Work:
                             path.unlink()
                 if not any(folder.iterdir()):
                     folder.rmdir()
+            if self.automatic:
+                (self.folder / PLAIN_FILE).unlink(missing_ok=True)
             if self.automatic and any(path not in (lock, self.path) for path in self.folder.iterdir()):
                 raise OSError
             if not is_still(self.record, self.path):
@@ -597,16 +618,20 @@ class Work:
             return last
         while True:
             if last and not last.get("interrupted") and not last.get("different"):
+                if last.get("timeout") and words[0] == "original":
+                    return last
                 if last.get("timeout") and self.automatic and words[0] != "model":
                     raise NoComparison("The GPU did not finish the comparison in time.")
                 if last["attempt"] >= 2:
+                    if self.automatic and key == "eight":
+                        raise NoComparison("The 8-bit file could not be written.")
                     if self.automatic and words[0] in ("pieces", "read", "ask", "compare"):
                         from .pieces import offline
 
                         if offline() and words[0] in ("pieces", "ask"):
                             raise NoComparison("The comparison could not finish because HF_HUB_OFFLINE blocks test downloads.")
                         raise NoComparison("The comparison could not finish because the test data or replies could not be read.")
-                    if words[0] == "benchmark":
+                    if words[0] in ("benchmark", "original"):
                         return last
                     raise Unusable(f"{key} stopped twice (exit {last['exit']}). See {last['folder']} and start with a new work folder.")
                 progress.say(f"again     {key} did not finish, trying once more")
@@ -626,7 +651,7 @@ class Work:
                     raise NoComparison("The disk has too little space for the comparison.")
                 raise Unusable(f"The disk filled up during {key}. Make room and repeat the command.")
             raise Unusable(f"{key} was stopped from outside. Repeat the command to continue.")
-        if last.get("timeout") and self.automatic and last["words"][0] != "model":
+        if last.get("timeout") and self.automatic and last["words"][0] not in ("model", "original"):
             raise NoComparison("The GPU did not finish the comparison in time.")
 
     def pair(self, jobs, live=False):
@@ -791,11 +816,11 @@ class Work:
                 child[words.index("--original-side") + 1] = paths["ORIGINAL"]
         else:
             child[words.index("OUTPUT")] = paths["OUTPUT"]
-        cpu_retry = self.automatic and words[0] == "model" and last and last.get("timeout")
+        cpu_retry = self.automatic and words[0] == "model" and spec["key"] != "eight" and last and last.get("timeout")
         if cpu_retry:
             child.extend(["--device", "cpu", "--no-gpu"])
         command = list(map(str, [*prefix, *child]))
-        cwd = FAST.parent if words[0] == "benchmark" else Path.cwd()
+        cwd = FAST.parent if words[0] in ("benchmark", "original") else Path.cwd()
         line = shlex.join(command)
         if cwd != Path.cwd():
             line = f"cd {shlex.quote(str(cwd))} && {line}"
@@ -835,6 +860,12 @@ class Work:
             options["env"] = os.environ | {"FAST_PIECE_THREADS": str(self.data["run"]["arguments"]["threads"])}
         if kind == "ask":
             options["env"] = os.environ | {"FAST_ASK_DAY": self.day, "FAST_ASK_AUTOMATIC": str(int(self.automatic))}
+            options["env"]["FAST_ASK_CANDIDATE"] = str(int(entry.get("candidate", False)))
+            # Only --from brings a second template. All forms from this checkpoint share one.
+            old = self.data["run"]["arguments"].get("old")
+            asked = (s["words"] for s in self.steps if s["done"] and s["words"][0] == "ask")
+            if not old or (entry["words"][1] == old) in {words[1] == old for words in asked}:
+                options["env"]["FAST_ASK_PROMPTS"] = "0"
         if "log" in entry:
             options.setdefault("env", os.environ.copy())["FAST_CHOICE_OUTPUT"] = entry["report"]
         if "together" in entry:
@@ -899,7 +930,7 @@ class Work:
                 raise Unusable(f"{name} changed while {entry['key']} ran, so start that step again.")
         self.finish(entry, paths)
         if entry["exit"] or not entry["done"]:
-            if shutil.disk_usage(self.folder).free < LITTLE:
+            if not entry["done"] and shutil.disk_usage(self.folder).free < LITTLE:
                 entry["full"] = True
             if entry["report"] in entry["outputs"]:
                 with paths["OUTPUT"].open(encoding="utf-8", errors="replace") as stream:
@@ -927,6 +958,10 @@ class Work:
                         raise Unusable(f"More than one model is in {p.parent}, so all stay in place.")
                     entry["model"] = str(p)
         sync_folder(report.parent)
+        if self.automatic:
+            from .best_form import check_step
+
+            check_step(self, entry)
         if code is None or str(report) not in entry["outputs"]:
             return
         try:

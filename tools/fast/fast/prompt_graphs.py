@@ -16,7 +16,8 @@ import bisect
 from .check_inplace import PROMPT
 from .check_text import TEXT
 from .container import Container
-from .inplace import find_decoder, slots_of
+from .given import largest_room, opened
+from .inplace import find_decoder, slots_of, stored_slots
 from .old_graph import Model
 from .skim import Skim
 
@@ -27,15 +28,11 @@ PATIENCE = 480  # seconds. LiteRT-LM waits 600 seconds between steps. Leave room
 def sizes_of(path):
     container = Container(path)
     skim = Skim(Model(container.source, find_decoder(container).begin))
-    return {name: opened(call.tokens) for name, call in skim.signatures.items() if name.startswith(PROMPT)}, slots_of(skim)
-
-
-def opened(tokens):
-    """How many tokens a graph takes once the runtime has opened it. A prime from 11 on only holds the place of a rounder number below it
-    (LiteRT-LM 0.21.0, GetDefaultTargetNumber in runtime/executor/magic_number_configs_helper.cc)."""
-    if tokens < 11 or any(tokens % n == 0 for n in range(2, int(tokens**0.5) + 1)):
-        return tokens
-    return tokens // 256 * 256 if tokens > 256 else 1 << tokens.bit_length() - 1
+    sizes = {name: opened(call.tokens) for name, call in skim.signatures.items() if name.startswith(PROMPT)}
+    slots = slots_of(skim)
+    if slots and min(sizes.values(), default=0) > slots:
+        slots = largest_room(stored_slots(skim))
+    return sizes, slots
 
 
 def room_for(sizes, slots, least):

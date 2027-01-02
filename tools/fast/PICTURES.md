@@ -80,11 +80,34 @@ If you named a smaller size with `--picture-default`, LiteRT-LM does not open th
 
 ## Which models it takes
 
+Files of these models, in 8 bits, opened on an NVIDIA A100 and read the same lines of a drawn page there as on a CPU (LiteRT-LM 0.21.0, January 2, 2027): Qwen2-VL 2B, InternVL3 1B, InternVL3.5 1B, SmolVLM 256M, SmolVLM2 500M, LLaVA-OneVision 0.5B, Phi-3.5-vision, dots.ocr, GOT-OCR 2.0, DeepSeek-OCR-2, MiniCPM-V 4.6, Granite Docling 258M and Granite Docling v2 2B and 500M. SmolVLM 256M read only the first of the page's four lines, on both. MinerU2.5-Pro opened there too: it gave the places of the text blocks instead of their text, nearly the same as on a CPU. Where neither this paragraph nor an entry names a GPU, we have not run such a file on one.
+
+- **MiniCPM-V 4.6** takes one view with `--picture-grid 1x1`, or an overview followed by 2 to 9 slices with a fixed grid such as `--picture-grid 3x2`. Other page shapes stretch to fit.
+- **Qwen2-VL** models, MinerU2.5-Pro among them, take still pictures in cells of 28 by 28 pixels. `--picture-cells` takes up to 2,048 cells, within the limits that the model's `preprocessor_config.json` sets in pixels (784 to a cell). For MinerU2.5-Pro, that is 64 to 2,048.
 - **The encoder of Qwen 3.5:** models built like Qwen 3.5, such as Qwen3.5-4B, LightOnOCR-3-0.8B and LightOnOCR-3-4B. All three have run on a GPU.
-- **Qwen3-VL:** the 2B and 4B models. They read pictures; videos are refused. Both have run on a GPU.
+- **Qwen3-VL** models read still pictures only. The 2B and 4B models have run on a GPU.
 - **Pixtral:** Ministral 3 (3B and 8B), LightOnOCR-3-1B and LightOnOCR-2-1B. All four have run on a GPU.
 - **MiniCPM-OCR 1.0 and MiniCPM-V 4.7:** one view of the picture, or an overview and a fixed grid of 2 to 9 slices, such as `--picture-grid 3x2` for three rows of two. Pictures of another shape are stretched to fit. Ask MiniCPM-OCR `Text Recognition:`. With `3x2`, it read our eight pages equally well on a CPU and on the GPU of an Apple M5 Max. MiniCPM-V 4.7 1B, in 4 bits with `3x2`, answered all 11 of our short questions about drawn pictures correctly on the same GPU (LiteRT-LM 0.21.0, January 1, 2027). **If you wrote your file with a grid before January 2, 2027, or with a copy of this tool from before that day, update the tool and write the file again: with LiteRT-LM 0.21.0 on a computer's GPU, such a file can misread the picture.** On the same Mac, an earlier `3x2` file of MiniCPM-OCR read none of our eight pages right. The fault was the same as in [the files of Inkling 2 Mini](EXPERTS.md#which-models-it-takes). MiniCPM-V 4.7 1B needs `--rounding text` in 4 bits: with plain rounding, `model` refused the file, because it lost 13 of 117 short calculations.
+- **Phi-3 vision** takes a fixed sheet of tiles followed by a global view. The default fits an upright A4 page. To keep the original proportions and white padding, save `fast.phi3_eye.prepare_picture(rgb, (rows, cols))` as a lossless PNG first. Give it a NumPy array of RGB bytes and the grid printed by `model`. LiteRT-LM stretches other sizes. Send the picture as an image part before the question. The template supplies its place.
+- **LLaVA-OneVision** stretches pages to a fixed grid without padding or cropping. The overview comes first. Each row of detail ends with a line break. Even `--picture-grid 1x1` gives two views. The grid for upright A4 shrinks to fit the context. The counts below are for the 0.5B model.
+  - **OneVision** uses 1,485 tokens at `1x1`. The smallest accepted `--context` is 1,536. The default context of 4,096 fits `2x2` (3,699 tokens). With `--context 8192`, the grid is `5x4` (7,299 tokens). Send one picture per question. The file always uses tiles, even when the original processor would skip them for several pictures. Video is left out.
+  - The smallest contexts leave little room for the chat template, question and reply. Use a longer context for text.
+- **Idefics3 and SmolVLM** (including Granite Docling 258M and SmolVLM2) take a fixed grid with the overview last. The A4 default is `4x3` on these models, smaller for short contexts. Other page shapes stretch to fit. Use `--picture-grid 1x1` for one view. Send the picture first, then a question or, for Docling, `Convert this page to docling.` Video is left out.
+- **InternVL** (`internvl_chat` or `internvl`) with LayerNorm and v2 shuffle stretches pictures to one fixed grid of up to 12 tiles. The A4 default `--picture-grid 3x2` costs 1,792 cells including the final overview, with a smaller grid for short contexts. Use `1x1` for 256 cells without an overview. For an overview resized directly from the original, use `--picture-mode prepared` and send `fast.internvl_eye.prepare_picture(Image.open(FILE), (3, 2))`, saved as PNG (it needs Pillow), with the grid that you chose.
+- **Granite Docling v2 2B and 500M** take one fixed grid per file. The default `3x2` matches the processor's choice for a 1,240 by 1,754 pixel upright A4 page. Three rows of two 512-pixel squares followed by an overview cost 1,792 cells per page on 2B or 448 on 500M. Other page shapes stretch to fit. The encoder makes the overview from the stretched canvas instead of resizing the original page directly.
+  - Both models default to 4,032 tokens. With 18 or 19 tokens for marks and line breaks, one page leaves 2,222 or 2,221 tokens on 2B and 3,566 or 3,565 on 500M for the chat template, prompt and answer together. The command reports the exact space for your tokenizer. Use a longer `--context` for more text.
+  - Use `--picture-grid 1x1` for a single square without an overview. Allow up to 16 per side and 30 detail tiles in all on 2B or 32 on 500M. The 500M file uses the coarse route only. Send the image first, then `<doclang>` for the whole page or `<doclang> [<table>]` for tables.
+- **[GOT-OCR 2.0](https://huggingface.co/stepfun-ai/GOT-OCR-2.0-hf)** stretches one page to 1024 by 1024 pixels for 256 cells. Send the image first, then `OCR: ` or `OCR with format: ` including the trailing space. Grids are unsupported.
+- **[Unlimited-OCR-2](#unlimited-ocr-2)** takes one 1024 by 1024 page per conversation at 256 cells. Center the page before sending it. Run the file that this tool writes on a CPU: on an NVIDIA A100, LiteRT-LM 0.21.0 refused its decoder.
+- **[dots.ocr](https://huggingface.co/dots-studio/dots.ocr)** takes cells of 28 by 28 pixels, one token each, by default half of the context (2,048 cells with a context of 4,096). An upright A4 page at 200 dots per inch, as its authors advise, has 4,956: write `--context 16384 --picture-cells 4956`. Every cell looks at every other one, so such a page takes more time and memory. The number is a budget: LiteRT-LM scales each page to fit it and rounds both sides down to whole cells, so a larger page shrinks. With 4,956 cells, a page of exactly 1,652 by 2,352 pixels goes in unchanged, and the authors' program brings an A4 scan of 1,654 by 2,339 pixels to that size. Without this step, LiteRT-LM gives the scan 4,897 cells. Write the prompt as in the inline Transformers example on the model's page, not as in the vLLM set-up of its evaluation: first the page, then the text with its line breaks.
 - **DeepSeek-OCR, Unlimited-OCR and Unlimited-SVG:** one size for each file, 256, 656, 856 or 1156 cells. We have run only DeepSeek-OCR, on a CPU and on the GPU of a Mac: [how to use it](#deepseek-ocr-lay-out-the-page-first). Another GPU can refuse its encoder.
+- **[DeepSeek-OCR-2](https://huggingface.co/deepseek-ai/DeepSeek-OCR-2):** one grid for each file. The original program reads a picture of up to 768 pixels a side in one view. It cuts a larger one into two to six tiles, in the grid nearest to the shape of the page, and reads the whole page after them.
+  - The page shape ranges that `model` prints are approximate. Use `fast.ocr_eye.page_grid(WIDTH, HEIGHT)` to decide which grid fits a page. It gives rows first, then columns.
+  - The default `1x1` takes 256 cells. Each tile adds 144 cells. `--picture-cells 832` selects `2x2` and `--picture-cells 1120` selects `3x2`. Every grid except `1x1`, `2x2` and `3x2` needs `--picture-grid`. For example, use `--picture-grid 2x3` for A4 on its side.
+  - For tiles, add `--picture-mode prepared` and [lay out each page first](#deepseek-ocr-lay-out-the-page-first), with your grid in place of the number there: `prepare_page(page, (3, 2))` for upright A4. It stops at a page that belongs to another grid.
+  - For `1x1`, use the ordinary mode. Omit `--picture-mode`. Use `prepare_page(page, (1, 1))` to fit the page on a grey square. Otherwise the runtime stretches it. The original program also offers `crop_mode=False, image_size=768`. That stretches the page to 768 by 768 pixels without tiles and gives 145 rows. This file does not support that option.
+  - Ask `Free OCR.` or `<|grounding|>Convert the document to markdown.` The makers block repeated runs of 20 tokens in the example and 35 in the evaluation. The file cannot store this rule, so an answer can repeat itself.
+  - Its encoder needs buffers of up to 255 MB, which some GPUs refuse.
 
 For any other encoder, `model` says so and writes nothing. If you have finished graphs for one, `--media PARTS` puts them into the file; `fast/media.py` describes the JSON file that names them.
 
@@ -100,11 +123,25 @@ For a finished file, from this tool or from another one, this command does the s
 uv run fast.py file OLD.litertlm NEW.litertlm --form weights.outside
 ```
 
-Every stored number stays the same. Graphs for sound work too. Small matrices, and most of those stored in 16 bits, stay where they are. So do those of a part that asks a GPU for 16-bit numbers.
+Every stored number stays the same. It moves the matrices of sound graphs too. Small matrices, and most of those stored in 16 bits, stay where they are. So do those of a part that asks a GPU for 16-bit numbers.
 
 **Try the new file before you ship it.** A GPU may not take every operation of a picture or sound part. On the GPU of an Apple M4 Max, LiteRT-LM 0.21.0 reported an error for such a sound part, and crashed with the file that this command wrote (January 2, 2027).
 
 **For a CPU, add `--picture-weights inside` to `model`, and do not use `--form weights.outside`.** A file written with `--picture-weights inside` serves a GPU too, with more memory. Without it, LiteRT-LM computes less exactly on a CPU: it also rounds the numbers that it multiplies with a matrix of 8 bits to 8 bits. On the CPU of an Apple M5 Max, with 784 cells, LightOnOCR-3-0.8B then passed 159 of 295 checks on 60 real pages of olmOCR-bench, and 175 with `--picture-weights inside` (174 on the GPU, either way). One page of small print made 14 of these 16, so these pages do not show how much is lost on others. The other CPU numbers on this page come from files with the matrices in the graph, as this option leaves them. `--path cpu` leaves them there too, but it also changes the language model, and replies can get much slower: [which to try first](README.md#before-you-use-the-new-file).
+
+### Unlimited-OCR-2
+
+Run these commands from `tools/fast`. The middle command centers `page.png` on a square of RGB (127, 127, 127) without stretching it. It uses Pillow for PNG input and output.
+
+```sh
+uv run fast.py model baidu/Unlimited-OCR-2 page.litertlm --bits 8 --pictures --picture-cells 256 --picture-weights inside
+uv run --no-project --python 3.12 --with-requirements requirements.txt --with pillow python -c 'from PIL import Image; import numpy as np; from fast.ocr_eye import prepare_page; Image.fromarray(prepare_page(np.asarray(Image.open("page.png").convert("RGB")), 256)).save("prepared.png")'
+uvx litert-lm@0.21.0 run page.litertlm --backend cpu --vision-backend cpu --attachment prepared.png --prompt "Multi page parsing."
+```
+
+Start a new conversation for each page. Send the picture first, then one question. An empty question selects `Multi page parsing.` The 273 picture rows, start token and page mark use 275 slots. That leaves **237 tokens for the question and reply together** at the default context of 512. Choose a fixed `--context` from 384 to 512 in multiples of four. The runner can cut a reply short at the context limit without warning.
+
+The decoder includes the makers’ page count guard. It suppresses the end token until the reply opens its page with `<PAGE>` and forces the end token after a second mark. Export checks the router gains in every layer so that masked blocks cannot displace page blocks. Check the transcription against the page even when all file checks pass.
 
 ### DeepSeek-OCR: lay out the page first
 
@@ -116,14 +153,14 @@ uvx litert-lm@0.21.0 run deepseek.litertlm --backend cpu --vision-backend cpu --
 
 On the GPU of a Mac, write `gpu` for `cpu` both times.
 
-`layout.py` is these lines, saved in the folder `tools/fast`. They turn `page.png` into `prepared.png`, which holds the page cut into six tiles and, below them, the whole page on a grey square:
+`layout.py` is these lines, saved in the folder `tools/fast`. They turn `page.png` into `prepared.png`, which holds the page cut into six tiles and, below them, the whole page on a grey square. A photo that says how to turn it is turned first:
 
 ```python
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 from fast.ocr_eye import prepare_page
 
-page = np.array(Image.open("page.png").convert("RGB"))
+page = np.array(ImageOps.exif_transpose(Image.open("page.png")).convert("RGB"))
 Image.fromarray(prepare_page(page, 856)).save("prepared.png")
 ```
 

@@ -10,8 +10,11 @@ COMMON = ("num_experts num_local_experts num_experts_per_tok moe_intermediate_si
 STRIDED = COMMON + " decoder_sparse_step mlp_only_layers"
 ROUTER = {"expert_router": "mlp.gate.weight"}
 EVERY = {"mixtral", "olmoe"}
-KINDS = {"qwen3_moe", "qwen2_moe"} | EVERY
+VL = "qwen3_vl_moe_text"
+KINDS = {VL, "qwen3_moe", "qwen2_moe"} | EVERY
 TYPES = {  # the fields of hf_config.Type
+    VL: dict(name="Qwen3VLMoeTextModel", keys=STRIDED, config={"qk_norm": "before"}, tensors=ROUTER,
+             rope=("mrope_interleaved", "mrope_section"), ways=("default",), base=500000., tied=True),
     "qwen3_moe": dict(name="Qwen3MoeForCausalLM", keys=STRIDED, config={"qk_norm": "before"}, tensors=ROUTER, near=True, base=10000.),
     "mixtral": dict(name="MixtralForCausalLM", keys=COMMON + " router_jitter_noise", tensors=ROUTER, near=True, base=1000000.),
     "olmoe": dict(name="OlmoeForCausalLM", keys=COMMON, config={"qk_norm": "whole"},
@@ -27,6 +30,9 @@ DEFAULTS = {
                      num_key_value_heads=8, max_position_embeddings=128000, norm_eps=1e-5,
                      intermediate_size=7168, moe_intermediate_size=1792, num_experts=32, num_experts_per_tok=4,
                      num_dense_layers=2, conv_L_cache=3, conv_bias=False, use_expert_bias=True, norm_topk_prob=True),
+    VL: dict(vocab_size=151936, hidden_size=2048, num_hidden_layers=24, num_attention_heads=16,
+             num_key_value_heads=16, max_position_embeddings=128000, rms_norm_eps=1e-6,
+             intermediate_size=5632, moe_intermediate_size=1408, num_experts=60, num_experts_per_tok=4),
     "qwen3_moe": dict(vocab_size=151936, hidden_size=2048, num_hidden_layers=24, num_attention_heads=32,
                       num_key_value_heads=4, max_position_embeddings=32768, rms_norm_eps=1e-6,
                       intermediate_size=6144, moe_intermediate_size=768, num_experts=128, num_experts_per_tok=8),
@@ -52,7 +58,7 @@ def with_defaults(settings):
         if key == "intermediate_size" and kind in EVERY and "moe_intermediate_size" in c:
             value = c["moe_intermediate_size"]
         c.setdefault(key, value)
-    if kind in EVERY and c["num_key_value_heads"] is None:
+    if (kind in EVERY or kind == VL) and c["num_key_value_heads"] is None:
         c["num_key_value_heads"] = c["num_attention_heads"]
     return c
 
@@ -159,6 +165,12 @@ def ordinary(settings):
     every = c["model_type"] in EVERY
     if heads % integer(c, "num_key_value_heads"):
         refuse("num_key_value_heads", c["num_key_value_heads"], f"it must divide num_attention_heads ({heads})")
+    if c["model_type"] == VL:
+        if c.get("norm_topk_prob", True) is not True:
+            raise Refused("Use norm_topk_prob set to true for the vision decoder.")
+        c["norm_topk_prob"] = True
+        if c.get("sliding_window") is not None or c.get("use_sliding_window"):
+            raise Refused("Use full attention for the vision decoder.")
     c.update(windows(c, layers))
     key = "num_local_experts" if c.get("num_experts") is None and "num_local_experts" in c else "num_experts"
     n = integer(c, key, 1 if every else 0)

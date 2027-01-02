@@ -45,6 +45,19 @@ ANSWER_MODE = """{%- if fast_answer.role == 'assistant' -%}
 {%- endif %}"""
 
 
+def earlier_answers(template):
+    """Use the author's history branch from the first completion, including calls awaiting a result."""
+    if not (loop := output_loop(template)):
+        return None
+    left, right, _ = loop
+    body = template[left:right]
+    # Leave the scan for the last question and any explicit preservation switch intact.
+    rule = r"(\{%-?\s*(?:if\s+|set\s+keep_thinking\s*=\s*(?:preserve_thinking\s+or\s+)?))loop\.index0\s*>\s*\w+\.last_(?:query|user)_index\b"
+    changed, count = re.subn(rule, r"\1false", body)
+    if count == 1 and "<think>" in body and "</think>" in body:
+        return template[:left] + changed + template[right:]
+
+
 def replay_answers(template, *, prefill=True):
     """Let the author write the prefill on every direct reply, including its own exceptions."""
     if not (loop := output_loop(template)):

@@ -18,6 +18,10 @@ EXAMPLES = {
     "ministral3": dict(rope_parameters=dict(rope_type="yarn", rope_theta=10000., factor=2.,
                                              original_max_position_embeddings=96, llama_4_scaling_beta=0.1)),
     "qwen3": dict(use_sliding_window=True, sliding_window=64, max_window_layers=1, layer_types=[FULL, NEAR]),
+    "muse_glimmer_text": dict(hidden_activation="silu", attention_bias=False, post_norm_eps=1e-8,
+                              qk_scale_factor=3.87, output_multiplier=.19611613513818404, final_logit_softcapping=20.,
+                              sliding_window=64, layer_types=[NEAR, FULL], layer_rope_theta=[500000., 0],
+                              rope_parameters=dict(rope_type="default", rope_theta=500000.)),
     "granite": SCALE,
     "granite_docling_text": SCALE,
     "paddleocr_vl_text": dict(use_bias=False, rope_scaling=dict(rope_type="default", mrope_section=[4, 6, 6])),
@@ -93,8 +97,10 @@ def cases(folder=None):
     inputs = {kind: example(kind) for kind in hf.DECODERS}
     for kind, wrapper in hf.WHOLES.items():
         decoder = hf_decoder.DECODERS[kind][0]
-        inputs[kind] = dict(model_type=kind, text_config=example(decoder),
-                            vision_config=dict(out_hidden_size=128, depth=3, patch_size=8))
+        vision = dict(out_hidden_size=128, depth=3, patch_size=8)
+        if kind == "muse_glimmer":
+            vision = dict(model_type="muse_glimmer_vision", hidden_size=128, num_hidden_layers=3, patch_size=8)
+        inputs[kind] = dict(model_type=kind, text_config=example(decoder), vision_config=vision)
     if folder is None:
         return inputs
     for path in sorted(folder.glob("*/config.json")):

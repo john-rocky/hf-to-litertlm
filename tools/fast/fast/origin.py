@@ -175,8 +175,19 @@ def of_a_model(a, source):
         cells = a.picture_cells
         if getattr(a, "automatic_cells", False):
             from . import minicpm_eye, read_hf
-            cells = minicpm_eye.budgets(a, read_hf.read_json(source.folder, "config.json"))
-        words += ["--pictures", "--picture-cells", ",".join(map(str, cells)), "--picture-bits", a.picture_bits]
+            outer = read_hf.read_json(source.folder, "config.json")
+            from .ocr import KINDS
+            from .wholes import LLAVA
+            if getattr(a, "picture_grid", None) and outer.get("model_type") in KINDS:
+                cells = None  # The grid fixes the cell count of a page.
+            elif outer.get("model_type") in (*LLAVA, "phi3_v", "granite_docling", "got_ocr2", "idefics3", "smolvlm", "internvl", "internvl_chat"):
+                cells = None  # The checkpoint fixes the cell count per tile.
+            else:
+                cells = minicpm_eye.budgets(a, outer, source.folder)
+        words.append("--pictures")
+        if cells:
+            words += ["--picture-cells", ",".join(map(str, cells))]
+        words += ["--picture-bits", a.picture_bits]
         if grid := getattr(a, "picture_grid", None):
             words += ["--picture-grid", "x".join(map(str, grid))]
         if mode := getattr(a, "picture_mode", None):
@@ -212,8 +223,13 @@ def of_a_model(a, source):
         words += ["--type", a.type]
     if text := getattr(a, "table_text", None):
         words.append(text)
-    for name in ("text", "template"):
-        if path := getattr(a, name):
+    if getattr(a, "one_question", False):
+        words.append("--one-question")
+    for name in ("text", "template", "example"):
+        from .template_render import is_plain  # needs Jinja, which the other commands do without
+        if name == "template" and is_plain(a.template):
+            words += ["--template", "plain"]
+        elif path := getattr(a, name, None):
             words += [f"--{name}", f"FILE (sha256 {input_digest(path)})"]
     return notes(f"{source.name}@{source.revision}" if source.revision else "a folder", *words, *choices(a))
 

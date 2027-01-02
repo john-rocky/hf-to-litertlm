@@ -21,6 +21,7 @@ from .check_file import Line, TYPE
 
 LIMIT = 1e-4  # a larger difference, as a part of the largest number in v, is a fault
 NEAR = 25  # a score that is higher than the limit by so much leaves no weight for the hidden slots
+ROUNDED = .5  # room for rounding: 128 products of one sign that add up to -10,000 in 32 bits can be off by .08, and their factors are rounded, too
 METAL, OTHERS = "Metal", "WebGPU and OpenCL"
 HIDE_METAL, HIDE_OTHERS, CUT_METAL = -10000 * math.log(2), -10000.0, -9000.0
 
@@ -78,7 +79,7 @@ def retained(program):
 
 class Limits:
     """What the kernels would make of the attentions of one file. `lowest` holds {(path, part): score}, where the part is "prompt" or
-    "decode", and `faults` holds the worst fault of every kind of text: {(path, part, text): fault}."""
+    "decode", and `faults` holds the worst fault for each (path, part, text, layer, token)."""
 
     def __init__(self, reads, decode):
         """`reads(position)` gives (the kind of text, the token) there. `decode`: the program of the graph for one token."""
@@ -132,13 +133,14 @@ class Limits:
         parts = [(head, first) for head in range(heads * group) for first in range(0, q.shape[2], 256)]
         for (head, first), found in zip(parts, pool.map(rows, parts)):
             for ((path, limit, _), part), (lowest, rows_off) in zip(kernels, found):
-                self.lowest[path, part] = min(self.lowest.get((path, part), 0.0), lowest)
+                self.lowest[path, part] = min(self.lowest.get((path, part), np.inf), lowest)
                 for row, score, gap in rows_off:
                     position = question.start + (first + row if question.count > 1 else 0)
                     text, token = (reads or self.reads)(position)
-                    if gap > self.faults.get((path, part, text), {"difference": 0})["difference"]:
+                    key = path, part, text, layer, token
+                    if gap > self.faults.get(key, {"difference": 0})["difference"]:
                         fault = {"path": path, "part": part, "layer": layer, "lowest_score": score, "limit": limit, "difference": gap}
-                        self.faults[path, part, text] = fault | {"position": position, "text": text, "token": token}
+                        self.faults[key] = fault | {"position": position, "text": text, "token": token}
 
     @staticmethod
     def _judge(kernel, scores, allowed, best, v):
@@ -191,24 +193,37 @@ WHERE = {  # the kinds of text, the most common one first
 }
 
 
+def just_over(fault):
+    """Whether rounding alone can have moved a token over the limit. A score is a sum of products in 32 bits, so the same weights in another graph
+    give it another last digit. Where the old file has faults too, a token that it keeps just inside the limit can then lie just outside.
+    A weight of the softmax grows by exp(x) with a score that grows by x."""
+    if "difference" in fault:
+        return fault["difference"] <= LIMIT * math.exp(ROUNDED)
+    return fault["lowest_score"] >= fault["limit"] + (0 if fault["limit"] == CUT_METAL else NEAR) - ROUNDED
+
+
 def compare_limits(old, new, word=str, read=""):
     """The line for the Limits of both files. A fault that the old file has as well does not count against the new one. `word` gives the
     text of a token, and `read` says what the new file has read besides the text of the line logits."""
     if not new.lowest:
         return Line(True, "no operator of the new file goes to a kernel that hides slots with a number")
-    lowest, known = min(new.lowest.values()), {(path, part) for path, part, _ in old.faults}
-    news = [fault for (path, part, _), fault in new.faults.items() if (path, part) not in known]
-    both = [fault for (path, part, _), fault in new.faults.items() if (path, part) in known]
+    lowest = min(new.lowest.values())
+    known = {key[:2] for key in old.faults}
+    excused = {key for key, fault in new.faults.items() if key in old.faults or key[:2] in known and just_over(fault)}
+    news = [fault for key, fault in new.faults.items() if key not in excused]
+    both = [fault for key, fault in new.faults.items() if key in excused]
     details = {"lowest_score": lowest, "limit": LIMIT, "read": read, "faults": news, "faults_of_both_files": both}
     if both:
-        matched = {(f["path"], f["part"]) for f in both}
-        details["matching_old_faults"] = [f for (path, part, _), f in old.faults.items() if (path, part) in matched]
+        details["matching_old_faults"] = [f for key, f in old.faults.items() if key in new.faults]
     if hasattr(new, "vocabulary_bound"):
         details["vocabulary_lower_bound"] = new.vocabulary_bound
+    if scan := getattr(new, "vocabulary", None):
+        details["vocabulary"] = scan
     if not new.faults:
         limits = f"on {METAL} {HIDE_METAL:,.0f}, on {OTHERS} {HIDE_OTHERS:,.0f}"
         observed = "lowest measured" if hasattr(new, "vocabulary_bound") else "lowest"
-        text = f"no score of an attention is so low that a GPU takes it for a hidden one: the {observed} is {lowest:,.0f}, the limit {limits}"
+        score = "measured score" if scan else "score"
+        text = f"no {score} of an attention is so low that a GPU takes it for a hidden one: the {observed} is {lowest:,.0f}, the limit {limits}"
         return Line(True, text + (f"; read: {read}" if read else ""), details)
     text = min((fault["text"] for fault in news or both), key=list(WHERE).index)
     told = [fault for fault in news or both if fault["text"] == text]
@@ -217,6 +232,8 @@ def compare_limits(old, new, word=str, read=""):
     where = WHERE[text].format(word=word(first["token"]), others=others)
     limits = " and ".join(dict.fromkeys(f"on {fault['path']} below {fault['limit']:,.0f}" for fault in told))
     why = f"its best score in layer {first['layer']} is {first['lowest_score']:,.0f}, and there hidden slots get weight or true ones lose it {limits}"
+    if scan:
+        why += f". Read {read}"
     if news:
         return Line(False, f"right on a CPU, but a GPU would answer differently {where}: {why}", details)
     return Line(True, f"a GPU answers differently from a CPU {where}, but with the old file as well: {why}", details)

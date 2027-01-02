@@ -9,7 +9,7 @@ import numpy as np
 from . import blocks, chat_template, line_ends, metadata, pack, progress, spread
 from .check_expert_weights import ROW_LIMIT
 from .check_rounding import FURTHER, HALF, text_ratios
-from .check_template import tokens_of
+from .check_template import sample_options, tokens_of
 from .container import Container
 from .errors import Refused, Unusable
 from .expert_weights import Bank
@@ -277,7 +277,8 @@ class Layers:
         if template == plan.chat.template:
             return
         custom = "--template" in container.system["made_with"].split()
-        chat = plan.chat if custom else chat_template.Chat(chat_template.read(folder), plan.chat.special)
+        chat = plan.chat if custom else chat_template.Chat(chat_template.read(folder), plan.chat.special,
+                                                          one_question=plan.chat.one_question, example=plan.chat.example)
         # Rounding reads the author's template, and a named revision still has the same one. A folder or --template can have another one now.
         # Then the form stored for the runtime is the only record. Other versions of this tool store another form.
         if (custom or self.folder) and chat.template != template:
@@ -285,8 +286,8 @@ class Layers:
                 return start + chat_template.render(template, chat_template.parts(messages), **context)
 
             chat = SimpleNamespace(prompt=prompt)
-        talks = tokens_of(folder, plan.config, plan.chat.author, sample_talks(chat, self.a.text))
-        if in_pieces(talks, most_pieces(plan.config) if self.a.text else None) != pieces:
+        talks = tokens_of(folder, plan.config, plan.chat.author, sample_talks(chat, self.a.text), **sample_options(plan))
+        if in_pieces(talks, most_pieces(plan.config) if self.a.text else None, plan.config.learned_positions) != pieces:
             if self.a.template:
                 raise Refused("--template changes the tokens read for rounding in --layers-from.")
             raise Refused("The chat template stored in the file for --layers-from writes the sample conversations differently. Text rounding needs the same tokens, so leave --layers-from out.")

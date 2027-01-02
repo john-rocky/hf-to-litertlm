@@ -198,6 +198,33 @@ class Folder(test_choosing.ChoiceTest):
             self.time_forms()
         self.assertNotIn(". ", str(error.exception))
 
+    def test_clear_needs_full_sets(self):
+        from fast.form_folder import manifest
+
+        report = self.save_forms("row")
+        row = report["files"][1]
+        path = self.saved / "forms.json"
+        for side in row["sets"], row["reference_sets"]:
+            for name in ("sums", "only"):
+                side[name]["questions"] = 2000
+        path.write_text(json.dumps(report))
+        self.assertEqual(manifest(self.saved), report)
+        for side in row["sets"], row["reference_sets"]:
+            side["sums"]["questions"] = 1000
+        path.write_text(json.dumps(report))
+        with self.assertRaisesRegex(Unusable, "forms.json"):
+            manifest(self.saved)
+        for first, count in ((1, 1), (None, 1), (1, 40), (None, 41), (40, 40)):
+            with self.subTest(first=first, count=count):
+                report["first"] = first
+                row["sets"] = row["reference_sets"] = dict(long=dict(questions=count, repeated=0, ended=count, limit=0))
+                path.write_text(json.dumps(report))
+                if count == first == 40:
+                    self.assertEqual(manifest(self.saved), report)
+                else:
+                    with self.assertRaisesRegex(Unusable, "forms.json"):
+                        manifest(self.saved)
+
     def test_manifest_before_probe(self):
         self.save_forms()
         path = self.saved / "forms.json"
@@ -299,6 +326,8 @@ class Folder(test_choosing.ChoiceTest):
         with redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit):
             self.parser.parse_args(["choose", "--help"])
         help = " ".join(out.getvalue().split())
+        self.assertIn("--from-folder FOLDER NEW [--threads N] [--json REPORT] [--phone SERIAL --phone-program PATH [--adb PATH]]", help)
+        self.assertIn("--phone SERIAL --phone-program PATH", help.split("choose --from-folder FOLDER NEW")[-1].split("choose --same-weights")[0])
         self.assertIn("OLD is a finished .litertlm", help)
         self.assertNotIn("times again", help)
         for phrase in ("MODEL NEW", "MODEL FOLDER", "FOLDER NEW", "NEW.work", "FOLDER.work", "nine", "one extra", "2,048"):
