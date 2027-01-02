@@ -102,6 +102,16 @@ rmdir() { command rmdir "$@" && cut_here; }
         # Only programs of this test count as programs of the phone, not those of another run on this machine.
         command = command.replace("'/(litert_lm_advanced_main", "'^" + os.getcwd() + "/(.*/)?(litert_lm_advanced_main")
         if command.startswith("readlink "):
+            # The readlink of a phone passes over the programs of others. That of some Linux systems ends at the first one.
+            words = "readlink /proc/[0-9]*/exe 2>/dev/null |"
+            assert command.startswith(words)
+            with open("running", "w") as running:
+                for number in filter(str.isdigit, os.listdir("/proc")):
+                    try:
+                        print(os.readlink("/proc/" + number + "/exe"), file=running)
+                    except OSError:
+                        pass
+            command = command.replace(words, "cat running |")
             open("asked", "a").write(".")
             if case == "busy later" and 2 <= os.path.getsize("asked") <= 4:
                 print("busy", flush=True)

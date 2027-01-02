@@ -27,6 +27,8 @@ from .gated_delta import KEY_WIDTH
 
 QUESTIONS = "What is the capital of France?", "Name three old songs!"  # what both prompts have in common stands in every conversation
 SYSTEM = "You are a helpful assistant."
+LARGE = 16384  # a vocabulary with more entries than this is read in steps where each entry costs much
+STEPS = 512, 4096, 32768  # so many entries first, and more only if a score comes near the limit
 MORE = 4  # so many prompts of random tokens more for a model whose keys have a bias
 
 
@@ -265,6 +267,7 @@ def low_scores(comparison, alone=False, *, reply=False):
         nonlocal sweep_decode
         if getattr(file, "kv_scales", None):
             return ""
+        what = []
         programs = [comparison.programs[file][name] for name in sorted(comparison.counts[file], key=comparison.counts[file].get)]
         programs = [program for program in programs if any(program.attentions.values())]
         single = comparison.programs[file]["decode"]
@@ -272,10 +275,10 @@ def low_scores(comparison, alone=False, *, reply=False):
         if limits.decode and not reply:
             sweep_decode |= bool(prompt_kernels([single]).keys() - prompt_kernels(programs).keys())
         if limits.decode and (sweep_decode or reply and (decode is None or not programs)):
-            _all_layers(single, comparison.rows, limits, comparison.threads)
-            if not programs:
-                return f"all {comparison.rows:,} entries through every attention layer"
-        return read_short_texts(programs, vocabulary, comparison.rows, limits, comparison.threads, decode, alone=alone, reply=reply) if programs else ""
+            what.append(_all_layers(single, comparison.rows, limits, comparison.threads, vocabulary=vocabulary))
+        if programs:
+            what.append(read_short_texts(programs, vocabulary, comparison.rows, limits, comparison.threads, decode, alone=alone, reply=reply, swept=bool(what)))
+        return ", ".join(what)
 
     try:
         what = read(comparison.new, new)
@@ -283,6 +286,7 @@ def low_scores(comparison, alone=False, *, reply=False):
         return Line(False, f"the new file gives an error, {error}")
     fallback = False
     if new.faults and not alone:
+        old.whole = new.read_whole  # a fault of both files has to be found in both
         decode = comparison.programs[comparison.old]["decode"]
         lowest, faults, reads = old.lowest.copy(), old.faults.copy(), old.reads
         try:
@@ -301,7 +305,7 @@ def low_scores(comparison, alone=False, *, reply=False):
     return line._replace(sentence=f"{line.sentence}. {DECODE_READ}", details=line.details | {"prompt_fallback": True}) if fallback else line
 
 
-def read_short_texts(programs, vocabulary, rows, limits, threads, decode=None, *, alone=False, reply=False):
+def read_short_texts(programs, vocabulary, rows, limits, threads, decode=None, *, alone=False, reply=False, swept=False):
     """Lets the prompt graphs of a file read them, the shortest one that has room; `limits` gets every score. `programs` begins with the
     shortest. Returns words for what was read."""
     program = programs[-1]
@@ -331,22 +335,23 @@ def read_short_texts(programs, vocabulary, rows, limits, threads, decode=None, *
 
         limits.reads = reads
         ask([Question(fits, 0, fits.count)], text, threads, on_cache=lambda *_: None, on_attention=limits.look)
-    bound = limits.vocabulary = None
+    bound = limits.vocabulary = every = None
     if reply and decode is None:
-        _all_layers(program, rows, limits, threads)
+        every = _all_layers(program, rows, limits, threads, vocabulary=vocabulary)
     elif decode is None:
         bound = _read_vocabulary(beginning, rows, limits, threads, alone=alone, vocabulary=vocabulary)
     elif any(decode.attentions.values()):
         kernels = prompt_kernels([program])
         if reply:
-            _all_layers(decode, rows, limits, threads, kernels)
+            every = _all_layers(decode, rows, limits, threads, kernels, vocabulary=vocabulary)
         else:
             _read_vocabulary(Beginning(decode.graph, decode.signature, decode.slots), rows, limits, threads, kernels)
+    first = " in the first attention" if swept else ""
     what = [f"{len(prompts)} conversations" if prompts else "no conversation (the file has no template that these checks can read)"]
-    what += [f"{len(special):,} special tokens", f"all {rows:,} entries of the vocabulary alone"]
+    what += [f"{len(special):,} special tokens", every or f"all {rows:,} entries of the vocabulary alone{first}"]
     if scan := limits.vocabulary:
         sample = "sample, " if scan["read"] < rows and bound is None else ""
-        what[-1] = f"{scan['read']:,} of {rows:,} entries of the vocabulary alone ({sample}lowest score {scan['lowest_score']:,.2f})"
+        what[-1] = f"{scan['read']:,} of {rows:,} entries of the vocabulary alone{first} ({sample}lowest score {scan['lowest_score']:,.2f})"
         if bound is not None:
             what[-1] += f". A lower bound of {np.floor(bound):,.0f} covers the other {scan['bounded']:,} entries"
     if biased:
@@ -382,8 +387,10 @@ def _self_scores(question, op, values):
     return np.min(heads, 0).reshape(question.count, -1).min(1)
 
 
-def _all_layers(program, rows, limits, threads, prompt=None):
-    """Run isolated tokens up to and including the last attention, without the output matrix."""
+def _all_layers(program, rows, limits, threads, prompt=None, *, vocabulary=None):
+    """Run isolated tokens up to and including the last attention, without the output matrix. One entry goes through every layer, so a large
+    vocabulary begins with a few entries. They stand for all if the scores of every layer stay far from its limit. With 16-bit products every entry
+    has to pass the range check as well. Returns words for what was read."""
     from copy import copy
 
     run = copy(program)
@@ -392,21 +399,44 @@ def _all_layers(program, rows, limits, threads, prompt=None):
     run.products = program.products.copy()
     run.products[last] = []
     layers = {i: int(name.rsplit("_", 1)[1]) for name, i in run.outputs.items() if name.startswith("kv_cache_k_")}
-    scores = {op.inputs[1]: np.empty(rows, "f4") for group in run.attentions.values() for op, _ in group}
+    attentions = [(op.inputs[1], layers[op.inputs[1]], limits.kernels(run, (op, causal)) + (prompt or {}).get(layers[op.inputs[1]], []))
+                  for group in run.attentions.values() for op, causal in group]
+    scores = {cache: np.empty(rows, "f4") for cache, _, _ in attentions}
 
     def look(question, op, causal, values, pool):
         scores[op.inputs[1]][question.text.tokens] = _self_scores(question, op, values)
 
     batch = max(1, min(64, 65536 // run.slots)) if run.count == 1 else 1
-    for start in range(0, rows, batch * run.count):
-        group = [Question(run, 0, run.count, text=Packed(np.arange(i, i + run.count)[:, None] % rows, run.count))
-                 for i in range(start, min(rows, start + batch * run.count), run.count)]
-        ask(group, None, threads, on_cache=lambda *_: None, on_attention=look)
-    for group in run.attentions.values():
-        for op, causal in group:
-            layer = layers[op.inputs[1]]
-            kernels = limits.kernels(run, (op, causal)) + (prompt or {}).get(layer, [])
-            _record(limits, kernels, layer, scores[op.inputs[1]], sweep=True)
+    part = "decode" if run.signature == "decode" and not prompt else "prompt"
+    steps = () if rows <= LARGE or part in limits.whole or getattr(run.sub, "half_products", None) else STEPS
+    order = _by_length(run, rows) if steps else None
+    read = np.zeros(rows, bool)
+    for count in (*steps, rows):
+        take = _few(run, order, vocabulary, count) if count < rows else np.ones(rows, bool)
+        tokens = np.flatnonzero(take & ~read)
+        for start in range(0, len(tokens), batch * run.count):
+            group = [Question(run, 0, run.count, text=Packed(np.take(tokens, np.arange(i, i + run.count), mode="wrap")[:, None], run.count))
+                     for i in range(start, min(len(tokens), start + batch * run.count), run.count)]
+            ask(group, None, threads, on_cache=lambda *_: None, on_attention=look)
+        read |= take
+        for cache, layer, _ in attentions:
+            _finite(scores[cache][read], layer, np.flatnonzero(read))
+        if read.all() or all(_far(scores[cache][read], kernels) for cache, _, kernels in attentions):
+            break
+    for cache, layer, kernels in attentions:
+        _record(limits, kernels, layer, scores[cache][read], sweep=True)  # a sample holds no fault, or it would have grown to all entries
+    if read.all():
+        limits.read_whole.add(part)
+        return f"all {rows:,} entries through every attention layer"
+    limits.sampled = True
+    lowest = min(float(scores[cache][read].min()) for cache, _, _ in attentions)
+    return f"{read.sum():,} of {rows:,} entries through every attention layer (sample, lowest score {lowest:,.2f})"
+
+
+def _far(scores, kernels, lowest=np.inf):
+    """Whether the scores of a sample leave so much room that no other entry can be expected at a limit."""
+    lowest, tail = min(float(scores.min()), lowest), scores.mean(dtype="f8") - 10 * scores.std(dtype="f8")
+    return all(lowest - limit > abs(limit) / 2 and tail > limit + NEAR for (_, limit, _), _ in kernels)
 
 
 def own_scores(program, tokens, threads):
@@ -557,24 +587,41 @@ def _safe_bound(program, rows, kernels, threads):
     return None
 
 
-def _sample(program, rows, vocabulary):
-    """Include both ends of the range of embedding lengths. Unpack only a few rows at once."""
+def _by_length(program, rows):
+    """The entries of the vocabulary, the one with the shortest embedding first. Unpack only a few rows at once."""
     from . import tiles
 
-    file = program.graph.file
-    table = tables(file)[0]
+    table = tables(program.graph.file)[0]
     step = tiles.current.get().rows(table.columns)
     squared = np.empty(rows)
     for i in range(0, rows, step):
         x = table.floats(i, min(i + step, rows))
         squared[i:i + step] = np.einsum("ij,ij->i", x, x, dtype="f8")
-    order = np.argsort(squared, kind="stable")
+    return np.argsort(squared, kind="stable")
+
+
+def _sample(program, rows, vocabulary):
+    """Include both ends of the range of embedding lengths."""
+    order = _by_length(program, rows)
     take = np.zeros(rows, bool)
     take[:program.count] = True
     take[np.linspace(0, rows - 1, 8192, dtype=int)] = True
     take[order[:1024]] = take[order[-1024:]] = True
-    special = (vocabulary or Vocabulary(file)).special
+    special = (vocabulary or Vocabulary(program.graph.file)).special
     take[[i for i in special.values() if 0 <= i < rows]] = True
+    return take
+
+
+def _few(program, order, vocabulary, count):
+    """Up to about `count` entries: half of them marks such as the one in front of a question, a quarter with the shortest and longest embeddings,
+    and a quarter from all over the vocabulary."""
+    rows = len(order)
+    take = np.zeros(rows, bool)
+    vocabulary = vocabulary or Vocabulary(program.graph.file)
+    marks = [vocabulary.special[name] for name in first_special(vocabulary.special)]
+    take[[i for i in marks if 0 <= i < rows][:count // 2]] = True
+    take[order[:count // 8]] = take[order[-(count // 8):]] = True
+    take[np.linspace(0, rows - 1, count // 4, dtype=int)] = True
     return take
 
 
@@ -591,16 +638,13 @@ def _read_vocabulary(program, rows, limits, threads, prompt=None, *, alone=False
     shorten = alone and kernels and not getattr(program.sub, "half_products", None)
     covered = _safe_bound(program, rows, kernels, threads) if shorten and rows > program.count else None
     # Leave out the lookup and the projections of the attention itself.
-    if (shorten and covered is None and rows > 16384 and program.layer > 0
+    if (shorten and covered is None and rows > LARGE and program.layer > 0
             and any(not p.table for d in range(program.depths - 2) for p in program.products[d])):
         take = _sample(program, rows, vocabulary)
         tokens = np.flatnonzero(take)
         scores = own_scores(program, tokens, threads)
         _finite(scores, program.layer, tokens)
-        lowest = min([float(scores.min()), *limits.lowest.values()])
-        tail = scores.mean(dtype="f8") - 10 * scores.std(dtype="f8")
-        wide = all(lowest - limit > abs(limit) / 2 and tail > limit + NEAR for (_, limit, _), _ in kernels)
-        if not wide and len(scores) < rows:
+        if not _far(scores, kernels, min(limits.lowest.values(), default=np.inf)) and len(scores) < rows:
             # Restore token order for the worst entry, including ties.
             full = np.empty(rows, scores.dtype)
             full[take] = scores

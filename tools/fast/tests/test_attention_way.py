@@ -360,6 +360,110 @@ sys.exit(int(sys.argv[-1]))
         self.assertIn("hidden", result.sentence)
         self.assertTrue(any(f["token"] == 7 and f["layer"] == 1 for f in result.details["faults"]))
 
+    def test_large_vocabulary_in_steps(self):
+        """Only the graph for one token runs the last attention, and there each entry goes through every layer: a few entries stand for all,
+        unless one of them comes near the limit."""
+        import tiny_file
+        from fast import check_short
+        from fast.check_file import File
+        from fast.check_logits import Comparison
+
+        def checked(new, large=check_short.LARGE, steps=check_short.STEPS):
+            asked, ask = [], check_short.ask
+
+            def counted(questions, text, *args, **kwargs):
+                asked.extend(int(i) for q in questions if text is None and q.program.signature == "decode" for i in q.text.tokens)
+                return ask(questions, text, *args, **kwargs)
+
+            comparison = Comparison(File(new), File(new), 1)
+            with patch.object(check_short, "ask", counted), patch.multiple(check_short, LARGE=large, STEPS=steps):
+                line = check_short.low_scores(comparison, alone=True)
+            return line, asked
+
+        def later(weights, sizes):
+            for key in ("o", "down"):
+                weights["0." + key][1][:] *= .04
+            rare({"embed": weights["embed"], **{"0." + k: weights["1." + k] for k in ("q", "k", "in_norm")}}, sizes)
+
+        rare = tiny_file._far_scores
+        for name, sizes in (("far off", {}), ("near", dict(far=-12000, far_tokens=[0], far_for_all=True))):
+            raw, old, new = (self.folder / f"{name}-{n}.litertlm" for n in ("raw", "old", "new"))
+            with patch.object(tiny_file, "_far_scores", later):
+                write_tiny_file(raw, heads=8, cache=64, **sizes)
+            cli("file", raw, old, "--form", "prompt:attention.one_operator", "--form", "end.cache", "--no-test")
+            cli("file", old, new, "--form", "decode:attention.rows", "--no-test", *way.options(old)[2])
+            whole, every = checked(new)
+            few, some = checked(new, 100, (32, 64))
+            with self.subTest(name):
+                self.assertEqual((whole.passed, few.passed), (name == "far off",) * 2, few.sentence)
+                self.assertIn("all 258 entries through every attention layer", whole.details["read"])
+                faults = [{(f["layer"], f["token"], f["part"], f["path"]) for f in line.details["faults"]} for line in (whole, few)]
+                self.assertEqual(*faults)
+                self.assertEqual(len(some), len(set(some)))  # no entry twice
+                self.assertIn("all 258 entries of the vocabulary alone in the first attention", few.details["read"])
+                self.assertEqual("no measured score" in few.sentence, few.passed)
+                self.assertNotIn("measured", whole.sentence)
+                if few.passed:
+                    self.assertLess(len(some), 64)
+                    self.assertIn(f"{len(some)} of 258 entries through every attention layer (sample, lowest score ", few.details["read"])
+                else:
+                    self.assertEqual(sorted(some), list(range(258)))
+                    self.assertEqual({(layer, part) for layer, _, part, _ in faults[0]}, {(1, "decode")})
+                    self.assertEqual(whole.details["read"], few.details["read"])
+
+    def test_large_vocabulary_of_two_files(self):
+        """A fault of both files that only the sample of the new one holds: the old file is then read whole, too. Nothing is sampled with 16-bit products."""
+        from fast import check_short
+        from fast.check_file import File
+        from fast.check_limits import Limits
+        from fast.check_logits import Comparison
+
+        raw, path = self.folder / "raw.litertlm", self.folder / "one.litertlm"
+        write_tiny_file(raw, heads=8, cache=64)
+        cli("file", raw, path, "--form", "prompt:attention.one_operator", "--form", "end.cache", "--no-test")
+        cli("file", path, self.folder / "two.litertlm", "--form", "decode:attention.rows", "--no-test", *way.options(path)[2])
+        files = [File(self.folder / "two.litertlm") for _ in range(2)]
+        comparison, asked = Comparison(*files, 1), {id(f): set() for f in files}
+        few, scores = check_short._few, check_short._self_scores
+
+        def sample(program, order, vocabulary, count):
+            take = few(program, order, vocabulary, count)
+            take[49] = program.graph.file is files[1]
+            return take
+
+        def low(question, op, values):
+            found = scores(question, op, values)
+            if question.program.signature == "decode" and op is max((a for group in question.program.attentions.values() for a, _ in group), key=lambda a: a.inputs[1]):
+                tokens = question.text.tokens
+                asked[id(question.program.graph.file)].update(int(t) for t in tokens)
+                found = np.where(np.asarray(tokens) == 49, -12000, found)
+            return found
+
+        import numpy as np
+        with patch.multiple(check_short, LARGE=100, STEPS=(32, 64), _few=sample, _self_scores=low):
+            line = check_short.low_scores(comparison)
+            self.assertTrue(line.passed, line.sentence)
+            self.assertIn("with the old file as well", line.sentence)
+            self.assertEqual([len(asked[id(f)]) for f in files], [258, 258])
+
+            # A fault that stands elsewhere in the new file does not make the check read all of the old one.
+            comparison = Comparison(*files, 1)
+            for seen in asked.values():
+                seen.clear()
+            with patch.multiple(check_short, _few=few, _self_scores=scores), patch.object(check_short, "read_short_texts", side_effect=lambda *a, **k: (
+                    a[3].faults.update({("Metal", "prompt", "conversation", 0, 5): dict(path="Metal", part="prompt", layer=0, lowest_score=-9000., limit=-6931.,
+                                                                                         difference=1., text="conversation", token=5)}) or "one conversation")):
+                line = check_short.low_scores(comparison)
+            self.assertTrue(line.passed, line.sentence)
+            self.assertEqual([comparison.limits[f].sampled for f in files], [True, True])
+            decode, limits = comparison.programs[files[0]]["decode"], Limits(None, comparison.programs[files[0]]["decode"])
+            with patch.object(decode.sub, "half_products", {0}, create=True), patch.object(check_short, "ask", side_effect=lambda group, *a, **k: [
+                    found.update(int(t) for t in q.text.tokens) for q in group]), patch.object(check_short, "_record"), patch.object(check_short, "_finite"):
+                found = set()
+                check_short._all_layers(decode, 258, limits, 1)
+            self.assertEqual(found, set(range(258)))
+            self.assertFalse(limits.sampled)
+
     def test_low_score(self):
         old = self.folder / "before.litertlm"
         new = self.folder / "new.litertlm"

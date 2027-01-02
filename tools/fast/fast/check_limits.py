@@ -79,12 +79,14 @@ def retained(program):
 
 class Limits:
     """What the kernels would make of the attentions of one file. `lowest` holds {(path, part): score}, where the part is "prompt" or
-    "decode", and `faults` holds the worst fault for each (path, part, text, layer, token)."""
+    "decode", and `faults` holds the worst fault for each (path, part, text, layer, token). `sampled`: some entries of the vocabulary stood for all in
+    the later layers. `whole`: for these parts ("prompt", "decode") the other file was read whole, so this one has to be as well."""
+    sampled, whole = False, frozenset()
 
     def __init__(self, reads, decode):
         """`reads(position)` gives (the kind of text, the token) there. `decode`: the program of the graph for one token."""
         self.reads, self.lowest, self.faults = reads, {}, {}
-        self.widths = {}
+        self.widths, self.read_whole = {}, set()
         shapes = {(decode.sub.tensors[op.inputs[0]].shape[2], causal) for ops in decode.attentions.values() for op, causal in ops}
         self.decode = {kernel for rows, causal in shapes for kernel in _kernels(rows, causal)}
 
@@ -221,8 +223,8 @@ def compare_limits(old, new, word=str, read=""):
         details["vocabulary"] = scan
     if not new.faults:
         limits = f"on {METAL} {HIDE_METAL:,.0f}, on {OTHERS} {HIDE_OTHERS:,.0f}"
-        observed = "lowest measured" if hasattr(new, "vocabulary_bound") else "lowest"
-        score = "measured score" if scan else "score"
+        observed = "lowest measured" if hasattr(new, "vocabulary_bound") or new.sampled else "lowest"
+        score = "measured score" if scan or new.sampled else "score"
         text = f"no {score} of an attention is so low that a GPU takes it for a hidden one: the {observed} is {lowest:,.0f}, the limit {limits}"
         return Line(True, text + (f"; read: {read}" if read else ""), details)
     text = min((fault["text"] for fault in news or both), key=list(WHERE).index)
