@@ -9,7 +9,7 @@ uv run fast.py model lightonai/LightOnOCR-3-0.8B reader.litertlm --bits 8 --pict
 uvx litert-lm@0.21.0 run reader.litertlm --backend gpu --vision-backend gpu --attachment page.png --prompt " "
 ```
 
-LightOnOCR-3 needs no question, only the picture. With an empty prompt, `run` gives no answer, so give it a space. For other models, write your question there. Without a GPU, write `cpu` for `gpu` both times.
+LightOnOCR-3 needs no question, only the picture. With an empty prompt, `run` gives no answer, so give it a space. For other models, write your question there. Without a GPU, add `--picture-weights inside` to the first command, and write `cpu` for `gpu` both times in the second.
 
 In Python:
 
@@ -23,7 +23,7 @@ with litert_lm.Engine("reader.litertlm", backend=gpu, vision_backend=gpu, max_nu
         print("".join(part.get("text", "") for part in reply["content"]))
 ```
 
-**Try pictures of your own whose answer you know, before others get the file.** The tool does not ask the model about a picture.
+**Try pictures of your own whose answer you know, before others get the file.** The tool does not ask the model about a picture, except a drawn one when you use `--form weights.outside`.
 
 ## How well the files read
 
@@ -90,10 +90,26 @@ For any other encoder, `model` says so and writes nothing. If you have finished 
 
 In all of these files, the encoder keeps 8 bits a weight, also with `--bits 4`. `--picture-bits 16` stores it in 16.
 
+### Less GPU memory for the encoder
+
+`model` keeps the large matrices of the encoder outside its graph, as [LiteRT's guide for large models](https://github.com/google-ai-edge/LiteRT/blob/main/docs/instructions/LARGE_TFLITE_MODELS.md) describes. That saves memory on a GPU. On an Apple M5 Max, LiteRT-LM 0.21.0 needed 2.39 GB at its peak for LightOnOCR-3-0.8B with 784 cells for each page, and 4.04 GB with `--picture-weights inside`. It was as fast, and it read 8 drawn pages and 60 real ones with exactly the same text (January 2, 2027).
+
+For a finished file, from this tool or from another one, this command does the same. It needs no original model:
+
+```sh
+uv run fast.py file OLD.litertlm NEW.litertlm --form weights.outside
+```
+
+Every stored number stays the same. Graphs for sound work too. Small matrices, and most of those stored in 16 bits, stay where they are. So do those of a part that asks a GPU for 16-bit numbers.
+
+**Try the new file before you ship it.** A GPU may not take every operation of a picture or sound part. On the GPU of an Apple M4 Max, LiteRT-LM 0.21.0 reported an error for such a sound part, and crashed with the file that this command wrote (January 2, 2027).
+
+**For a CPU, add `--picture-weights inside` to `model`, and do not use `--form weights.outside`.** A file written with `--picture-weights inside` serves a GPU too, with more memory. Without it, LiteRT-LM computes less exactly on a CPU: it also rounds the numbers that it multiplies with a matrix of 8 bits to 8 bits. On the CPU of an Apple M5 Max, with 784 cells, LightOnOCR-3-0.8B then passed 159 of 295 checks on 60 real pages of olmOCR-bench, and 175 with `--picture-weights inside` (174 on the GPU, either way). One page of small print made 14 of these 16, so these pages do not show how much is lost on others. The other CPU numbers on this page come from files with the matrices in the graph, as this option leaves them. `--path cpu` leaves them there too, but it also changes the language model, and replies can get much slower: [which to try first](README.md#before-you-use-the-new-file).
+
 ### DeepSeek-OCR: lay out the page first
 
 ```sh
-uv run fast.py model deepseek-ai/DeepSeek-OCR deepseek.litertlm --bits 8 --pictures --picture-cells 856 --picture-mode prepared
+uv run fast.py model deepseek-ai/DeepSeek-OCR deepseek.litertlm --bits 8 --pictures --picture-cells 856 --picture-mode prepared --picture-weights inside
 uv run --no-project --python 3.12 --with-requirements requirements.txt --with pillow layout.py
 uvx litert-lm@0.21.0 run deepseek.litertlm --backend cpu --vision-backend cpu --attachment prepared.png --prompt "Free OCR."
 ```

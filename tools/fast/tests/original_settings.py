@@ -38,6 +38,12 @@ OWN = {  # what config.json of a type says besides BASE
     "ministral3": dict(rope_theta=None, rope_parameters=YARN | dict(rope_theta=10000.0, llama_4_scaling_beta=0.1)),
     "mistral": dict(sliding_window=None),
     "olmo3": dict(rope_theta=500000.0, layer_types=["sliding_attention", "full_attention"] * 2, sliding_window=4096, rope_scaling=YARN | dict(attention_factor=1.2)),
+    "spark2_5": dict(
+        head_dim=32, headwise_attn_output_gate=True, gate_attn_act_mode="sigmoid", hidden_act="gelu",
+        layer_types=["sliding_attention"] * 3 + ["full_attention"], sliding_window=9, rope_theta=None,
+        rope_parameters=dict(full_attention=dict(rope_theta=5000000, partial_rotary_factor=.25),
+                             sliding_attention=dict(rope_theta=10000, partial_rotary_factor=1.)),
+    ),
     "phi3": dict(partial_rotary_factor=0.5, original_max_position_embeddings=4096, rope_scaling=dict(type="longrope", short_factor=[1, 1.1, 1.2, 1.3], long_factor=[1, 2, 3, 4])),
     "relic": dict(  # config.json calls it qwen3
         model_type="qwen3", rope_theta=1e6, rope_local_base_freq=10000.0, use_sliding_window=True, sliding_window=10, max_window_layers=LAYERS, layer_types=["sliding_attention", "full_attention"] * 2,

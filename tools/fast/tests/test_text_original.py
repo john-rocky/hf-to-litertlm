@@ -195,8 +195,8 @@ class Renew(DraftCase):
                                    ("activations.fp16", "--in-place"))):
             with self.subTest(words=words):
                 path = self.work / f"a{i}.litertlm"
-                done = run("file", named, path, "--form", *words, "--no-test", "--threads", 1)
                 half = words[0] == "activations.fp16"
+                done = run("file", named, path, "--form", *words, *(() if half else ("--form", "activations.fp32")), "--no-test", "--threads", 1)
                 self.ended(done, 1 if half else 0)
                 if half:
                     path = path.with_suffix(".unchecked.litertlm")

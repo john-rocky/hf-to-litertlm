@@ -22,7 +22,7 @@ from test_original import VOCAB, WIDTH, Folder, shapes, write_original  # noqa: 
 TOKENS = [(7 * i * i + 3 * i + 5) % VOCAB for i in range(24)]  # more than the window of LFM 3 here, and than any convolution
 KNOWN = json.loads((Path(__file__).resolve().parent / "library.json").read_text())
 # dory2, relic and k2_horizon have their own code. MiniCPM5 has an independent NumPy comparison in test_minicpm5_moe. The others have numerical tests of their own.
-ELSEWHERE = {"dory2", "k2_horizon", "nanbeige", "relic", "minicpm5_moe", "lfm2_moe", "qwen3_next", "glm4_moe_lite", "deepseek_v3", "mistral4", "bailing_hybrid", *CORRECTED}
+ELSEWHERE = {"dory2", "k2_horizon", "nanbeige", "relic", "minicpm5_moe", "lfm2_moe", "qwen3_next", "glm4_moe_lite", "deepseek_v3", "mistral4", "bailing_hybrid", "spark2_5", *CORRECTED}
 
 
 def options(kind):

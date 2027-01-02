@@ -7,8 +7,9 @@ from contextlib import ExitStack
 from dataclasses import replace
 from pathlib import Path
 
-from . import (attention_scores, best_form, blocks, contract, cpu_budget, device_choice, forms, half_products, hf_config, interrupted, long_outputs, metadata, pack, passes, pictures, precision, progress, tiles,
+from . import (attention_scores, best_form, blocks, contract, cpu_budget, device_choice, forms, half_products, hf_config, interrupted, long_outputs, metadata, open_length, pack, passes, pictures, precision, progress, tiles,
                prompt_lengths, read_hf, spread)
+from .given import Open, context_for, largest_room, opened, place_holder
 from .model_command import add_model_command, check_precision
 from .check_advice import retry_options
 from .check_stopped import NotFinished
@@ -33,7 +34,7 @@ from .old_graph import Model
 from .plans import low_scores
 from .prove import Weights
 from .quantize import FINE, KEPT, check_width, weights_per_scale, GatedRouter
-from .next_steps import read_it, say_next, try_it
+from .next_steps import beside_eight, read_it, say_next, try_it
 from .prompt_lengths import LENGTHS, of_a_new_file
 from .origin import check_checkpoint, checkpoint_digest, checkpoint_state, of_a_model
 from .report import ROLES, Clock, experts_in_words, hashing, peak_memory, process_peaks, scheme
@@ -202,6 +203,15 @@ def _convert(a, report, clock, source=None):
     if a.text or a.template:
         progress.step("hashing the text and template files")
     a.origin = of_a_model(a, source)
+    # A fixed graph may hide a window that the first open length would need.
+    c = settings[2]
+    if not c.cache % 256 and largest_room(place_holder(c.cache)) > c.cache:
+        try:
+            other = hf_config.to_config(settings[0], Open(c.cache), a.passes)
+            if other.window == c.window:
+                a.origin["open_room"] = str(largest_room(other.cache))
+        except (Refused, Unusable):
+            pass
     report["input"] = source.as_dict()
     clock.stop("settings")
     progress.step("building the new graph")
@@ -266,7 +276,7 @@ def _convert(a, report, clock, source=None):
     if passed and not getattr(a, "original_side", None):  # a file that the choice of a form writes has no lasting name yet
         if rounding.made:
             print(f"on a GPU    {test_command(source.folder, a.new, None, gpu=True)}. It also looks for short replies that break off")
-        print("\n".join([*try_it(a.new), *(read_it(a.new, *kinds(source.languages)) if by_text else ())]))
+        print("\n".join([*try_it(a.new), *(beside_eight(a.model, a.new, best_form.purpose(a)) if a.bits == 4 else ()), *(read_it(a.new, *kinds(source.languages)) if by_text else ())]))
     if "warning" in report:
         a.last_word = report["warning"]
         print(a.last_word)
@@ -326,7 +336,7 @@ def write_and_test(a, plan, folder, rounding, report, clock):
             progress.step("checking the graph with the measured cache scales")
             matrices = rounding.balance.apply(matrices)
             plan.config = rounding.balance.configuration(plan.config)
-            plan.graph = write_graph(plan.config, "published" if plan.config.parts else without_precision(plan.form), plan.lengths)
+            plan.write("published" if plan.config.parts else None)
             plan.proved = plan.prove()
             report.update(plan.describe(a), kv_cache={"type": "int8", "scales": plan.config.kv_scales})
             clock.stop("cache and proof")
@@ -388,10 +398,16 @@ def write_and_test(a, plan, folder, rounding, report, clock):
         if "first_round" not in report:
             report_scales(matrices, report)
         clock.stop("scales")
-        if plan.form["decode"].get("router") == "with_gate":
+        joined = plan.form["decode"].get("router") == "with_gate"
+        m = plan.config.mixture
+        padded = m and m.padded != m.experts
+        if padded:
+            items = items or {"model_type": "tf_lite_prefill_decode"}
+            items["model_experts"] = str(m.experts)
+        if joined or padded:
             for i in plan.config.expert_layers:
                 name = f"{i}.expert_router"
-                matrices[name] = GatedRouter(matrices[name], matrices.pop(f"{i}.shared_gate"))
+                matrices[name] = GatedRouter(matrices[name], matrices.pop(f"{i}.shared_gate") if joined else None)
         if "order" in a.form:
             from .order_file import Order
             from .order_runtime import finished
@@ -407,6 +423,8 @@ def write_and_test(a, plan, folder, rounding, report, clock):
         expected = {kind: pack.with_oldest_runtime(kind, data, plan.oldest_runtime) for kind, _, data in plan.sections}
         output = report["output"] = plan.media.write(waiting_name(a.new), plan, written, items, a) if plan.media else pack.write_file(
             waiting_name(a.new), plan.graph, written, plan.sections, items=items, system=a.origin, runtime=plan.oldest_runtime, check_space=True, test_space=not a.no_test)
+        if plan.media:
+            report["media"] = plan.media.placement
         if isinstance(plan.media, pictures.Pictures):
             report.update(type="generic_model" if plan.media.document else "qwen4", pictures=plan.media.info)
         names = ROLES
@@ -443,6 +461,7 @@ class Plan(PlanReport):
         use_starts = getattr(a, "long_outputs", None) == 8 and not (config.norms_behind or config.extra_norms)
         self.passage = [] if getattr(a, "auto_output", False) and a.rounding == "plain" and not use_starts else None
         self.bits, self.scales, self.table = a.bits, a.scales, a.table
+        self.settings = settings
         self.kind = settings["model_type"]
         self.use_qk_norm = settings.get("use_qk_norm")
         self.media = Media(a.media) if a.media else None
@@ -554,7 +573,7 @@ class Plan(PlanReport):
                 if self.form["prompt"].get("kimi") == "block":
                     for n in self.lengths:
                         if n & (n - 1):
-                            limit = min(c.cache, prompt_lengths.COUNTED, prompt_lengths.MAX_ELEMENTS // c.cache)
+                            limit = min(opened(c.cache), prompt_lengths.COUNTED, prompt_lengths.MAX_ELEMENTS // opened(c.cache))
                             valid = ", ".join(str(1 << i) for i in range(limit.bit_length()))
                             raise prompt_lengths.BadLengths(f"Ling blocks cannot read {n} tokens. Choose --prompt-lengths from {valid}.")
                 forms_for(self.form, self.reasons, self.lengths)
@@ -568,10 +587,6 @@ class Plan(PlanReport):
             prepare()
             if any(parts.get("rotation") == "computed" for parts in self.form.values()):
                 raise Unusable("rotation.computed keeps the angles as an old file computes them, and here there is no old file")
-            if not self.config.activation_note and (form := precision.for_room(self.config.cache, a.path, a.runtime)):
-                self.config = replace(self.config, activation_note=precision.NOTES[form])
-                self.oldest_runtime = max(self.oldest_runtime, precision.oldest_runtime(form), key=forms.version)
-                self.notes.append(f"The file has room for {self.config.cache:,} tokens, so it asks a GPU for sums in 32 bits. In 16 bits, a model can lose what stands far back.")
             def without_path():
                 more = {"exact_lengths": True} if requested else {}
                 try:
@@ -586,7 +601,13 @@ class Plan(PlanReport):
                 self.notes.append(slower)
             if cache_int8 and self.form["decode"].get("cache") == "written":
                 raise Refused("--kv-cache int8 needs cache.operator. Omit the cache.written form.")
-            self.graph = write_graph(self.config, without_precision(self.form), self.lengths)
+            self.write()
+            if not self.config.activation_note and (form := precision.for_room(largest_room(self.config.cache), a.path, a.runtime)):
+                self.config = replace(self.config, activation_note=precision.NOTES[form])
+                self.oldest_runtime = max(self.oldest_runtime, precision.oldest_runtime(form), key=forms.version)
+                self.notes.append(f"The file has room for {largest_room(self.config.cache):,} tokens, so it asks a GPU for sums in 32 bits. In 16 bits, a model can lose what stands far back.")
+            if opened(self.config.cache) != self.config.cache:
+                self.notes.append(open_length.room(self.config.cache, self.lengths))
             if cache_int8:
                 self.prove_cache(tied)
         except forms.LedgerError as e:
@@ -617,11 +638,11 @@ class Plan(PlanReport):
         progress.step("reading the checkpoint")
         if isinstance(self.media, pictures.Pictures):
             self.media.open_weights()
-        self.original, self.author, self.reader = read_hf.read_model(folder, self.config.cache, a.passes), None, None
+        self.original, self.author, self.reader = read_hf.read_model(folder, context_for(self.config.cache), a.passes), None, None
         if self.kind == "qwen3":
             if self.config.qk_norm != self.original.config.qk_norm:
                 self.config = replace(self.config, qk_norm=self.original.config.qk_norm)
-                self.graph = write_graph(self.config, without_precision(self.form), self.lengths)
+                self.write()
             if note := hf_config.qwen_norm_note(self.use_qk_norm, self.config):
                 self.notes.append(note)
                 print(f"look at   {note}", flush=True)
@@ -641,7 +662,7 @@ class Plan(PlanReport):
             # Docling's checkpoint can supply its own head despite the tying flag.
             if self.kind == "granite_docling_text" and self.config.back != self.original.config.back:
                 self.config = replace(self.config, back=self.original.config.back)
-                self.graph = write_graph(self.config, without_precision(self.form), self.lengths)
+                self.write()
         if self.bits == 4:
             for name, w in self.original.weights.items():
                 if isinstance(w, Bank):
@@ -651,6 +672,11 @@ class Plan(PlanReport):
         if not getattr(a, "kv_cache", None):
             self.proved = self.prove()
 
+    def write(self, form=None):
+        """The graph. Where the app chooses the length of the cache, the place holder is one that fits this model."""
+        form = form or without_precision(self.form)
+        self.config, self.graph = open_length.written(self.config, lambda c: write_graph(c, form, self.lengths), settings=self.settings)
+
     def prove(self):
         # In 16 bits the numbers have to stay close only where a GPU computes in 16 bits. In a deep model with linear attention they can be off by a tenth.
         return prove_graph(self.graph, self.config, self.stand_ins(), rounded=self.config.activation_note not in precision.FULL)
@@ -658,7 +684,7 @@ class Plan(PlanReport):
         m = replace(self.config.mixture, blocks=tuple(sorted(sizes.items())))
         self.config = replace(self.config, mixture=m)
         self.original = replace(self.original, config=replace(self.original.config, mixture=m))
-        self.graph = write_graph(self.config, without_precision(self.form), self.lengths)
+        self.write()
         self.proved = self.prove()
     def stand_ins(self):
         """Random numbers in the shape of every weight: enough to show that the graph computes the decoder that config.json describes."""

@@ -196,6 +196,20 @@ def _open(file):
     return Model(container.source, file.decoder.begin, weights)
 
 
+def fixed_mask(graph, op):
+    """A fixed router mask leaves at least one real logit in every row."""
+    if op.kind != "SELECT_V2":
+        return
+    mask, visible, hidden = op.inputs
+    if (mask.type == "BOOL" and constant(graph, mask) and len(visible.shape) == 3 and not constant(graph, visible)
+            and mask.shape == (1, 1, visible.shape[-1]) and constant(graph, hidden) and not hidden.shape):
+        keep = mask.values().ravel()
+        real = int(keep.sum())
+        if (hidden.values().item() == float("-inf") and len(keep) % 4 == 0
+                and 1 <= len(keep) - real <= 3 and keep[:real].all()):
+            return keep
+
+
 def _hides_too_low(model):
     """(graph, number) where a softmax gets a number below LOWEST for a hidden slot, or None."""
     for name in model.signature_names:
@@ -203,6 +217,8 @@ def _hides_too_low(model):
         scores = {id(o.inputs[0]) for o in graph.operators if o.kind == "SOFTMAX"}
         for o in graph.operators:
             if o.kind in ("SELECT", "SELECT_V2") and id(o.outputs[0]) in scores:
+                if fixed_mask(graph, o) is not None:
+                    continue
                 for t in o.inputs[1:]:
                     if constant(graph, t) and t.values().min() < LOWEST:
                         return name, float(t.values().min())

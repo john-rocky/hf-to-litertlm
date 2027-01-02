@@ -365,7 +365,7 @@ class Branch:
                         or count.values().item() != k or k != self.moe.attributes["num_active_experts"] - self.inside):
                     raise Refused("Use experts.by_rank with a router that chooses a fixed number of experts directly from one row.")
                 used = any(values in step.inputs for step in self.operators)
-                line, known[ids] = rank_indices(g, take(scores), self.n, k, used, corrected="bias" in self.weights)
+                line, known[ids] = rank_indices(g, take(scores), self.n, k, used, corrected="bias" in self.weights, real=self.choice.real)
                 if used:
                     known[values] = g.gather(take(scores), line, axis=len(scores.shape) - 1)
                 continue
@@ -490,7 +490,7 @@ class Experts:
                         if not np.all(values == values.flat[0]):
                             raise Refused("Use one squared ReLU factor for all experts.")
                         recover(inputs[4].values(), inputs[6].values(), float(values.flat[0]))
-                if part.moe.attributes != original.moe.attributes or not same:
+                if part.moe.attributes != original.moe.attributes or part.choice.real != original.choice.real or not same:
                     raise Refused(f"The options or factors of moe in layer {i} of {name} differ from decode.")
                 if part.with_gate != original.with_gate or part.inside != original.inside or bool(part.shared_gate) != bool(original.shared_gate):
                     raise Refused(f"Use the same dense pieces and gate as decode in layer {i} of {name}.")

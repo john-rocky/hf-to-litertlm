@@ -21,6 +21,7 @@ import numpy as np
 
 from .check_file import Line
 from .check_stopped import NotFinished, not_finished
+from .given import opened
 
 QUESTIONS, WORDS, JUDGED = 150, 64, 40
 ROOM = 2048  # tokens of prompt and answer; some templates write a long text by themselves
@@ -133,7 +134,7 @@ def main(path):
     stops = [i for token in content.stop_tokens for i in token.token_ids.ids]
     greedy, found, again, asked = lm.SamplerConfig(top_k=1, top_p=1.0, temperature=0.0, seed=1), [], [], 0
     with tempfile.TemporaryDirectory(prefix="fast-test-") as cache, lm.Engine(
-        path, backend=lm.Backend.GPU(), max_num_tokens=min(file.decoder.slots(), ROOM), cache_dir=cache
+        path, backend=lm.Backend.GPU(), max_num_tokens=min(opened(file.decoder.slots()), ROOM), cache_dir=cache
     ) as engine:
         for n in range(QUESTIONS):
             try:

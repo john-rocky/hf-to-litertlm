@@ -506,7 +506,7 @@ def executor(before, after, graph, original=None):
     require(a.attention_mask_settings == b.attention_mask_settings, "ExecutorMetadata changed the attention settings")
     if original is not None and opened(original) != original:
         for state in a.state_buffers:
-            if state.maximum_sequence_length == original and state.type in (metadata.StateBuffer.TYPE_GLOBAL_KEY_CACHE, metadata.StateBuffer.TYPE_GLOBAL_VALUE_CACHE):
+            if state.maximum_sequence_length in (original, opened(original)) and state.type in (metadata.StateBuffer.TYPE_GLOBAL_KEY_CACHE, metadata.StateBuffer.TYPE_GLOBAL_VALUE_CACHE):
                 state.maximum_sequence_length = slots
     require(list(a.state_buffers) == b.state_buffers[:n], "ExecutorMetadata changed OLD's state buffers or their order")
     caches = graph.cache_layout

@@ -7,6 +7,7 @@ from . import half_products, progress, spread, tiles
 from .check_agreement import FIRST, PLACES, SPARE, next_scores
 from .check_text import TEXT, Vocabulary
 from .errors import Unusable
+from .given import opened
 from .pack import scale_layout
 from .quantize import LEAST_BLOCK_SCALE, RUN, Rounded, finite_rows, unpacked_codes
 from .reading import numbers_of
@@ -153,9 +154,9 @@ class Trial:
             if len(passage) < 2:
                 passage = np.random.default_rng(0).integers(0, getattr(c, "output", c.vocab), TOKENS).tolist()
                 self.sample = "random"
-            places = min(2 * PLACES + FIRST, c.cache - SPARE)
+            places = min(2 * PLACES + FIRST, opened(c.cache) - SPARE)
             length = max(TOKENS, places + len(vocab.beginning) if not a.no_test else 0)
-            self.tokens = (vocab.beginning + passage)[:min(length, c.cache)]
+            self.tokens = (vocab.beginning + passage)[:min(length, opened(c.cache))]
             self.length = len(self.tokens)
             form = plan.form["decode"]
             if not a.no_test and half_products.requested(form):

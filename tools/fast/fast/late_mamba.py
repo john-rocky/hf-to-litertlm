@@ -26,7 +26,7 @@ def update(call, parts, take, fade, previous):
     up, down = call.scales
     u, k, q = parts
     q, k = (heads(g, x, c.state_size) for x in (q, k))
-    v = g.multiply(heads(g, u, c.mamba_width), up)
+    v = g.multiply(heads(g, u, c.mamba_state[-1]), up)
     take, fade = (g.transpose(x, [0, 2, 1]) for x in (g.multiply(take, down), fade))
     y, new = recurrence(g, [q, k, v, take, fade], previous)
     return g.reshape(g.transpose(y, [0, 2, 1, 3]), g.shapes[u]), new
@@ -46,7 +46,7 @@ def layer(call, index, x, last):
     rows, times = call.delayed(channels), call.delayed(time)
     mixed, history = convolve(g, rows, call.port(conv, [1, 3, c.channels]), name, call.end)
     call.result(conv, history)
-    previous = call.port(state, [1, h, s, d])
+    previous = call.port(state, [1, *c.mamba_state])
     widths = [h * d, c.groups * s, c.groups * s]
     rate = g.weight(name + "rate", [h])
     step = g.multiply(time_step(g, c, name, times), call.taken)

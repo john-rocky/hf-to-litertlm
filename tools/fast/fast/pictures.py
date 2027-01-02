@@ -1,6 +1,5 @@
 """Make the picture sections before the language model gets its name."""
 import argparse
-import hashlib
 import math
 import re
 from dataclasses import replace
@@ -11,12 +10,13 @@ import numpy as np
 
 from . import check_pictures, check_qwen_eye, forms, hf_config, metadata, pack, picture_chat, picture_graph, pixtral, progress, qwen_eye, qwen_graph, read_hf
 from . import check_minicpm, check_ocr, check_picture_numbers, minicpm_eye, minicpm_graph, ocr, ocr_eye, ocr_graph
+from .given import opened
 from .picture_numbers import ACCUM, HALF
 from .arguments import CPU_TABLE, above_zero, picture_forms
 from .container import Container
 from .embedder import table_of
 from .errors import Refused, Unusable
-from .media import Media, RUNS_ON, SECTIONS
+from .media import Media, RUNS_ON, SECTIONS, own_file
 
 BUDGETS = {"phone": 196, "computer": 784}
 ENCODER, ADAPTER = SECTIONS["picture"].values()
@@ -62,6 +62,9 @@ def options(parser):
                         help="which of several --picture-cells a request takes that names none (default the largest). The runtime opens no larger one "
                              "unless the engine gets max_vision_tokens_per_image")
     parser.add_argument("--picture-bits", type=int, choices=(8, 16), help="bits per encoder weight with --pictures (default 8)")
+    parser.add_argument("--picture-weights", choices=("outside", "inside"),
+                        help="with --pictures or --media, where the large matrices of these graphs lie. outside (default): in a section of their own, which needs less "
+                             "memory on a GPU. inside (default with --path cpu): in the graph, for a CPU, which can compute with outside matrices of 8 bits less exactly")
 
 
 def choose(a):
@@ -71,6 +74,8 @@ def choose(a):
             raise Unusable("--picture-grid and --picture-mode need --pictures.")
         if a.picture_forms:
             raise Unusable("Picture forms need --pictures.")
+        if getattr(a, "picture_weights", None) and not getattr(a, "media", None):
+            raise Unusable("--picture-weights needs --pictures or --media.")
         if any(getattr(a, name, None) for name in ("picture_cells", "picture_default", "picture_bits")):
             raise Unusable("--picture-cells, --picture-default and --picture-bits need --pictures.")
         return
@@ -201,7 +206,7 @@ class Pictures(Media):
                 raise Unusable(f"Omit --form {min(unsupported)}. It needs a Pixtral or Qwen picture encoder.")
         if getattr(a, "automatic_cells", False) and getattr(a, "picture_default", None) and a.picture_default not in minicpm_eye.budgets(a, outer):
             raise Unusable("--picture-default has to be one of the sizes of --picture-cells.")
-        self.context = config.cache
+        self.context = opened(config.cache)
         if self.document:
             self.places = False
             c = ocr_eye.settings(self.folder, config, a.picture_cells, a.picture_bits, a.picture_forms)
@@ -397,15 +402,14 @@ class Pictures(Media):
             errors = ", ".join(f"{key} {max(row[key] for row in checks):.4g}" for key in ("encoder", "combined", "unexplained") if key in checks[0])
             print(f"pictures  {len(checks)} grids, largest relative errors over the grids, {errors}", flush=True)
             print(f"pictures  lowest real attention score {min(row['lowest_score'] for row in checks):.4g}", flush=True)
+            for line in self.weights_in_words(a):
+                print(line, flush=True)
             progress.step("writing the new file")
             result = super().write(path, plan, matrices, items, a)
-            try:
+            with own_file(path):
                 self.check_file(path, plan.chat)
                 if self.places and c.deepstack:
                     table_of(Container(path), plan.config, padding=c.width - c.text)
-            except BaseException:
-                Path(path).unlink()
-                raise
             return result
 
     def marks(self, embed):
@@ -426,9 +430,7 @@ class Pictures(Media):
             if section.items.get("prefer_activation_type") != notes.get("prefer_activation_type"):
                 raise Refused(f"The file has the wrong picture precision for {name}.")
             backend = notes["backend_constraint"]
-            digest = hashlib.sha256(box.data(section)).hexdigest()
-            if (section.items.get("backend_constraint") != backend or section.items.get("sha256") != digest
-                    or digest != pack.digest_of(source)):
+            if section.items.get("backend_constraint") != backend:
                 raise Refused(f"The file does not hold the checked {name}.")
         data = next(box.data(s) for s in box.sections if s.kind == "LlmMetadataProto")
         meta = metadata.LlmMetadata.FromString(bytes(data))

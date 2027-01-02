@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-from . import contract, hybrid_reference as reference, precision, simulate
+from . import contract, given, hybrid_reference as reference, precision, simulate
 from .check_file import Line
 from .check_limits import HIDE_METAL, NEAR
 from .prove import difference
@@ -114,7 +114,7 @@ def trials(model, c, w, keys, programs=None, threads=1):
         if name == "decode":
             continue
         t = model.signature(name).inputs["input_pos"].shape[0]
-        ids = probes(c, keys, min(c.cache, 2 * t + 5))
+        ids = probes(c, keys, min(given.opened(c.cache), 2 * t + 5))
         begin, cache = 0, {}
         for length in (t, 1, max(t - 3, 1), 1, 1):
             end = begin + length

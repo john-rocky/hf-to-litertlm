@@ -56,6 +56,8 @@ def rope_settings(c):
         if c.get(key) is not None and not isinstance(c[key], dict):
             raise Refused(f"Give an object or null for {key}.")
     old, new = c.get("rope_scaling"), c.get("rope_parameters")
+    if c.get("model_type") == "qwen3":
+        old, new = (qwen_yarn(group) for group in (old, new))
     if old is not None and new is not None:
         keys = sorted(differences(one_spelling(old, interpret=False), one_spelling(new, interpret=False)))
         if keys:
@@ -68,6 +70,22 @@ def rope_settings(c):
             raise Refused("Ministral 3 needs explicit rotation settings. Use a config.json with rope_parameters or rope_scaling.")
         return one_spelling({k: v for k, v in (old or new).items() if k != "max_position_embeddings"})
     return one_spelling(old or new or {})
+
+
+def qwen_beta(c):
+    if c["model_type"] == "qwen3":
+        group = {**(c.get("rope_scaling") or {}), **(c.get("rope_parameters") or {})}  # both together, because either can hold the rest
+        if (group.get("rope_type") or group.get("type")) == "yarn" and group.get("llama_4_scaling_beta"):
+            return group
+
+
+def qwen_yarn(group):
+    """Only attention_factor sets the gain. Leave its default calculation alone."""
+    if group and (group.get("rope_type") or group.get("type")) == "yarn":
+        if group.get("attn_factor") is not None:
+            check_number("attn_factor", group["attn_factor"])
+        return {k: v for k, v in group.items() if k not in ("attn_factor", "llama_4_scaling_beta")}
+    return group
 
 
 # The graph stores frequencies and gains in float32.

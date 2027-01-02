@@ -145,7 +145,7 @@ def sample(a, folder, file, c, options):
     front, *found = tokens_of(folder, c, chat.template, [opening, *(text for part in parts for text in part)])
     found = iter(found)
     talks, asked, requests, begun = ([next(found) for _ in part] for part in parts)
-    length = min(options.length, c.cache)
+    length = min(options.length, opened(c.cache))
     batch = pieces(talks, length, options.count - round(options.count * options.own), start)
     own = round(options.count * options.own)
     asked, requests, begun = ([[*start, *tokens] for tokens in part] for part in (asked, requests, begun))

@@ -29,6 +29,11 @@ def edited_pair(old, new, head=False, *, checked_embedder=False, original=None):
         if is_plain(old):  # then the new file may have been written anew
             return None
         proof = Line(False, str(why), {})
+    if proof.passed and plan.header:  # the proof says where the casts are, and not whether these products may run in 16 bits
+        from .check_file import File
+        from .check_half import fault
+
+        proof = fault(File(new)) or proof
     return (lambda gpu, threads, *, no_gpu=False: _lines(plan, proof, old if original is None else original, new, gpu, threads, no_gpu)), plan.needs_gpu
 
 
@@ -46,13 +51,13 @@ def _lines(plan, proof, old, new, gpu, threads, no_gpu):
 
     yield "numbers", proof._replace(details={"edits": plan.edits})
     yield "opens", check_opens(old, new, gpu, no_gpu)
-    if plan.section.items.get("products") == "fp16":  # a CPU has no kernels for these products
+    if plan.header or plan.section.items.get("products") == "fp16":  # a CPU has no kernels for these products
         yield "answers", Line(None, "only a GPU may run this file", {"backend": "cpu"})
         if gpu:
             from .check_answers import compare_answers
-            from .check_file import File
+            from .inplace import slots_of
 
-            yield "gpu", compare_answers(old, new, File(new).decoder.slots(), "gpu", threads)
+            yield "gpu", compare_answers(old, new, slots_of(plan.skim) or 1024, "gpu", threads)
         return
     try:
         result = plan.run(new, threads)

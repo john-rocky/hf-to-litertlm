@@ -4,6 +4,7 @@ A step that can take long is announced when it begins. Every step that is still 
 far it is and how long it has taken, and then one more every minute. All this goes to the second output of the command: what a program reads
 stays as it is.
 """
+import os
 import sys
 import threading
 import time
@@ -38,6 +39,8 @@ _step, _told = Step(""), False
 def say(text):
     """A line for the person in front of the screen. Used as a library, this package says nothing."""
     if _told:
+        if key := os.environ.get("FAST_CHOICE_STEP"):
+            text = f"{key}  {text}"
         print(text, file=sys.stderr, flush=True)
 
 

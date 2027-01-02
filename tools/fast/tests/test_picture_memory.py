@@ -114,7 +114,7 @@ class Memory(Folder):
     def test_combined(self):
         with patch.dict(pix.MAP_LIMITS, {pix.TILES: 4*48*11}):
             path, report = self.write("all", CPU_TABLE, pix.TILES, ACCUM, JOIN, MASK, MANY)
-        notes = {s.model_type: s.items for s in Container(path).sections}
+        notes = {s.model_type: s.items for s in Container(path).sections if s.kind == "TFLiteModel"}
         self.assertEqual(notes[ENCODER]["prefer_activation_type"], "fp16_fp32_accum")
         self.assertEqual(notes[ADAPTER]["backend_constraint"], "cpu")
         self.assertNotIn("prefer_activation_type", notes[ADAPTER])

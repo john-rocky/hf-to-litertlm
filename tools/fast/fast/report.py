@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 from . import tiles
 from . import __version__, embedder, forms, precision, prompt_lengths
+from .given import opened
 from .pack import RUN, as_packed, notes_about_model, oldest_runtime, scale_layout
 from .prove import LIMIT as COPY_LIMIT
 from .read_lm import loses_length
@@ -132,6 +133,7 @@ def describe(plan):
         "bits": {n: m[n].bits for n in names if n in m},
         "heads_per_key_head": c.heads // c.kv_heads,
         "config": c.as_dict(),
+        "room": opened(c.cache),
         "prompt_lengths": plan.old.lengths,
         "new_prompt_lengths": plan.lengths,
         "weights": {n: scheme(m[n]) for n in with_others(names, m)},
@@ -199,7 +201,7 @@ def describe(plan):
                 if width in (32, 64) and width == p.weights["down_codes"].shape[-1]:
                     sizes[i] = width
         block = 0 if finer else min(sizes.values())
-        r["experts"] = {"experts": a["num_experts"] - part.inside, "chosen": a["num_active_experts"] - part.inside, "bits": 4 if table.type == "INT4" else 8,
+        r["experts"] = {"experts": part.choice.real, "chosen": a["num_active_experts"] - part.inside, "bits": 4 if table.type == "INT4" else 8,
                         "block": block, "scale_bits": 16 if scales.type == "FLOAT16" else 32}
         if c.blocks:
             r["experts"]["shared_width"] = c.shared_width
@@ -319,7 +321,7 @@ def in_words(r, why=False):
     heads = f"{counts} query heads on {c['kv_heads']} key heads of {c['head_dim']} numbers"
     if c.get("blocks") and "*" not in c["blocks"]:
         heads = "no attention"
-    yield f"what      a decoder of {c['layers']} layers, {c['hidden']} wide, {heads}, {c['vocab']} tokens, a cache of {c['cache']}"
+    yield f"what      a decoder of {c['layers']} layers, {c['hidden']} wide, {heads}, {c['vocab']} tokens, a cache of {r['room']}"
     if c.get("kv_scales"):
         yield "cache     8-bit keys and values"
     yield from (f"part      {text}" for text in parts_in_words(c))
@@ -354,7 +356,7 @@ def in_words(r, why=False):
     if r["changed"]:
         yield f"runtime   LiteRT-LM {r['meant_for']['oldest_runtime']} or later opens the new file"
     if not r["keeps_its_length"]:
-        yield f"length    the new file can not be made longer than {c['cache']} with --allow_context_length_expansion; the old one can"
+        yield f"length    the new file can not be made longer than {r['room']} with --allow_context_length_expansion; the old one can"
     if end := r["old_table_ends"]:
         which, then = ("the old file", "; the new one is right up to its whole cache") if r["changed"] else ("this file", "")
         yield f"length    {which} is wrong behind position {end:,} when it is asked for more{then}"

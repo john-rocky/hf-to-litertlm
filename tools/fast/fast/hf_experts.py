@@ -177,8 +177,6 @@ def ordinary(settings):
     k = integer(c, "num_experts_per_tok")
     if k > n:
         refuse("num_experts_per_tok", k, f"there are only {n} experts")
-    if n % 4:
-        refuse(key, n, "the graph needs groups of four experts")
     if every:
         width = integer(c, "intermediate_size")
         if c.get("moe_intermediate_size") is not None and integer(c, "moe_intermediate_size") != width:

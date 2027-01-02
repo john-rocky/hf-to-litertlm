@@ -522,5 +522,46 @@ class Models(Folder):
         self.assertTrue(line.passed, line)
 
 
+class StoredWords(unittest.TestCase):
+    def test_template_marks(self):
+        from fast import chat_template, metadata
+
+        for role in ("user", "model", "system"):
+            for side in ("prefix", "suffix"):
+                for mark in ("{{", "{%", "{#"):
+                    meta = metadata.LlmMetadata()
+                    meta.prompt_templates.user.prefix = "U>"
+                    setattr(getattr(meta.prompt_templates, role), side, "before " + mark)
+                    self.assertEqual(chat_template.stored(meta), "")
+                    meta.jinja_prompt_template = "its own"
+                    self.assertEqual(chat_template.stored(meta), "its own")
+
+    def test_user_suffix(self):
+        from fast import chat_template, metadata
+
+        meta = metadata.LlmMetadata()
+        meta.prompt_templates.user.suffix = "!"
+        meta.prompt_templates.model.prefix = "A>"
+        talk = [dict(role="user", content="q")]
+        self.assertEqual(chat_template.render(chat_template.stored(meta), talk, add_generation_prompt=True), "q!A>")
+
+    def test_a_chat_without_a_template(self):
+        """The words in front of and behind a message give the same text as the runtime, with quotes, braces and line breaks in them."""
+        from fast import chat_template, metadata, small_table
+
+        meta = metadata.LlmMetadata()
+        for role, prefix, suffix in (("user", '<"user{">\n', "</u>\n"), ("model", "<m>\n", "</m>\n"), ("system", "<s>é", "")):
+            getattr(meta.prompt_templates, role).prefix, getattr(meta.prompt_templates, role).suffix = prefix, suffix
+        talk = [{"role": "system", "content": "Be short."}, {"role": "user", "content": "A {b}?"}, {"role": "assistant", "content": "C."}]
+        want = '<s>éBe short.<"user{">\nA {b}?</u>\n<m>\nC.</m>\n'
+        for shape in (list, chat_template.parts):
+            self.assertEqual(chat_template.render(chat_template.stored(meta), shape(talk)), want)
+            self.assertEqual(chat_template.render(chat_template.stored(meta), shape(talk), add_generation_prompt=True), want + "<m>\n")
+        self.assertTrue(all(text.startswith('<"user{">') or text.startswith("<s>") for text in small_table.conversations(meta, 1)))
+        meta.jinja_prompt_template = "its own"
+        self.assertEqual(chat_template.stored(meta), "its own")
+        self.assertFalse(chat_template.stored(metadata.LlmMetadata()))
+
+
 if __name__ == "__main__":
     unittest.main()

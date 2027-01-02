@@ -2,6 +2,7 @@ from argparse import ArgumentParser
 from contextlib import redirect_stdout
 from dataclasses import replace
 from io import StringIO
+from types import SimpleNamespace
 import json
 import tempfile
 
@@ -131,6 +132,16 @@ class Draft(Folder):
         self.assertLess(result["proof"]["largest_difference"], 1e-5)
         self.assertIn("277 language weights", told.getvalue())
         return old, new, c, result
+
+    def test_open_expert_context(self):
+        checkpoint(self.folder, separated=True)
+        with self.assertRaisesRegex(Refused, "--context open cannot be used with this model"):  # one score more than the cache
+            run_model(self.folder, self.folder / "open.litertlm", "--bits", 8, "--threads", 2, "--context", "open:256", "--prompt-lengths", 8)
+        self.assertEqual(list(self.folder.glob("*.litertlm")), [])
+        open_to_the_app = SimpleNamespace(cache=257, tables=None)  # as a file of another exporter can be
+        for experts, lengths in ((True, (8, 1)), (False, (264, 1))):
+            with self.assertRaisesRegex(Refused, "context is variable .*256 tokens.*drafts need a fixed one.*without `--context open`"):
+                drafting.fixed_context(open_to_the_app, 0, lengths, experts)
 
     def test_embedding_norm(self):
         checkpoint(self.folder, separated=True)

@@ -7,6 +7,8 @@ from pathlib import Path
 from .line_ends import FORM
 
 TEXT = "text.original"
+OUTSIDE = "weights.outside"
+KEEP_FULL = "activations.fp32"  # no edit: whoever names it has decided that the file goes on asking for 32-bit numbers
 CPU_TABLE = "picture_table.cpu"
 
 
@@ -43,7 +45,18 @@ def form_name(text):
 def file_form(text):
     if text.endswith(":" + TEXT):
         raise argparse.ArgumentTypeError(f"Give --form {TEXT} without a graph name because it updates the whole file.")
-    return text if text in (FORM, TEXT) else form_name(text)
+    return text if text in (FORM, TEXT, KEEP_FULL, OUTSIDE) else form_name(text)
+
+
+def keep_full(a):
+    """Take KEEP_FULL out of the forms, because no graph changes for it."""
+    from .errors import Unusable
+
+    a.keep_full = KEEP_FULL in a.form
+    if a.keep_full:
+        a.form = [name for name in a.form if name != KEEP_FULL]
+        if other := next((name for name in a.form if name.startswith("activations.") or name in (FORM, TEXT)), None):
+            raise Unusable(f"{KEEP_FULL} keeps the numbers of the graph as they are. Give it without --form {other}.")
 
 
 def picture_forms(names):
@@ -74,7 +87,9 @@ def add_forms(parser, parse=form_name, finished=False, *, order=True):
         help_text += " Add --form order to arrange GPU operations last and show step counts. It is off by default."
     if finished:
         help_text += f" Use {FORM} alone to fix line ends without changing the graph."
+        help_text += f" Use {OUTSIDE} alone to put the matrices of picture and sound graphs into sections of their own."
         help_text += f" Use {TEXT} alone with --original MODEL to update the chat settings and tokenizer."
+        help_text += f" Use {KEEP_FULL} for a file that has to go on asking a GPU for 32-bit numbers."
     parser.add_argument("--form", type=file_form if finished else parse, action="append", default=[], metavar="NAME", help=help_text)
     parser.add_argument("--path", choices=("webgpu", "metal", "opencl", "cpu"),
                         help="make the file for one way of computing. The released runtime uses webgpu on a Mac, on Windows and on Linux, and opencl on Android. "
@@ -164,15 +179,38 @@ def add_model_options(p):
                    help="bits of the token table (default 8). With --rounding text it starts at the initial output width. A separate table keeps that width "
                         "if the sample changes the output, and defaults to 8 with --output-scales row without --spread. On tied weights --table 4 requires a 4-bit output")
     p.add_argument("--passes", type=int, help="visits to the recurrent layers of dory2 (default 2)")
-    p.add_argument("--context", type=int,
+    p.add_argument("--context", type=context_length, metavar="N",
                    help=f"room for this many tokens of prompt and answer, a multiple of 4 (default {hf_config.CONTEXT}; a little less where that is also a size of the model, "
-                        "and less if the model was made for less)")
+                        f"and less if the model was made for less). With `open` the app that opens the file chooses, up to {hf_config.CONTEXT}, "
+                        "or up to N with `open:N` where N is a positive multiple of 256")
     p.add_argument("--template", type=Path, help="a chat template to use in place of the author's")
     add_past(p)
     p.add_argument("--type", choices=metadata.TYPES, default=metadata.TYPES[0], action=NamedOption,
                    help="the model's type as the runtime calls it. With a name other than generic_model, the runtime may let a GPU round the inputs of the matrices with one "
                         "scale a row to 8 bits while it reads a prompt, to save time at the risk of worse answers: time both files on your GPU, and ask both the same "
                         "questions. It then also reads the calls of tools as it does for that family. For Qwen3, Qwen2.5 and MiniCPM5 and models made from them")
+
+
+def context_length(text):
+    """A fixed length, or a request to let the app choose."""
+    from .given import Open
+
+    if text == "open":
+        return Open()
+    try:
+        if not text.startswith("open:"):
+            return int(text)
+        most = int(text[5:])
+        if most > 0 and most % 256 == 0:
+            return Open(most)
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("Give a number, open, or open:N where N is a positive multiple of 256.")
+
+
+def add_open_context(parser):
+    parser.add_argument("--context", choices=("open",), help="let the app that opens the file choose the room for prompt and answer, up to the room of OLD, which has to be a multiple of 256. "
+                                                             "A shorter one takes less memory. On a CPU, a file with the form of --path cpu also replies faster with it")
 
 
 def choose_forms(text):
@@ -186,18 +224,52 @@ def add_choose_command(parsers):
     from .choosing import run
     from .pieces import names
 
-    p = parsers.add_parser("choose", help="choose a checked 4-bit file", description=(
-        "Write a careful 4-bit file, then take the first lighter form worth keeping that clears both comparisons. "
-        "Of a checkpoint with an encoder for pictures, the files hold the text model alone. Each build chooses its output matrix width as model does. "
-        "Where plain rounding loses answers, the careful file is rounded again by reading text, which takes longer. "
-        "If none clears, deliver the careful file. Run the same command to continue after a stop. Allow space for the download and three files."))
-    p.add_argument("model", metavar="MODEL", help="original checkpoint folder or owner/model[@REVISION]")
-    p.add_argument("new", type=Path, metavar="NEW", help="a new .litertlm file")
+    p = parsers.add_parser("choose", help="choose a checked 4-bit file", formatter_class=argparse.RawDescriptionHelpFormatter,
+                           usage="%(prog)s [-h] MODEL NEW [options]\n"
+                                 "       %(prog)s MODEL FOLDER --for-another-gpu [options]\n"
+                                 "       %(prog)s --from-folder FOLDER NEW [--threads N] [--json REPORT]\n"
+                                 "       %(prog)s --same-weights OLD NEW [--threads N] [--json REPORT]",
+                           description="""choose MODEL NEW
+  Write a careful 4-bit file and keep the first useful form that clears
+  both comparisons, or the careful file. NEW is a new .litertlm file.
+  Allow the download and three files. Repeat to resume with NEW.work.
+  Also allow space for rejected files with --keep-all.
+
+choose MODEL FOLDER --for-another-gpu
+  On a GPU, save the careful file and all forms that clear both checks
+  in a new or empty FOLDER, without timing. Allow the download and up to
+  nine files for three forms. Repeat to resume with FOLDER.work.
+  Keep --work separate and put any --json report outside FOLDER.
+
+choose --from-folder FOLDER NEW
+  Give the copied FOLDER with forms.json and a new .litertlm name for NEW.
+  This GPU checks and times the files. Of the forms that pass, keep the
+  one with the fastest median reply rate. If none passes, keep careful.
+  Allow one extra file for delivery.
+  Repeat to resume. NEW.work stays until NEW and any report are in place.
+  Only --threads and --json apply here.
+
+choose --same-weights OLD NEW
+  OLD is a finished .litertlm file. Write NEW only for faster replies
+  with the same weights. No checkpoint is needed. Allow up to three
+  temporary files beside NEW. After a stop it starts from the beginning.
+  The GPU checks short texts and longer ones past 512 and 2,048 tokens
+  where they fit. Only --threads and --json apply here.
+
+MODEL is a checkpoint folder or owner/model[@REVISION]. Both builds write
+only the text model. Each chooses its output matrix width as model does.
+If plain rounding loses answers, rounding again by text takes longer.""")
+    p.add_argument("model", metavar="MODEL, OLD or FOLDER")
+    p.add_argument("new", type=Path, metavar="NEW or FOLDER")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--same-weights", action="store_true", default=argparse.SUPPRESS, help="time the ways to write reply attention on this GPU")
+    modes.add_argument("--for-another-gpu", action="store_true", default=argparse.SUPPRESS, help="count on this GPU")
+    modes.add_argument("--from-folder", action="store_true", default=argparse.SUPPRESS, help="time on this GPU")
     p.add_argument("--kv-cache", choices=("int8",), help="store keys and values in 8 bits in every file built by choose. "
                    "The trusted file given with --from stays as it is. Needs LiteRT-LM 0.21.0 or later")
-    p.add_argument("--from", dest="old", type=Path, metavar="OLD", help="use this trusted .litertlm file as the yardstick and fallback")
-    p.add_argument("--work", type=Path, metavar="FOLDER", help="empty or matching work folder (default NEW.work)")
-    p.add_argument("--forms", type=choose_forms, metavar="LIST", help="try row,down,fit in your order. down uses row,down:32. CPU tries fit first")
+    p.add_argument("--from", "--fr", "--fro", dest="old", type=Path, metavar="OLD", help="use this trusted .litertlm file as the yardstick and fallback")
+    p.add_argument("--work", type=Path, metavar="FOLDER", help="empty or matching work folder instead of NEW.work or FOLDER.work")
+    p.add_argument("--forms", "--fo", "--for", type=choose_forms, metavar="LIST", help="try row,down,fit in your order. down uses row,down:32. CPU tries fit first")
     p.add_argument("--kinds", type=names, metavar="LIST", help="comma-separated kinds for pieces, such as en,fr,python (default as for pieces)")
     p.add_argument("--cpu", action="store_true", help="write for a CPU and use it throughout, with the same comparisons")
     add_threads(p, "writing, timing, reading and asking")

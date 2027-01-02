@@ -22,7 +22,7 @@ def known(config, lengths, decode, front=None):
     if config.tables and config.frequency_layers:
         raise ValueError("the file holds one table of the rotation, but not all layers turn alike")
     if config.tables and config.cache % 2:  # see waves_of_slots
-        raise ValueError(f"the file holds a table of the rotation with as many rows as its cache, and {config.cache} only holds the place of another length")
+        raise ValueError("the file holds a table of the rotation with a row for every slot of its cache, so its length cannot be left open to the app")
     if decode.attention == "rows" and config.kv_heads == 1:
         raise ValueError("attention: rows needs more than one key head: only a mask with a part for each of them tells a GPU that the rows are no tokens")
     places.known(config)

@@ -152,6 +152,16 @@ class Sixteen(Folder):
         self.assertEqual(bad.details["failure"]["value"], 65520.)
         self.assertIn("constant outside 16 bits", bad.sentence)
 
+    def test_open_piece_limit(self):
+        tiny_file.write_tiny_file(self.old, cache=521, asked=512, prompts=(4,), layers=1)
+        source = self.folder / "pieces.json"
+        source.write_text(json.dumps([dict(id="p", kind="test", given="a", rest="bc")]))
+        with patch.object(sixteen_read, "in_own_process", return_value=([[False, [1] * 512, [2]]], None)):
+            code, words = command("sixteen", self.old, "--pieces", source, "--reading", self.report, "--threads", 1, errors=True)
+        self.assertEqual(code, 2, words)
+        self.assertIn("at most 512 tokens", words)
+        self.assertFalse(self.report.exists())
+
     def test_reading_file_replaced(self):
         for seed, path in enumerate((self.old, self.new)):
             tiny_file.write_tiny_file(path, seed=seed, cache=32, prompts=(4,), layers=1)

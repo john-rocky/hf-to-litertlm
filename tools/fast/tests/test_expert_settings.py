@@ -79,6 +79,23 @@ class Conflicts(unittest.TestCase):
                 with self.assertRaisesRegex((Refused, Unusable), key):
                     read(settings, context)
 
+    def test_no_shared_expert(self):
+        s = sample("qwen3_moe")[0]
+        for read in READERS:
+            self.assertEqual(read(s | dict(shared_expert_intermediate_size=0), 256), read(s, 256))
+        for value in (32, -1, True, False, 0., "0"):
+            self.refused(s | dict(shared_expert_intermediate_size=value), "shared_expert_intermediate_size")
+
+    def test_query_and_key_norms_are_already_on(self):
+        s = sample("qwen3_moe")[0]
+        for read in READERS:
+            plain = read(s, 256)
+            self.assertEqual(plain.qk_norm, "before")
+            for flag in (True, False):
+                self.assertEqual(read(s | dict(use_qk_norm=flag), 256), plain)
+        self.refused(s | dict(use_qk_norm=1), "use_qk_norm")
+        self.refused(sample("mixtral")[0] | dict(use_qk_norm=True), "use_qk_norm")
+
     def test_theta_and_epsilon(self):
         s = sample("qwen3_moe")[0]
         self.refused(s | dict(rope_theta=9000, rope_parameters=dict(rope_theta=8000)), "rope_theta")

@@ -210,7 +210,7 @@ def weight_files(folder, names=None):
     listed = sorted(set(read_index(folder).values())) if INDEX in names else []
     if ONE not in names and not listed:
         raise Unusable(
-            f"{folder} holds no weights: neither {ONE} nor {INDEX}. A folder needs these files as they lie on Hugging Face: config.json, tokenizer.json, "
+            f"{folder} holds no weights: neither {ONE} nor {INDEX}. A folder needs these files as they lie on Hugging Face: config.json, tokenizer.json or tokenizer.model, "
             "tokenizer_config.json and all .safetensors files. A name from there works too, such as Qwen/Qwen3-0.6B."
         )
     if ONE in listed and len(listed) > 1 and (missing := [name for name in listed if name not in names]):
@@ -427,6 +427,8 @@ class Checkpoint:
             decoder[name] = entry
         for name, entry in fp8.paired(decoder, outer).items():
             tensor = self.plain(name)
+            if kind is DECODERS.get("nemotron_h") and tensor in nemotron.TABLES:
+                tensor = kind.tensors["embed"]
             if kind is DECODERS.get(bailing.KIND):
                 tensor = bailing.canonical(tensor)
             if kind is DECODERS.get("lfm3"):
@@ -504,7 +506,7 @@ def read_model(folder, context=None, count=None):
         return prepare(config, checkpoint, Path(folder))
     if c["model_type"] in hf_corrected.TYPES:
         hf_corrected.check_queries(config, checkpoint.tensors)
-    config, warnings = qwen_norms(c, config, checkpoint.tensors)
+    config, warnings = qwen_norms(c, config, checkpoint.tensors, whole)
     sizes, tied, found = shapes(config), c.get("tie_word_embeddings", kind.tied), {}
     # Docling keeps a separate head despite the tying flag.
     if c["model_type"] == "granite_docling_text" and ENDS["head"] in checkpoint.tensors:
@@ -580,7 +582,7 @@ def read_head(source, shape):
     if kind and "embed" in kind.tensors:
         tables.add(kind.tensors["embed"])
     if kind is DECODERS.get("nemotron_h"):
-        tables.add("model.embeddings.weight")
+        tables.update(nemotron.TABLES)
     tied = next(iter(ties), kind.tied if kind else not set(heads).intersection(names))
     if kind is DECODERS.get("granite_docling_text"):
         tables.add("model.text_model.embed_tokens.weight")

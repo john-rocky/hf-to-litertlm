@@ -11,11 +11,12 @@ class Columns:
     def __init__(self, file, rows, stride, columns, dtype):
         self.shape = rows * stride, columns
         self.dtype = np.dtype(dtype)
-        self.stride, self.file, self.start = stride, file, file.tell()
+        self.stride, self.file, self.start = stride, file, file.tell() if file else 0
         self.pending = set(range(stride))
         size = self.shape[0] * columns * self.dtype.itemsize
-        self.data = np.empty(self.shape, dtype) if size <= tiles.current.get().bytes else None
-        file.seek(self.start + size)
+        self.data = np.empty(self.shape, dtype) if not file or size <= tiles.current.get().bytes else None
+        if file:
+            file.seek(self.start + size)
 
     def put(self, expert, values):
         if expert not in self.pending or values.shape != (self.shape[0] // self.stride, self.shape[1]):
@@ -35,6 +36,8 @@ class Columns:
     def finish(self):
         if self.pending:
             raise Unusable(f"The table has no rows for expert {min(self.pending)}.")
+        if self.file is None:
+            return self.data
         if self.data is not None:
             self.file.seek(self.start)
             self.data.tofile(self.file)

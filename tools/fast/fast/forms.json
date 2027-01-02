@@ -84,12 +84,13 @@
       "does": "Solve the channel-wise recurrence for a prompt in blocks.", "why": "One matrix product reads the state in front of a block for every token of the block.",
       "evidence": [], "pitfalls": ["Apply the triangular mask before exponentiation."], "proofs": ["weights", "kernels", "logits", "control"]},
     {"id": "products.fp16", "where": "both", "status": "switch",
-      "does": "Run the large layer matrices and routed experts in 16 bits. Keep the router, states and output head in 32 bits.",
-      "applies": {"paths": ["webgpu", "metal", "opencl"]}, "why": "Decoders with experts or a Nemotron-H schedule can use faster GPU products while keeping the requested 32-bit activations.",
+      "does": "Run the large layer matrices and routed experts in 16 bits. Keep the router, states and output head in 32 bits. In a file whose graph stays as it is, a CAST goes in front of each large product and one behind it, and routed experts stay in 32 bits.",
+      "applies": {"paths": ["webgpu", "metal", "opencl"]}, "why": "A decoder that asks for 32-bit activations can use faster GPU products while everything else keeps them.",
       "evidence": [
         {"changes": ["products.fp16"], "timed": "prompt", "model": "Nemotron-Labs-Cascade-3-30B-A3B", "bits": 4, "device": "Mac M5 Max", "path": "webgpu", "runtime": "0.21.0", "before": 1361, "after": 1853, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "a file of the command model (--bits 4, plain rounding) against the same file after file OLD NEW --form products.fp16, so that nothing but this form differs; 1,024 prompt tokens; behind 64 prompt tokens 649 to 772; two launches each, at most 0.3 % apart, three runs a launch", "date": "2026-12-29"},
         {"changes": ["products.fp16"], "timed": "decode", "model": "Nemotron-Labs-Cascade-3-30B-A3B", "bits": 4, "device": "Mac M5 Max", "path": "webgpu", "runtime": "0.21.0", "before": 115.2, "after": 119.8, "unit": "tok/s", "mark": "measured", "recounted": true, "source_kind": "own_timing", "source": "the same two files and launches; 128 reply tokens behind 1,024 prompt tokens; behind 64 prompt tokens 117.0 to 121.7", "date": "2026-12-29"}
-      ], "pitfalls": ["Only a GPU runs this file. The range check covers the sampled tokens alone. Check the answers on the target GPU."],
+      ], "pitfalls": ["Only a GPU runs this file. The range check covers the sampled tokens alone. Check the answers on the target GPU.",
+        "Where a finished file is edited in place, two of its numbers decide which products run in 16 bits, not the name of the model: 2.5 times the largest value around a product has to stay under 65,504, and no row of its matrix may have a scale below 2^-14. The first words of a text can decide the largest value: in a GGUF file of Falcon-H1R-7B it was 34,435 for \"Question: Tom has 48 apples.\" and 7,574 for a text that began with \"Tom has 48 apples.\" So many beginnings are read, and where one matrix is over the line all matrices of its shape stay in 32 bits."],
       "proofs": ["weights", "kernels", "logits", "control", "limits", "range", "answers"]},
     {"id": "mamba.step", "where": "both",
       "does": "Write a four-tap convolution and a gated update of the recurrent state for each Mamba-2 layer.",

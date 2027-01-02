@@ -5,6 +5,7 @@ normalized. Completed histories may be rewritten to keep the next prompt compati
 """
 import json
 import re
+from copy import copy
 from datetime import datetime
 from itertools import product
 
@@ -13,12 +14,12 @@ import jinja2.meta
 from . import inkling_chat, reply_channels
 from .errors import Refused
 from .reply_channels import SWITCHES, marks_of_thought
-from .template_render import TemplateError, compiled, in_words_of_the_runtime, none_is_no_list, parts, render, with_first_space, without_marks
+from .template_render import TemplateError, compiled, group_suffix_filter, in_words_of_the_runtime, none_is_no_list, parts, render, with_first_space, without_marks
 from .template_wrappers import (
-    ANSWER_AT_ONCE, ANSWERED, BEHIND_ANSWER, BEHIND_CALL, BEHIND_MARK, CALL_NAME, CUT_START, FORGET, FRONT, LAST_ANSWER, NEXT, NOTHING, NO_START, NO_THOUGHTS, OPEN_END, PARTS,
+    ANSWER_AT_ONCE, ANSWERED, BEHIND_ANSWER, BEHIND_CALL, BEHIND_MARK, CALL_NAME, CUT_START, FORGET, FRONT, LAST_ANSWER, NEXT, NOTHING, NO_START, NO_THOUGHTS, OPEN_END, PARTS, TOOL_RESULTS,
 )
 from .thought_history import loses_thought, retention
-from .thought_rewind import prefix, empty_thought, rewind_failure, without_thoughts
+from .thought_rewind import condition, prefix, empty_thought, replay_answers, rewind_failure, with_empty_thought, without_thoughts
 from .tool_calls import FIRST, NAME, RESULT, TOOL, call, find_form
 
 QUESTION, ANSWER = "What is the capital of France?", "The capital of France is Paris."
@@ -49,6 +50,20 @@ def read(folder):
     if not found:
         raise Refused("The model has no chat template, so nothing says how a question has to be written. Give one with --template FILE.")
     return found
+
+
+def stored(meta):
+    """The template in the metadata of a file. Some files have only the words in front of and behind each message: then a template that writes the same."""
+    words = meta.prompt_templates
+    pairs = ("user", words.user), ("assistant", words.model), ("system", words.system)
+    if (meta.jinja_prompt_template or not (words.user.prefix or words.user.suffix)
+            or any(re.search(r"{[{%#]", text) for _, x in pairs for text in (x.prefix, x.suffix))):
+        return meta.jinja_prompt_template
+    said = lambda text: "{{ " + json.dumps(text, ensure_ascii=False) + " }}"
+    roles = "".join("{% " + ("elif" if i else "if") + f" m.role == '{role}' %}}" + said(x.prefix) + "{{ text }}" + said(x.suffix)
+                    for i, (role, x) in enumerate(pairs))
+    return ("{% for m in messages %}{% set text = m.content if m.content is string else m.content | map(attribute='text') | join %}" + roles
+            + "{% endif %}{% endfor %}{% if add_generation_prompt %}" + said(words.model.prefix) + "{% endif %}")
 
 
 def needs_parts(template, special):
@@ -82,6 +97,7 @@ class Chat:
         template = re.sub("\r\n?", "\n", template)  # as the library reads it; the runtime would write the \r
         self.author, self.special, self.start = template, special, special.get("bos_token", "")
         self.media, self.content = [], content
+        self.kept_empty = None
         self.as_parts = needs_parts(template, special)
         env = compiled(template).environment
         names = jinja2.meta.find_undeclared_variables(env.parse(without_marks(template)))
@@ -142,7 +158,7 @@ class Chat:
         if self.calls and (self.difference(self.tool_cases()) or self.stops_behind([USER], call(FIRST), RESULT) or self.stops_behind([USER, call(FIRST), RESULT], ASSISTANT, AGAIN)):
             self.calls = None
             self.template = self.for_the_runtime(front, body)
-        original_template = self.unrepaired
+        original_template, open_end = self.unrepaired, self.template
         self.at_once = self.wants_an_answer_at_once()
         self.tool_direct = self.wants_an_answer_at_once(tools=[TOOL]) if "tools" in template else self.at_once
         self.direct = [[i for i, x in enumerate(SWITCHES) if x in group] for group in (self.at_once, self.tool_direct)]
@@ -176,8 +192,39 @@ class Chat:
                 self.template, self.prompt_end, self.thought = candidate
                 self.prompt_marks = self.thought, self.text_content
                 self.thinking_off_stops = self.thinking_on_stops = self.stops = None
+        if self.template == original_template and NEXT in open_end and self.at_once and not self.left_open and self.second_question_fails():
+            self.keep_empty_thought(open_end)
         self.end_at_the_mark()
         self.forgets = loses_thought(self, self.contexts, parts, A_THOUGHT["reasoning_content"])
+
+    def keep_empty_thought(self, open_end):
+        """The next-question repair can remove an empty thought already written by the prompt."""
+        trial = copy(self)
+        trial.template = open_end
+        if trial.second_question_fails() or not (marks := trial.marks_to_keep()):
+            return
+        trial.template = with_empty_thought(group_suffix_filter(open_end), marks, condition(self.direct))
+        trial.kept_empty = marks[1]
+        if not trial.keeps_answers(self.calls):
+            return
+        body = group_suffix_filter(self.unrepaired)
+        split = parts([USER])
+        if not self.as_parts and not self.refuses(split, add_generation_prompt=True) and self.prompt(split) == self.prompt([USER]):
+            body = body.replace(FRONT, TOOL_RESULTS, 1)
+        trial.template = replay_answers(body)
+        if not trial.keeps_answers(self.calls or "tool_calls" in self.author):
+            return
+        self.template, self.kept_empty = trial.template, trial.kept_empty
+        self.stops = self.thinking_on_stops = self.thinking_off_stops = None
+
+    def keeps_answers(self, calls):
+        if not self.template or self.difference(self.cases(every=True) + self.tool_cases(every=True)):
+            return False
+        if self.second_question_fails() or self.stray_mark_fails() or self.stops_where(self.contexts):
+            return False
+        if self.stops_when_read_again() or self.direct_stop():
+            return False
+        return not calls or not (self.stops_behind([USER], call(FIRST), RESULT) or self.stops_behind([USER, call(FIRST), RESULT], ASSISTANT, AGAIN))
 
     def end_at_the_mark(self):
         """A finished talk ends at the mark of its last answer. What the author writes behind the mark stands in front of the next message."""
@@ -300,10 +347,23 @@ class Chat:
         return "".join(ours[same:])
 
     def expected(self, messages, **context):
-        """Expected prompt after applying the file default and removing its start token."""
+        """Use the author's prompt, retaining any repaired prefill at its original answer boundary."""
         if self.left_open:
             context = {"enable_thinking": False, **context}
-        text = self.prompt(messages, **context)
+        source = self
+        if self.kept_empty:
+            source = copy(self)
+            source.author = replay_answers(self.author, prefill=False) or self.author
+            context["fast_answer"] = {}
+        text = source.prompt(messages, **context)
+        if self.kept_empty:
+            for i in reversed(range(len(messages) - 1)):
+                if messages[i]["role"] != "assistant":
+                    continue
+                prompt = source.prompt(messages[:i], **(context | {"add_generation_prompt": True, "fast_answer": messages[i]}))
+                start = prompt.removesuffix(self.kept_empty)
+                if prompt.endswith(self.kept_empty) and text.startswith(start):
+                    text = prompt + text[len(start):]
         return text.removeprefix(self.start) if self.begins else text
 
     def check_part(self, what, messages, context, kind, number, counts):

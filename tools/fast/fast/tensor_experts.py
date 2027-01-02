@@ -53,8 +53,7 @@ def rounded(experts, common, block, pieces, saved, rows, together, near, tell):
     arrays = []
     for name, bank in zip(experts.names, experts.banks):
         dual = not m.gate and name.endswith("_up")
-        data, stride = rule.arrays_for(bank, name, pieces, block, m.inside, dual)
-        arrays.append(data)
+        arrays.append(rule.arrays_for(None, bank, name, pieces, block, m, dual))
     x = experts.x.to(common.device) if near else experts.x
     for first in range(0, m.experts, together):
         here = range(first, min(first + together, m.experts))
@@ -80,9 +79,9 @@ def rounded(experts, common, block, pieces, saved, rows, together, near, tell):
                     else:
                         result = rule.pack(matrices[i][at].cpu().numpy(), None, experts.names[i], block, dual)
                     for array, values in zip(arrays[i].values(), SQUARE.split(*result) if dual else result, strict=True):
-                        array[e::stride] = values
+                        array.put(e, values)
         del matrices, sums, h
         tell(f"rounding experts of layer {experts.layer+1}, {here[-1]+1} of {m.experts}")
     for data in arrays:
         for name, array in data.items():
-            saved.write(name, array)
+            saved.write(name, array.finish())

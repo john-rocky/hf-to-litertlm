@@ -8,7 +8,7 @@ The tokenizer can also be mended by itself, without running the graph.
 A graph test gives None when it did not get to its end. `needs_gpu` says that a CPU can not show what the plan changes.
 """
 from . import contract, lift, precision, progress, gate
-from .arguments import TEXT, picture_forms
+from .arguments import OUTSIDE, TEXT, picture_forms
 from .check_stopped import NotFinished
 from .container import Container, Table
 from .errors import Refused, Unusable
@@ -16,7 +16,7 @@ from .forms import version
 from .line_ends import FORM, HOW, WHAT, LineEnds
 from .lists import each_once
 from .old_graph import Model
-from .origin import NAME, chose_lengths, graph_words, named_model, new_graph
+from .origin import NAME, chose_lengths, copied, graph_words, new_graph
 from .pack import GRAPH, PAGE, oldest_runtime, write_sections
 from .prompt_lengths import DORY_DRAFT, BadLengths
 from .recurrent import ByName, ProofError, SizeError
@@ -35,7 +35,7 @@ def draft_advice(container):
         return "This file has a draft model already. Run file --prompt-lengths N on the base without drafts, then run draft on the new file."
 
 
-def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=False, in_place=False, *, original=None, template=None, lengths=None, past=None):
+def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=False, in_place=False, *, original=None, template=None, lengths=None, past=None, open_context=False, threads=None):
     from .inplace import NothingToEdit
 
     if picture := picture_forms(switches):
@@ -62,6 +62,12 @@ def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=Fa
         from .past_file import Past
 
         return Past(Container(where))
+    if OUTSIDE in switches:
+        if len(switches) != 1 or head or in_place or path or runtime or lengths or open_context:
+            raise Unusable(f"Give --form {OUTSIDE} alone, because it only moves the matrices of picture and sound graphs.")
+        from .outside_weights import Moved
+
+        return Moved(Container(where))
     if FORM in switches:
         if len(switches) != 1 or head:
             raise Unusable(f"Give --form {FORM} alone to keep the graph as it is.")
@@ -69,7 +75,7 @@ def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=Fa
     if any(name.rpartition(":")[2] == "gates.joined" for name in switches):
         raise Refused("Use gates.joined with model because rounding b and a needs the original weights.")
     try:
-        plan = graph_plan(where, switches, path, runtime, head, preview, in_place, lengths)
+        plan = graph_plan(where, switches, path, runtime, head, preview, in_place, lengths, open_context=open_context, threads=threads)
     except Refused as why:
         from .pictures import drafted
 
@@ -87,7 +93,7 @@ def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=Fa
         if drafted(container):
             from . import draft_file
 
-            if not (switches or head or lengths or in_place or notice or lines.section):
+            if not (switches or head or lengths or in_place or notice or lines.section or open_context):
                 decoder = draft_file.section(container)
                 if decoder and decoder.items["model_drafts"].startswith("look_ahead "):
                     return WithDrafts(container, decoder)
@@ -95,9 +101,11 @@ def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=Fa
             refusal.front = ""
             raise refusal from None
         if notice:
-            raise Refused(f"{why}{notice}") from None
+            refusal = Refused(f"{why}{notice}")
+            refusal.way_out = getattr(why, "way_out", None)
+            raise refusal from None
         if not lines.section:
-            if not (switches or head or lengths or in_place):
+            if not (switches or head or lengths or in_place or open_context):
                 from . import draft_file
 
                 if decoder := draft_file.section(container):
@@ -131,22 +139,22 @@ class WithDrafts:
         yield report["why_not"]
 
 
-def graph_plan(where, switches, path, runtime, head, preview, in_place, lengths=None, *, for_check=False):
+def graph_plan(where, switches, path, runtime, head, preview, in_place, lengths=None, *, for_check=False, open_context=False, threads=None):
     from .expert_bias import FORM as bias_form
-    if set(switches) == {bias_form} and not head and not lengths:
+    if set(switches) == {bias_form} and not head and not lengths and not open_context:
         from .bias_file import BiasPlan
 
         return BiasPlan(Container(where))
     if in_place:
         if lengths:
             raise BadLengths("--prompt-lengths needs a decoder rewrite, so omit --in-place.")
-        return InPlace(where, ASKED, [name.rpartition(":")[2] for name in switches], head, path=path, runtime=runtime, for_check=for_check)
+        return InPlace(where, ASKED, [name.rpartition(":")[2] for name in switches], head, path=path, runtime=runtime, for_check=for_check, threads=threads)
     try:
-        plan = Whole(where, switches, path, runtime, preview=preview, lengths=lengths, for_check=for_check)
+        plan = Whole(where, switches, path, runtime, preview=preview, lengths=lengths, for_check=for_check, open_context=open_context)
     except (SizeError, gate.Fault, lift.Unsafe):
         raise
     except Refused as why:
-        if lengths:
+        if lengths or open_context:
             raise  # an edit in place would silently keep the old lengths
         in_place = [name.rpartition(":")[2] for name in switches]
         from .inplace import forms_in_place  # here and not above: a model that is understood does not need it
@@ -154,7 +162,7 @@ def graph_plan(where, switches, path, runtime, head, preview, in_place, lengths=
         if set(in_place) - forms_in_place():  # a form of the layers was asked for, and that needs the whole model
             raise
         try:
-            return InPlace(where, why, in_place, head, path=path, runtime=runtime, for_check=for_check)
+            return InPlace(where, why, in_place, head, path=path, runtime=runtime, for_check=for_check, threads=threads)
         except (gate.Fault, lift.Unsafe):
             raise
         except Refused as also:
@@ -165,16 +173,18 @@ def graph_plan(where, switches, path, runtime, head, preview, in_place, lengths=
             if not isinstance(why, ByName) and set(in_place) - precision.NOTES.keys() - {BLOCK}:  # say why the requested edit failed
                 raise
             kind = ByName if isinstance(why, ByName) else Refused
-            raise kind(str(why) if str(why) == str(also) else f"{why} {also}") from None
-    return plan if switches or plan.automatic_block or plan.old.config.mamba_heads else as_written(plan, where, path, runtime, lengths=lengths, for_check=for_check)
+            both = kind(str(why) if str(why) == str(also) else f"{why} {also}")
+            both.way_out = getattr(also, "way_out", None)
+            raise both from None
+    return plan if switches or plan.automatic_block or plan.old.config.mamba_heads else as_written(plan, where, path, runtime, lengths=lengths, for_check=for_check, open_context=open_context)
 
 
 def as_written(plan, where, path, runtime, **more):
     """This tool may have written the file with a form that only goes in by name. Then the plan with that form, else the same plan."""
     asked_for = plan.signs_of_a_switch
-    if asked_for and not plan.is_fast and plan.looks_like(asked_for):
+    if asked_for and not plan.has_the_form and plan.looks_like(asked_for):
         other = Whole(where, asked_for, path, runtime, **more)
-        return other if other.is_fast else plan
+        return other if other.has_the_form else plan
     return plan
 
 
@@ -266,13 +276,7 @@ class CopySections:
 
         parts = [(s.number, s.items, lambda s=s: pieces(s)) for s in old.sections]
         keep = [i for i, s in enumerate(old.sections) if self.keep_notes and s not in self.replacements]
-        system = old.system.copy()
-        if not self.keep_system:
-            system.update(origin or {})
-            if origin and (named := named_model(old.system)):
-                system[NAME] = "@".join(filter(None, named))
-            if words := graph_words(old.system):
-                system[GRAPH] = words
+        system = old.system.copy() if self.keep_system else copied(old.system, origin)
         return write_sections(path, parts, system, old.version, keep_notes=keep)
 
     def compare(self, path):
@@ -327,7 +331,7 @@ class TokenizerOnly(CopySections):
 class InPlace:
     schedule = None
 
-    def __init__(self, where, why, forms=(), head=False, path=None, runtime=None, *, for_check=False):
+    def __init__(self, where, why, forms=(), head=False, path=None, runtime=None, *, for_check=False, threads=None):
         from .inplace import plan_edits
 
         progress.step("planning the edits in place")
@@ -335,12 +339,12 @@ class InPlace:
         self.runtime = runtime
         self.why, self.container, self.asked_for = str(why), Container(where), list(forms)
         self.by_name = isinstance(why, ByName)
-        self.plan = plan_edits(self.container, forms, head=head, path=path, for_check=for_check)
+        self.plan = plan_edits(self.container, forms, head=head, path=path, for_check=for_check, threads=threads, runtime=runtime)
         if chose_lengths(self.container.system):
             self.requested_lengths = [call.tokens for name, call in self.plan.skim.signatures.items() if name.startswith("prefill_")]
         self.lines = self.plan.lines
         self.needs_gpu = self.plan.needs_gpu
-        self.gpu_only = self.plan.only_on_a_gpu
+        self.gpu_only = self.plan.only_on_a_gpu or bool(self.plan.header)
         first = contract.oldest_runtime(Model(self.container.source, self.plan.section.begin), runtime=runtime)
         self.oldest_runtime = oldest_runtime(self.container, max(first, self.plan.activation_runtime, key=version))
         self.hashes_checked = 0
@@ -375,7 +379,7 @@ class InPlace:
             "operators": decode,
             "operators_of_all_graphs": plan.operators,
             "in_place": plan.report,
-            "meant_for": {"path": "any", "runtime": "any", "oldest_runtime": self.oldest_runtime},
+            "meant_for": {"path": "gpu" if plan.header or plan.only_on_a_gpu else "any", "runtime": "any", "oldest_runtime": self.oldest_runtime},
             "needs": needs,
             "not_known": "the speed: time both files on your GPU",
         }, self.runtime)
@@ -405,7 +409,7 @@ class InPlace:
         if self.plan.lifts or self.lines.section:
             size = lambda s: self.plan.lifts.size if self.plan.lifts and s is self.plan.section else s.end - s.begin
             return PAGE + self.lines.growth + sum(PAGE + size(s) for s in self.container.sections)
-        return self.container.source.size + PAGE
+        return self.container.source.size + PAGE + 1024 * sum(max(0, c["after"] - c["before"]) for c in self.plan.operators.values())
 
     def write(self, path, origin={}):
         if self.plan.for_check:

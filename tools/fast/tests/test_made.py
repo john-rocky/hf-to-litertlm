@@ -81,6 +81,15 @@ class MadeTest(unittest.TestCase):
                         self.assertEqual(make_again.main(), code)
                     self.assertIn(words, said.getvalue())
 
+    def test_the_request_for_32_bits_stays(self):
+        """Without a word for it today's `file` stops at such a file. A tool from before does not know the word."""
+        rows = {r["words"]: r for r in make_again.older_files()}
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(make_again.subprocess, "run", return_value=mock.Mock(stdout="")) as run:
+            for tool, words, kept in ((TOP, "", True), (TOP, "--form activations.fp16", False), (Path(folder), "", False)):
+                with self.subTest(tool=tool, words=words):
+                    make_again.write(tool, rows[words], "old", Path(folder, "new.litertlm"))
+                    self.assertEqual("activations.fp32" in run.call_args.args[0], kept)
+
     def test_occupied_outputs(self):
         row = make_again.files_made()[0]
         for suffix in (".litertlm", ".unchecked.litertlm"):
@@ -134,12 +143,12 @@ class MadeTest(unittest.TestCase):
                 result = new.with_suffix(suffix)
 
                 def write(command, **kwargs):
-                    made = command[-2].with_suffix(suffix)
+                    made = command[command.index("file") + 2].with_suffix(suffix)
                     self.assertNotEqual(made.parent, new.parent)
                     made.write_bytes(b"finished")
                     if race:
                         result.write_bytes(b"earlier run")
-                    return mock.Mock(stdout=make_again.test_command(old, made, gpu=made != command[-2]) + "\n")
+                    return mock.Mock(stdout=make_again.test_command(old, made, gpu=suffix != ".litertlm") + "\n")
 
                 with mock.patch.object(make_again.subprocess, "run", write), contextlib.redirect_stdout(said := io.StringIO()), \
                         mock.patch.object(make_again.os, "link", side_effect=OSError(errno.EOPNOTSUPP, "no links")):

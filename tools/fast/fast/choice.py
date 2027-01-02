@@ -3,10 +3,10 @@ import numpy as np
 
 from .errors import Refused
 from .forms import rank_limit
-from .graph import INT32, OP, filled, tfl
+from .graph import BOOL, INT32, OP, filled, tfl
 
 
-def by_rank(g, scores, n, k, vector=True, corrected=False):
+def by_rank(g, scores, n, k, vector=True, corrected=False, real=None):
     """Return one vector of indices for GATHER and its view for moe."""
     if why := rank_limit(n, k):
         raise Refused(why)
@@ -17,7 +17,14 @@ def by_rank(g, scores, n, k, vector=True, corrected=False):
     row = g.reshape(scores, [1, 1, 1, rows])
     column = g.reshape(scores, [1, rows, 1, 1])
     pair = [1, rows, 1, rows]
-    d = g.op(OP.SUB, [row, column], pair)
+    if real is not None and real < n:
+        # A half difference can flush to zero even for distinct normal scores.
+        greater = g.cast(g.op(OP.GREATER, [row, column], pair, BOOL))
+        less = g.cast(g.op(OP.LESS, [row, column], pair, BOOL))
+        d = g.subtract(greater, less)
+        n = real
+    else:
+        d = g.op(OP.SUB, [row, column], pair)
 
     # Start at place i. A later winner moves us down one, an earlier loser up one.
     # A tie leaves both in place. The dense gate and padding never vote.
@@ -40,13 +47,13 @@ def by_rank(g, scores, n, k, vector=True, corrected=False):
     selected = g.multiply(g.op(OP.MAXIMUM, [match, zero], places), g.constant(i, list(i.shape)))
     # Flushing small differences can give several experts the same rank.
     numbers = total(selected, 1, [1, 1, 1, k])
-    best = g.cast(g.op(OP.MINIMUM, [numbers, g.number(n - 1)], [1, 1, 1, k]), INT32)
+    best = g.cast(g.op(OP.MINIMUM, [numbers, g.number((real or n) - 1)], [1, 1, 1, k]), INT32)
     line = g.reshape(best, [k]) if vector else None
     return line, g.reshape(best, [*g.shapes[scores][:-1], k])
 
 
-def ranked(g, scores, n, k, probabilities=None, corrected=False):
-    line, ids = by_rank(g, scores, n, k, corrected=corrected)
+def ranked(g, scores, n, k, probabilities=None, corrected=False, real=None):
+    line, ids = by_rank(g, scores, n, k, corrected=corrected, real=real)
     # A correction changes only the choice. Never subtract it to recover the probability.
     values = g.gather(scores if probabilities is None else probabilities, line, axis=2)
     return values, ids

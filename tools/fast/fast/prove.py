@@ -222,7 +222,7 @@ class Slots:
         c = self.config
         if c.mamba_heads:
             conv, state = c.states(layer)
-            return cache(conv, (4, c.channels))(), cache(state, (c.mamba_heads, c.state_size, c.mamba_width))()
+            return cache(conv, (4, c.channels))(), cache(state, c.mamba_state)()
         if c.linear_heads:
             conv, state = c.states(layer)
             return cache(conv, (c.conv_length - 1, c.channels))(), cache(state, (c.linear_heads, c.key_width, c.linear_value))()

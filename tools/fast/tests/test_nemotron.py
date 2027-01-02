@@ -124,8 +124,8 @@ class Models(unittest.TestCase):
     def test_sizes(self):
         c = to_config(settings("M-*", 8) | dict(mamba_head_dim=64, ssm_state_size=128, head_dim=128), 256)
         self.assertLess(proof(c, "rows"), 1e-10)
-        for wrong in (*(dict(mamba_head_dim=n) for n in (8, 48, 80, 96, 112, 256)), dict(ssm_state_size=48), dict(ssm_state_size=2048)):
-            with self.subTest(wrong=wrong), self.assertRaisesRegex(Refused, "a GPU needs a mamba_head_dim of 16, 32, 64 or 128"):
+        for wrong in (*(dict(mamba_head_dim=n) for n in (8, 48, 96, 112, 256)), dict(ssm_state_size=48), dict(ssm_state_size=2048)):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(Refused, "mamba_head_dim of 16, 32, 64, 80 or 128"):
                 to_config(settings("M-*", 8) | wrong, 256)
         self.assertLess(proof(to_config(settings("M-*") | dict(mamba_head_dim=16, ssm_state_size=128), 256)), 1e-10)
 
@@ -140,6 +140,21 @@ class Models(unittest.TestCase):
 
         with mock.patch.object(mamba, "stand_in", large):
             self.assertLess(proof(c, "max", (4096, 128, 16)), 1e-10)
+
+    def test_null_attention_width(self):
+        base = settings("M*")
+        self.assertEqual(to_config(base | dict(attention_head_dim=None, head_dim=32), 256).head_dim, 16)
+        del base["head_dim"]
+        self.assertEqual(to_config(base | dict(attention_head_dim=None), 256).head_dim, 16)
+        self.assertEqual(to_config(base, 256).head_dim, 128)
+
+    def test_epsilon_in_float32(self):
+        for eps in (1e-45, 2**-149, 3.4028235e38):
+            with self.subTest(eps=eps):
+                self.assertEqual(to_config(settings("M") | dict(layer_norm_epsilon=eps), 256).norm_eps, float(np.float32(eps)))
+        for eps in (1e-50, 2**-150, 1e40, 10**400, True, float("nan")):
+            with self.subTest(eps=eps), self.assertRaisesRegex(Refused, r"^[^.]*layer_norm_epsilon[^.]*[.]$"):
+                to_config(settings("M") | dict(mamba_head_dim=80, layer_norm_epsilon=eps), 256)
 
     def test_settings(self):
         base = settings()
@@ -190,6 +205,14 @@ class Models(unittest.TestCase):
             self.assertRaises(Refused, to_config, prediction | fields, 256)
 
     def test_model_prefix(self):
+        self.check_names("model.embeddings.weight")
+
+    def test_old_embedding(self):
+        for name in ("backbone.embedding.weight", "model.embedding.weight"):
+            with self.subTest(name=name):
+                self.check_names(name)
+
+    def check_names(self, name):
         from fast.check_rounding import _original
         from fast.read_hf import read_head
 
@@ -198,6 +221,7 @@ class Models(unittest.TestCase):
             weights = checkpoint(folder, tied=True)
             config = (folder / "config.json").read_bytes()
             renamed = {name.replace("backbone.", "model."): data for name, data in weights.items()}
+            renamed[name] = renamed.pop("model.embeddings.weight")
             source = mock.Mock(folder=folder, read=["model.safetensors"])
 
             def write(data):
@@ -415,7 +439,7 @@ class Models(unittest.TestCase):
                 self.assertIn(pattern, run("look", file))
                 if bits == 8:
                     run("test", folder, file, *cpu)
-                    run("file", file, folder / "changed.litertlm", "--form", "decode:attention.two_products", *cpu)
+                    run("file", file, folder / "changed.litertlm", "--form", "decode:attention.two_products", "--form", "activations.fp32", *cpu)
 
 
 if __name__ == "__main__":

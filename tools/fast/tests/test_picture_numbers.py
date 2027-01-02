@@ -115,7 +115,7 @@ class Numbers(Folder):
             self.assertEqual(status, 0, text)
             box = Container(path)
             box.check_hashes()
-            notes = {s.model_type: s.items for s in box.sections}
+            notes = {s.model_type: s.items for s in box.sections if s.kind == "TFLiteModel"}
             self.assertEqual(notes[pictures.ENCODER]["prefer_activation_type"], "fp16")
             if make is lighton:
                 self.assertEqual(notes[pictures.ADAPTER]["prefer_activation_type"], "fp16")

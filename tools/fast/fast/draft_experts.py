@@ -23,7 +23,9 @@ def mixture(part, routing):
     sigmoid = bias or any(op and op.kind == "LOGISTIC" for op in (before, last))
     shares = "sigmoid" if sigmoid else "all" if before and before.kind == "SOFTMAX" else "chosen"
     epsilon = routing.epsilon if routing else 1e-20 if bias else 0.
-    return Mixture(part.n, attrs["num_active_experts"] - part.inside, attrs["hidden_dim"], shares,
+    if part.choice.real != part.n:
+        shares = "chosen" if last.kind in ("DIV", "SOFTMAX") else "all"
+    return Mixture(part.choice.real, attrs["num_active_experts"] - part.inside, attrs["hidden_dim"], shares,
                    int(attrs["weight_type"][3:]), part.block, gate, bias, factor or 0., part.inside, epsilon=epsilon)
 
 
@@ -68,6 +70,8 @@ def reader(old, weight, pool=None):
 
         def rows(role, i):
             start = 2 * ("gate", "up", "down").index(role)
+            if i >= m.experts:
+                i += m.padded - m.experts
             return unpack(*banks[start:start + 2], i, np.empty(m.width, x.dtype) if start == 4 else x)
 
         return grouped_experts.grouped(x, scores, m, ACTIVATIONS[old.config.activation], rows, each,
@@ -90,7 +94,9 @@ def reader(old, weight, pool=None):
 def choices(model, config, weights):
     """Give each verifier row different winners. Compare the inputs of moe with single calls.
 
+    Return the fixed widths to keep when shortening the cache.
     The factor on all shares may stand in front of moe in one graph and in its last input in the other, so the products are compared."""
+    from .check_choice import routed as selection
     from .graph import WEIGHT
     from .plain_experts import Columns, trials
     from .prove_new import stand_in_by_name
@@ -112,9 +118,13 @@ def choices(model, config, weights):
                     needed.update(t for t in step.inputs if t is not x)
             top = next((step for step in steps if step.kind == "TOPK_V2"), None)
             factors = op.inputs[-1].values().reshape(-1).astype("f8")
-            yield SimpleNamespace(top=top, inputs=[x], outputs=[shares, ids], operators=steps[::-1], model=model, made=graph.made, factors=factors)
+            choice = selection(makers, op)
+            widths.update((choice.real, choice.n, len(factors), op.attributes["hidden_dim"], ids.shape[-1]))
+            yield SimpleNamespace(top=top, real=choice.real, inputs=[x], outputs=[shares, ids],
+                                  operators=steps[::-1], model=model, made=graph.made, factors=factors)
 
     stand_in = stand_in_by_name(weights)
+    widths = set()
     layers = config.expert_layers
     single, batch = list(routers("decode")), list(routers("verify"))
     if len(single) != len(layers) or len(batch) != len(layers):
@@ -124,14 +134,19 @@ def choices(model, config, weights):
         matrix = next((t for op in many.operators for t in op.inputs if t and t.name == prefix + "router"), None)
         if matrix is None or many.top is None:
             raise Differs(f"The expert choice of layer {layer} is missing in verify.", 1.)
-        _, w, n = many.top.inputs[0].shape
+        _, w, slots = many.top.inputs[0].shape
+        n = many.real
+        if n != one.real or config.mixture and n != config.mixture.experts:
+            raise Differs(f"The expert counts of layer {layer} disagree.", 1.)
         k, h = many.top.outputs[1].shape[-1], matrix.shape[1]
+        widths.update((slots, matrix.shape[0], k))
         bias = any(t and t.name == prefix + "bias" for op in many.operators for t in op.inputs)
-        scores, correction, _ = next(trials(prefix, n, k, bias, w))
+        scores, correction, expected = next(trials(prefix, n, k, bias, w))
         if matrix.shape[0] != n:
             scores = np.pad(scores, ((0, 0), (0, matrix.shape[0] - n)))
         x = np.eye(w, h)[None]
-        columns = Columns(scores[np.arange(w) % len(scores)], h)
+        rows = x[0].argmax(-1) % len(scores)
+        columns = Columns(scores[rows], h)
 
         def probe(t):
             if t.name == prefix + "router":
@@ -143,9 +158,13 @@ def choices(model, config, weights):
         shares, ids = run(many, [x], probe)
         singles = [run(one, [x[:, i:i+1]], probe) for i in range(w)]
         wanted, chosen = (np.concatenate(values, 1) for values in zip(*singles))
+        winners = expected[rows][None]
+        if any(not np.array_equal(actual[..., :k], winners) for actual in (ids, chosen)):
+            raise Differs(f"The routed expert choices of layer {layer} differ from the expected winners.", 1.)
         shares, wanted = shares * many.factors[ids], wanted * one.factors[chosen]
         if not np.array_equal(ids, chosen) or not np.allclose(shares, wanted, rtol=1e-10, atol=1e-12):
             raise Differs(f"The expert choices or shares of layer {layer} in verify differ from decode.", 1.)
+    return widths
 
 
 def memory(old, new):

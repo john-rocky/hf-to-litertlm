@@ -373,7 +373,7 @@ class Runtime(Folder):
                 scores = captured(f"decode_post_logits_step_{len(h)}").ravel()
                 gap = np.linalg.norm(scores-logits)/np.linalg.norm(logits)
                 self.assertTrue(np.isfinite(scores).all())
-                self.assertLess(error, 1.e-5)
+                self.assertLess(error, .02)  # a CPU rounds the vectors before each product of the encoder to 8 bits
                 self.assertLess(gap, .06)
 
     def draft(self, path, kind):

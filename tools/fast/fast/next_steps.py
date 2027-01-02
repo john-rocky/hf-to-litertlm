@@ -72,6 +72,16 @@ def read_it(new, kinds, named=True):
         yield "            No language was found in the model's card. Is it made for others than English? Put their codes in front: --kinds ja,de,..."
 
 
+def beside_eight(model, new, options=()):
+    """For a new 4-bit file: its checks find only gross faults, and no step of `model` compares it with an 8-bit file of the same original."""
+    yield "ask both    nothing compared this file with one of 8 bits, which stays closer to the original. Before others get it, see what the 4 bits cost:"
+    eight, old, answers = (quoted(Path(new).with_name(Path(new).stem + end)) for end in (".8bit.litertlm", ".8bit.replies", ".replies"))
+    yield f"            uv run fast.py model {quoted(model)} {eight} {shlex.join(['--bits', '8', *map(str, options)])}"
+    yield f"            uv run fast.py ask {eight} {old}"
+    yield f"            uv run fast.py ask {quoted(new)} {answers}"
+    yield f"            uv run fast.py compare {old} {answers}"
+
+
 def own_name(path):
     """The name that a file gets when it has passed, or None where it has it already."""
     path = Path(path)

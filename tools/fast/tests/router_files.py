@@ -42,7 +42,10 @@ def float_graph(original):
     arrays = {}
     for key, w in original.weights.items():
         if isinstance(w, Bank):
-            arrays[key + "_codes"] = np.stack([w.expert(e) for e in range(w.experts)], axis=1)
+            data = np.stack([w.expert(e) for e in range(w.experts)], axis=1)
+            arrays[key + "_codes"] = np.pad(data, ((0, 0), (0, -w.experts % 4), (0, 0)))
+        elif key.endswith(".expert_router"):
+            arrays[key] = np.pad(w.rows(0, w.shape[0]), ((0, -w.shape[0] % 4), (0, 0)))
         else:
             arrays[key] = w.rows(0, w.shape[0])
     for key, w in original.vectors.items():

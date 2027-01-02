@@ -20,7 +20,7 @@ from .gate import first_row
 from .check_run import HISTORY, RUNNING, Program, look_up, multiply
 from .check_text import ordinary_tokens
 from .check_ties import Branches, Difference
-from .given import opened
+from .given import largest_room
 from .product_places import matrix_in_the_middle
 
 LIMIT = 1e-4  # a larger difference is a fault, measured against the largest number in the same scores or the same cache
@@ -308,7 +308,7 @@ class Comparison:
     def __init__(self, old, new, threads):
         self.old, self.new, self.threads = old, new, threads
         prompts = {file: _prompt_graphs(file) for file in (old, new)}
-        slots = {file: file.decoder.slots() for file in (old, new)}
+        slots = {file: largest_room(file.decoder.slots()) for file in (old, new)}
         shortest, longest = min(prompts[old].values()), max(prompts[new].values())
         self.size = min(max(longest + BEHIND, shortest), *slots.values())
         if self.size < max(longest, shortest):
@@ -372,20 +372,20 @@ class Comparison:
         return int(sunk.sum())
 
     def _programs(self, file, prompts, slots):
-        """The graphs of a file by signature, and decode a second time as "last", with the cache as long as the file spells it.
+        """The graphs of a file by signature, and decode a second time as "last", with the cache at its full usable length.
 
         A length that is a prime number, such as 32,771, only holds the place of the length that the runtime puts there when it
         opens the file. The checks do the same with a short one, which saves most of the time. A length that is not prime is fixed: the
         runtime never changes it, and other numbers of the graph may be made of it."""
-        short = slots > 1000 and opened(slots) != slots and self.size + 64 < slots
+        short = slots > 1000 and file.decoder.slots() != slots and self.size + 64 < slots
         room = min(prompts.values()) if any(n.startswith(RUNNING) for n in file.decoder.ports("decode")[0]) else 0
         length = min(self.size + max(64, room), slots) if short else slots
         sub = file.decoder.subgraph("decode")
         cache = next((sub.tensors[i].shape for n, i in file.decoder.ports("decode")[0].items() if n.startswith("kv_cache_k_")), ())
-        while short and length in cache:
+        while short and length < slots and length in cache:
             length += 1
         programs = {name: Program(file.decoder, name, length) for name in [*prompts, "decode"]}
-        return programs | {"last": Program(file.decoder, "decode") if short else programs["decode"]}
+        return programs | {"last": Program(file.decoder, "decode", slots) if short else programs["decode"]}
 
     def run(self):
         if self.reach[self.new] < self.slots[self.new]:

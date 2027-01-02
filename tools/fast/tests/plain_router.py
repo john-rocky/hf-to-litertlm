@@ -54,7 +54,7 @@ def sample(kind, **changes):
         n = settings.get("num_local_experts", settings.get("num_experts"))
         router = matrix(n, 64)
         # Opposite pairs always supply at least k positive scores for this text.
-        pairs = n // 2 - 1
+        pairs = (n - 1) // 2
         router[pairs:2*pairs] = -router[:pairs]
         router[-1] = 0
         weights[p + "gate.weight"] = router

@@ -24,6 +24,7 @@ from .check import _own_process
 from .check_file import File, Line
 from .check_stopped import LIMIT, NotFinished, Stopped, decoded, not_finished, raise_own_fault, reason, resource_issue, retry, twice
 from .errors import Refused, Unusable
+from .given import opened
 from .prompt_graphs import not_reached, too_slow
 
 OTHER_PIECES = "The scores of single tokens were not compared, because the two tokenizers cut the same text into different tokens"
@@ -40,10 +41,14 @@ CONTEXT = {"cpu": 1024, "gpu": 2816}  # a graph that rounds its positions to 16 
 ADAPTER = re.compile(r"Selected adapter: (.*?), arch=.*?adapterType=([^\n]*)")  # the line in which the runtime names what runs its GPU kernels
 
 
+def common_room(old, new):
+    return min(opened(file.decoder.slots()) for file in (old, new))
+
+
 def answers(path, backend="cpu", threads=8):
     """([(task, what the file says, whether that is right)], [prompt graphs that did not run], [tasks that it has no room for],
     ([tasks], [prompt graphs]) that this machine is too slow for, what ran it) for a single file, such as one that was made from the original model."""
-    context = min(File(path).decoder.slots(), CONTEXT[backend])
+    context = min(opened(File(path).decoder.slots()), CONTEXT[backend])
     found, error, adapter = _ask(path, context, backend, threads, ALL, None if backend == "cpu" else ())
     if isinstance(error, Stopped):
         raise NotFinished(*twice(f"The run of {path}", error))
@@ -61,7 +66,7 @@ def answers(path, backend="cpu", threads=8):
 
 def needs_copies(old, slots, threads):
     """Only fall back for the CPU's datatype or allocation refusal on an actual INT2 file."""
-    _, error, _ = _ask(old, min(slots, CONTEXT["cpu"]), "cpu", threads, "0", ())
+    _, error, _ = _ask(old, min(opened(slots), CONTEXT["cpu"]), "cpu", threads, "0", ())
     if isinstance(error, Stopped):
         raise NotFinished(*twice("the run of the old file on a CPU", error))
     if error and ("unsupported datatype (int2)" in error.lower() or "failed to allocate tensors" in error.lower()):
@@ -137,7 +142,7 @@ def compare_answers(old, new, slots, backend, threads, old_on_cpu=False, both=Fa
 
 def _compare_answers(old, new, slots, backend, threads, old_on_cpu, both, changed, gpu_only):
     """`slots` is the length of the cache. Use the CPU as a reference where the old file's state layout cannot run on the GPU."""
-    context = min(slots, CONTEXT[backend])
+    context = min(opened(slots), CONTEXT[backend])
     reference = "cpu" if old_on_cpu else backend
     also = CHANCES if backend == "gpu" or changed else ""  # otherwise the CPU already compared logits with the same weights
     find = None if backend == "cpu" else ()  # the prompt graphs that the tasks do not call

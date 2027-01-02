@@ -16,7 +16,7 @@ from .errors import Unusable
 from .find_model import find_model
 from .names import failed_name, waiting_name
 from .new_file import check_names
-from .next_steps import quoted, try_it
+from .next_steps import beside_eight, quoted, try_it
 
 # What the file is for, or how the command runs. Every other option of `model` is a decision about the form.
 PURPOSE = "--context", "--template", "--type", "--past", "--passes"
@@ -42,6 +42,11 @@ def given(a):
         if word.startswith("--"):
             found[word] = None if value.startswith("--") else value
     return found
+
+
+def purpose(a):
+    """The options that say what the file is for, as the user typed them."""
+    return [w for option, value in given(a).items() if option in PURPOSE for w in (option, value)]
 
 
 def wanted(a):
@@ -81,7 +86,9 @@ def forms(folder, a):
 
     if choosing.no_questions_for(settings_of(folder, "config.json")):
         return None
-    return ["fit"] if read_settings(folder, a.context, getattr(a, "passes", None))[2].mixture else ["row", "down"]
+    if read_settings(folder, a.context, getattr(a, "passes", None))[2].mixture:
+        return ["fit"]
+    return ["row", "down"] if choosing.turns(folder, a) else ["row", "down", "fit"]
 
 
 class NoGpu(NoComparison):
@@ -89,7 +96,7 @@ class NoGpu(NoComparison):
 
 
 class Best(choosing.Choice):
-    slowest = 0.97  # the user asked for a faster file. Three launches each can differ by a few percent without a cause
+    slowest = choosing.Timing.slowest
 
     def gpu_refused(self, why):
         raise NoGpu(why)
@@ -133,11 +140,12 @@ class Best(choosing.Choice):
             return f"Across all questions {row['form']} lost {lost} and won {won}, counting each calculation once (two-sided sign test p = {p:.6g})."
 
     def collect(self, row, code):
-        key = choosing.AGAIN if row is self.reference and "rounding" in row else row["form"]
+        key = choosing.AGAIN if row["form"] == "careful" and "rounding" in row else row["form"]
         step = self.work.latest[key]
         self.report.update({k: v for k, v in read_json(Path(step["report"])).items() if k not in ABOUT_THE_CHILD})
         self.report["choice"] = {"selected": row["form"] if not code else None, "reason": row["reason"], "forms": self.rows,
                                  "day": self.work.day, "hours": round(self.work.elapsed() / 3600, 2)}
+        self.report["choice"]["seconds_by_part"] = self.work.seconds_by_part()
         weak_sums(self.report)
         self.report["exit"] = code
         return step
@@ -240,7 +248,7 @@ def convert(a, report, stack, clock, resume):
         del a.selection
         check_names(a.new, a.json)
         return model.convert(a, report, clock, source)
-    words = [w for option, value in options.items() if option in PURPOSE for w in (option, value)]
+    words = purpose(a)
     if a.why:
         words.append("--why")
     if a.no_command:
@@ -255,6 +263,7 @@ def convert(a, report, stack, clock, resume):
     if device_choice.silent_gpu():
         print(f"device    {device_choice.WITHOUT_TORCH}", flush=True)
     print(f"form      none was named, so {' and '.join(tried)} are tried beside a careful file, if a GPU can run it. --quick writes the careful file without trying them", flush=True)
+    print("first     if a 4-bit .litertlm file of this model is published already, rather give that one to `file`. It keeps the weights, and this command rounds new ones", flush=True)
     a.selection = work = work or begin()
     if out and out.exists():
         work.check_target(out)
@@ -278,7 +287,7 @@ def ending(a, report):
     if code and too_large_to_check(report):
         print(f"unchecked {report['why_not']}")
     if not code and not a.no_command:
-        print("\n".join(try_it(a.new)))
+        print("\n".join([*try_it(a.new), *beside_eight(a.model, a.new, purpose(a))]))
     choice = report["choice"]
     summary = []
     for row in choice["forms"][1:]:

@@ -1,5 +1,6 @@
 """Small files with routed layers, including a separate bank in the look-ahead layer."""
 
+import json
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -97,8 +98,24 @@ class Files(unittest.TestCase):
         self.assertEqual(*replies)
 
     def test_qwen(self):
-        with mock.patch.object(kinds, "KIND", "qwen3_5_moe_text"):
-            kinds.checkpoint(self.folder)
+        self.look_ahead()
+
+    def test_padded_look_ahead(self):
+        self.look_ahead(5)
+
+    def look_ahead(self, experts=None):
+        kind = "qwen3_5_moe_text"
+        data = kinds.tensors(kind)
+        if experts:
+            for name in data:
+                if ".mlp.experts." in name or name.endswith(".mlp.gate.weight"):
+                    data[name] = data[name][:experts]
+        with mock.patch.object(kinds, "tensors", return_value=data):
+            kinds.checkpoint(self.folder, kind=kind)
+        if experts:
+            config = self.folder / "config.json"
+            config.write_text(json.dumps(json.loads(config.read_text()) | dict(num_experts=experts)))
+
         def sample(old, pieces=8, length=512):
             return np.arange(pieces * length).reshape(pieces, length) % old.config.vocab
         with mock.patch.object(small_table, "sample", sample):

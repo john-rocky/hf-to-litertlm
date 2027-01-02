@@ -7,6 +7,8 @@
 #     'litert-lm-builder==0.21.0',
 #     'huggingface-hub==2.8.0',
 #     'jinja2==3.1.6',
+#     'sentencepiece==0.2.3',
+#     'tokenizers==1.0.1',
 #     'ai-edge-litert==2.5.0; sys_platform != "darwin" or platform_machine == "arm64"',
 #     'litert-lm==0.21.0; sys_platform != "darwin" or platform_machine == "arm64"',
 # ]

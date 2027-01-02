@@ -32,7 +32,7 @@ def second_round(a, line, folder, rounding, report, clock, checked):
         raise Unusable(f"{path} changed before the second build, so it stays in place.")
     os.remove(path)
     report["first_round"]["removed"] = True
-    for key in ("output", "test", "same_weights"):
+    for key in ("output", "media", "test", "same_weights"):
         report.pop(key, None)
     report["changed"] = False
     return write_and_test(a, plan, folder, rounding, report, clock)

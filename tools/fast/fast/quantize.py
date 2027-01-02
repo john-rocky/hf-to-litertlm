@@ -333,21 +333,25 @@ class GatedRouter(Matrix):
 
     bits = 8
 
-    def __init__(self, router, gate):
+    def __init__(self, router, gate=None):
         n, h = router.shape
-        self.shape = n + 4, h
-        row = np.frombuffer(gate.codes(0, 1), "<f4").reshape(1, h)
-        scale = row_scales(row)
+        extra = -n % 4
+        self.shape = n + extra + (4 if gate else 0), h
         self.router = router
-        self.data = signed_codes(row, scale, 8, 0).tobytes() + bytes(3 * h)
-        self.steps = scale.tobytes() + np.ones(3, "<f4").tobytes()
+        self.data = bytes(extra * h)
+        self.steps = np.ones(extra, "<f4").tobytes()
+        if gate:
+            row = np.frombuffer(gate.codes(0, 1), "<f4").reshape(1, h)
+            scale = row_scales(row)
+            self.data += signed_codes(row, scale, 8, 0).tobytes() + bytes(3 * h)
+            self.steps += scale.tobytes() + np.ones(3, "<f4").tobytes()
 
     def rows(self, read, start, count, tail):
         # Stream the routed rows as usual, even when a write straddles the gate.
         n = self.router.shape[0]
         if start + count <= n:
             return read(start, count)
-        width = len(tail) // 4
+        width = len(tail) // (self.shape[0] - n)
         routed = read(start, n - start) if start < n else b""
         return bytes(routed) + tail[max(start - n, 0) * width:(start + count - n) * width]
 

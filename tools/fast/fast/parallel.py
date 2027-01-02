@@ -33,8 +33,11 @@ def memory(c, longest):
 
 def advice(c, longest):
     """Leave the requested context on the file even when its proof may need the full cache."""
+    from .given import opened
     from .lengths import without_doubles
 
+    if opened(c.cache) != c.cache:
+        return
     shorter = without_doubles(c).cache
     if shorter < c.cache:
         gb = memory(c, longest) / 1e9

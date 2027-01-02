@@ -6,6 +6,7 @@ from threading import Lock
 import numpy as np
 
 from .errors import Refused
+from .given import context_for
 from .kv_cache import DESCRIPTION, quarters
 
 
@@ -58,7 +59,7 @@ class Tensor:
 def projections(file, folder, original, own):
     from .read_hf import read_settings
 
-    c = read_settings(folder, file.decoder.slots())[2]
+    c = read_settings(folder, context_for(file.decoder.slots()))[2]
     for layer, parts in folds(file, c, own):
         if layer >= own:
             continue
@@ -78,7 +79,7 @@ def balanced(file, original, cache=False):
     if not file.kv_scales:
         return original
     c = original.config
-    own = c.layers if c.parts else c.layers // passes(read_settings(original.weights["embed"].path.parent, c.cache)[0])
+    own = c.layers if c.parts else c.layers // passes(read_settings(original.weights["embed"].path.parent, context_for(c.cache))[0])
     vectors, weights = original.vectors.copy(), original.weights.copy()
     for i, parts in folds(file, c, own):
         for part, scale in parts.items():

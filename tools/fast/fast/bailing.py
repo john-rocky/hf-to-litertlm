@@ -241,9 +241,10 @@ def lengths(form, cache):
 
 def fitting(form, c):
     """Those of them that a context of this size leaves. The shortest one stays."""
+    from .given import opened
     from .prompt_lengths import fits
 
-    sizes = lengths(form, c.cache)
+    sizes = lengths(form, opened(c.cache))
     return [t for t in sizes if fits(t, c)] or sizes[-1:]
 
 

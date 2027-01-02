@@ -300,11 +300,16 @@ class Layers:
         matrices = old.matrices.copy()
         if original.config.mixture:
             square = take_tables(old, original, wanted, matrices)
-            for i in original.config.gated_shared:
+            m = original.config.mixture
+            for i in original.config.expert_layers:
                 # With router.with_gate the dense gate stands behind the routed rows in 8 bits. The checkpoint still has all its digits.
                 router, gate = matrices.get(f"{i}.expert_router"), f"{i}.shared_gate"
-                if router is not None and gate not in matrices and router.shape[0] == original.config.mixture.experts + 4:
-                    matrices.update({f"{i}.expert_router": FirstRows(router, original.config.mixture.experts), gate: wanted[gate]})
+                if old.experts.parts["decode"][i].choice.real != m.experts:
+                    raise Refused("The number of routed experts differs from --layers-from.")
+                if router is not None and router.shape[0] != m.experts:
+                    matrices[f"{i}.expert_router"] = FirstRows(router, m.experts)
+                    if i in original.config.gated_shared and gate not in matrices:
+                        matrices[gate] = wanted[gate]
         made, anew = {}, 0
         for name, want in wanted.items():
             if name in ("head", "embed", "back"):

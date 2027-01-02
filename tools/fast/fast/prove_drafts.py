@@ -553,9 +553,10 @@ def prove_drafts(graph, config, drafter, drafts, weights, threads=1):
     full = Model(source)
     if c.window_layers or c.sinks:
         draft_lengths.check(full, c, drafter, drafts)
+    expert_sizes = set()
     if c.expert_layers:
         from .draft_experts import choices
-        choices(full, c, weights)
+        expert_sizes = choices(full, c, weights)
     c, lookup, _ = with_tables(full, c, weights)
     if c.tables:
         weights.made.update({name: lookup(name) for name in ("cos", "sin")})
@@ -563,6 +564,7 @@ def prove_drafts(graph, config, drafter, drafts, weights, threads=1):
     first = min((n for n in prompts if n >= FIRST), default=max(prompts))
     needed = (FIRST + 1) + (drafts + 1)
     extra = scratch(drafter.rows(drafts))
+    beside = sizes_beside(c, drafter, drafts) | expert_sizes
 
     def cache_sizes(tokens):
         sizes = short_cache(c, tokens)
@@ -609,7 +611,7 @@ def prove_drafts(graph, config, drafter, drafts, weights, threads=1):
         # Each prompt also has rows of length tokens + drafts + 1. Keep the graph's
         # prompt length and shorten only the cache, separately for each prompt.
         # The reserved cache length can also be a width of a language-model gate.
-        taken = sizes_beside(c, drafter, drafts) | proof_sizes(c)
+        taken = beside | proof_sizes(c)
         if drafts > MOST:
             taken.add((drafts + 1) * c.hidden)
         # Same weights, configuration, tolerance and causal positions for
@@ -636,8 +638,8 @@ def prove_drafts(graph, config, drafter, drafts, weights, threads=1):
             # The draft layer also processes the deferred rows of the preceding pass.
             beside = taken | prompt_sizes(c, n + drafts + 1) | prompt_sizes(c, n)
             sizes = {a: Unsure(b) if a in beside else b for a, b in sizes.items()}
-            if c.parts and any(isinstance(b, Unsure) for b in sizes.values()):
-                sizes = {}  # the bodies of a looped file also hold the length of the cache in constants
+            if expert_sizes.intersection(sizes) or c.parts and any(isinstance(b, Unsure) for b in sizes.values()):
+                sizes = {}  # expert indices and loop bodies can hold these lengths in constants
             model = Model(source, sizes=sizes)
             name = f"prefill_{n}"
             passes = Passes(model, name, replace(c, cache=sizes.get(c.cache, c.cache)), drafter, drafts, weights, prefixes)
@@ -652,15 +654,14 @@ def prove_drafts(graph, config, drafter, drafts, weights, threads=1):
         del prefixes
         return finish(worst, compared)
     sizes = cache_sizes(max(16, last - 67))
-    beside = sizes_beside(c, drafter, drafts)
-    if set(sizes) & (beside | proof_sizes(c)) or any(isinstance(n, Unsure) for n in sizes.values()):
-        sizes = {}  # the length of the cache is another size as well
-    # Keep cache and score widths out of the prompt substitutions.
-    beside.update((c.cache, c.cache + int(c.sinks), c.cache + extra, c.cache + extra + int(drafter.config.sinks)))
     if drafter.kind == "copy" and sizes:
         sizes[c.cache + 2] = sizes[c.cache] + 2
     if drafter.kind == "eagle3" and sizes:
         sizes.update({c.cache + i: sizes[c.cache] + i for i in range(4, drafts + 4, 4)})
+    if set(sizes) & (beside | proof_sizes(c)) or any(isinstance(n, Unsure) for n in sizes.values()):
+        sizes = {}  # the length of the cache is another size as well
+    # Keep cache and score widths out of the prompt substitutions.
+    beside.update((c.cache, c.cache + int(c.sinks), c.cache + extra, c.cache + extra + int(drafter.config.sinks)))
     models = {n: shortened(source, sizes, n, prompts, c, beside, FIRST) for n in prompts}
     if any(len_of(model.signature(f"prefill_{n}")) > SHORT for n, model in models.items()):  # one that keeps its length needs the room of the long cache
         sizes, models = {}, dict.fromkeys(prompts, Model(source))

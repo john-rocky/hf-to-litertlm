@@ -92,10 +92,15 @@ def prove(graph, sub, made, op, product, selection, attrs, up, mixture, layer):
     if product is None or selection.scores is None:
         raise Refused("the projection or selection is unknown")
     before = made.get(selection.uncorrected)
-    n = int(selection.n)
+    n = int(selection.real)
     k = int(attrs["num_active_experts"] - up.inside)
     if mixture is None:
         how = "all" if selection.kind(before) == "SOFTMAX" else "chosen"
+        if n != selection.n:
+            shares = made[op.inputs[1]]
+            if up.inside:
+                shares = made[shares.inputs[0]]
+            how = "chosen" if graph.name(shares) in ("DIV", "SOFTMAX") else "all"
         mixture = Mixture(n, k, int(attrs["hidden_dim"]), shares=how)
     m = replace(mixture, inside=up.inside)
     if (m.experts, m.chosen) != (n, k):
@@ -140,7 +145,7 @@ def prove(graph, sub, made, op, product, selection, attrs, up, mixture, layer):
         trial.weights[matrix][:n, :count] = batch.T
         gate = np.linspace(-2., 2., count, dtype="f4")
         if selection.cut:
-            trial.weights[matrix][n, :count] = gate
+            trial.weights[matrix][m.padded, :count] = gate
         for i in projections:
             if i != matrix:
                 trial.weights[i][0, :count] = gate
@@ -155,7 +160,7 @@ def prove(graph, sub, made, op, product, selection, attrs, up, mixture, layer):
             raw = batch[rows] * scale[:, None]
             expected, wanted = choice(raw, m, correction, stored=True)
             if m.inside:
-                expected, wanted = with_dense(expected, wanted, m, gate[rows] * scale if up.gated else None)
+                expected, wanted = with_dense(expected, wanted, m, gate[rows] * scale if up.gated else None, physical=True)
             for what, different in (("numbers", ids != expected),
                                     ("shares", ~np.isclose(shares, wanted, rtol=2e-5, atol=1e-8))):
                 if different.any():

@@ -6,6 +6,7 @@ import numpy as np
 
 from .check_activation import LIMIT, energy, relative
 from .check_file import Line
+from .given import opened
 from .half_products import KIMI, ROLES
 from .precision import LARGEST
 from .reference import ACTIVATIONS
@@ -160,7 +161,7 @@ class Ranges:
             # Keep the range probes on their usual inputs. Products can still use random tokens.
             self.products.read(threads)
             self.products = None
-        tokens = [*vocabulary.beginning, *passage][:min(TOKENS, self.config.cache)]
+        tokens = [*vocabulary.beginning, *passage][:min(TOKENS, opened(self.config.cache))]
         if len(tokens) < 16:
             tokens = np.resize(tokens or [0], 16).tolist()
         next_scores(self.original, tokens, threads, self, picks=True)

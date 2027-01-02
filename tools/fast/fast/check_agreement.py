@@ -27,6 +27,7 @@ import numpy as np
 
 from . import progress, tiles
 from .check_scores import Scores, score
+from .given import opened
 from .passes import needs_ynnpack
 from .check_file import File, Line
 from .check_stopped import NotFinished, not_finished, run_checked
@@ -107,7 +108,7 @@ def plain_picks(file, tokenizer, original, threads, tokens, wanted):
 
 def compare_agreement(path, original, threads, products=None, *, plain_file=None, prior=None):
     """`original` is a read_hf.Original. `products`: see check_products.py."""
-    length = min(2 * PLACES + FIRST, original.config.cache - SPARE)
+    length = min(2 * PLACES + FIRST, opened(original.config.cache) - SPARE)
     if length < FIRST + 2 * FEWEST:
         return Line(True, f"not compared: a text of {FIRST + 2 * FEWEST} tokens has no room in this file", {"shown": False})
     states = bool(original.config.conv_layers) or getattr(original.config, "inkling", False)
@@ -266,10 +267,10 @@ def some(ends):
 def main(path, threads, length, which=None):
     """`which`: a model with running states reads the text anew for each place; "some" of them, or all the "others"."""
     import litert_lm as lm
-    from .prompt_graphs import Pace, opened, room_for, sizes_of
+    from .prompt_graphs import Pace, room_for, sizes_of
 
     sizes, slots = sizes_of(path)
-    room = room_for(sizes, opened(slots) if slots else None, 512)
+    room = room_for(sizes, slots, 512)
     shortest, work = min(sizes.values()), Pace(sizes, room).work
     greedy = lm.SamplerConfig(top_k=1, top_p=1.0, temperature=0.0, seed=1)
     with tempfile.TemporaryDirectory(prefix="fast-test-") as cache, lm.Engine(

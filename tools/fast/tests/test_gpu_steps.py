@@ -277,7 +277,7 @@ class Files(fixture.Folder):
         self.assertEqual(read_lm.read(path).config.mixture.inside, 2)
         command(self, "test", self.folder, path, *cpu)
         new = self.folder / "copy.litertlm"
-        command(self, "file", path, new, "--form", "decode:attention.two_products", *cpu)
+        command(self, "file", path, new, "--form", "decode:attention.two_products", "--form", "activations.fp32", *cpu)
         self.assertEqual(read_lm.read(new).config.mixture.inside, 2)
 
     def test_rewrite(self):
@@ -285,7 +285,7 @@ class Files(fixture.Folder):
         path = self.folder / "packed.litertlm"
         fixture.Models.command(self, "model", self.folder, path, "--form", DENSE, "--bits", "8", "--threads", "1", "--context", "256", "--no-test")
         new = self.folder / "short.litertlm"
-        fixture.Models.command(self, "file", path, new, "--form", SHORT, "--form", DENSE, "--no-test", "--threads", "1")
+        fixture.Models.command(self, "file", path, new, "--form", SHORT, "--form", DENSE, "--form", "activations.fp32", "--no-test", "--threads", "1")
         changed = read_lm.read(new)
         part = changed.experts.parts["decode"][1]
         np.testing.assert_array_equal(part.moe.inputs[-1].values().ravel(), [2.5/16] * 8 + [1/16, 1/16])

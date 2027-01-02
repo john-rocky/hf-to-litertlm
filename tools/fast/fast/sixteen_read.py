@@ -9,6 +9,7 @@ from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
 
 from . import pieces, progress, reading
 from .chat_template import parts
+from .given import opened
 from .template_render import TemplateError, render
 from .check_original import in_own_process
 from .check_text import Vocabulary
@@ -57,6 +58,7 @@ def vocabulary(container):
 
 def samples(container, slots, short=False):
     """Two finished chats and three texts. Keep the ids for a later GPU comparison."""
+    slots = opened(slots)
     vocab, cut, template = vocabulary(container)
     texts = json.loads(Path(__file__).with_name("sample_text.json").read_text("utf8"))
     pieces = {}
@@ -108,7 +110,7 @@ class Reading:
             self.runtime += " (approximate tokenizer)"
             progress.say("tokens    using the file vocabulary, check the token hashes before comparing readings")
         self.ids, self.ends, self.logs = {}, {}, {}
-        room = min(slots, reading.TOKENS)
+        room = min(opened(slots), reading.TOKENS)
         for p, (own, before, rest) in zip(self.pieces, cut, strict=True):
             name = p["id"]
             if own:

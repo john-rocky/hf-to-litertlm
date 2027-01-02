@@ -107,6 +107,8 @@ OTHER_LAYERS = {  # the tensors of a layer, or of each layer, as the author of t
     "hunyuan_v1_dense": FRONT | ATTENTION | FEED | {"self_attn.query_layernorm.weight": (WIDTH,), "self_attn.key_layernorm.weight": (WIDTH,)},
     "olmo2": BEHIND | ATTENTION | FEED | WHOLE_NORMS,
     "olmo3": BEHIND | ATTENTION | FEED | WHOLE_NORMS,
+    "spark2_5": FRONT | FEED | {"self_attn.q_k_v_proj.weight": ((HEADS + 2 * KEYS) * 32, HIDDEN),
+                               "self_attn.g_proj.weight": (HEADS, HIDDEN), "self_attn.out_proj.weight": (HIDDEN, HEADS * 32)},
     "granitemoehybrid": FRONT | ATTENTION | {"shared_mlp.input_linear.weight": (2 * FFN, HIDDEN), "shared_mlp.output_linear.weight": (HIDDEN, FFN)},
     "phi3": FRONT
     | {"self_attn.qkv_proj.weight": (Q[0] + 2 * K[0], HIDDEN), "self_attn.o_proj.weight": Q[::-1]}
@@ -139,7 +141,8 @@ def shapes(kind):
         return {k: x.shape for k, x in EXAMPLE.items()}
     layers = OTHER_LAYERS.get(kind, FRONT | ATTENTION | FEED)
     last = "model.embedding_norm.weight" if kind in ("lfm2", "lfm2_moe", "lfm3") else "model.norm.weight"
-    found = {"model.embed_tokens.weight": (VOCAB, HIDDEN), last: (HIDDEN,), "lm_head.weight": (VOCAB, HIDDEN)}
+    table = "model.embedding.weight" if kind == "spark2_5" else "model.embed_tokens.weight"
+    found = {table: (VOCAB, HIDDEN), last: (HIDDEN,), "lm_head.weight": (VOCAB, HIDDEN)}
     return found | {f"model.layers.{i}.{name}": shape for i in range(LAYERS) for name, shape in (layers[i] if isinstance(layers, list) else layers).items()}
 
 
@@ -357,6 +360,25 @@ class EveryType(Folder):
 
 
 class Settings(Folder):
+    def test_yarn_ignores_attn_factor(self):
+        rope = YARN | dict(factor=4.)
+        plain = read_settings(write_original(self.folder, "qwen3", rope_scaling=rope))[2]
+        self.assertAlmostEqual(plain.rope_gain, 1 + .1 * np.log(4))
+        for key in ("rope_scaling", "rope_parameters"):
+            extra = rope | dict(attn_factor=.8)
+            self.assertEqual(read_settings(write_original(self.folder, "qwen3", **{key: extra}))[2], plain)
+            both = extra | dict(attention_factor=1.2)
+            self.assertEqual(read_settings(write_original(self.folder, "qwen3", **{key: both}))[2].rope_gain, 1.2)
+            self.assertRaisesRegex(Refused, "attn_factor", read_settings, write_original(self.folder, "llama", **{key: extra}))
+        legacy = dict(type="yarn", factor=4., original_max_position_embeddings=4096, attn_factor=.9)
+        new = dict(rope_type="yarn", factor=4., original_max_position_embeddings=4096)
+        folder = write_original(self.folder, "qwen3", rope_scaling=legacy, rope_parameters=new)
+        self.assertEqual(read_settings(folder)[2], plain)
+        folder = write_original(self.folder, "qwen3", rope_scaling=legacy, rope_parameters=new | dict(attention_factor=.9))
+        self.assertRaisesRegex(Refused, "attention_factor", read_settings, folder)
+        for wrong in (dict(rope_type="default", attn_factor=.8), rope | dict(attn_factor=True), rope | dict(unknown=1)):
+            self.assertRaises(Refused, read_settings, write_original(self.folder, "qwen3", rope_scaling=wrong))
+
     def test_yarn_needs_whole_pairs(self):
         for kind in ("ministral3", "olmo3"):
             with self.subTest(kind=kind), self.assertRaisesRegex(Refused, "even"):
@@ -408,6 +430,15 @@ class Settings(Folder):
         twice = dict(ffn_hidden_size=FFN, head_dim=WIDTH, kv_channels=WIDTH, num_query_groups=KEYS, rotary_base=10000.0, seq_length=8192)
         self.assertEqual(read_settings(write_original(self.folder, "llama", **twice))[2], read_settings(write_original(self.folder, "llama"))[2])
         self.assertRaisesRegex(Refused, "holds ffn_hidden_size,", read_settings, write_original(self.folder, "llama", **twice | {"ffn_hidden_size": FFN + 1}))
+
+    def test_llama_length_comes_from_positions(self):
+        plain = read_settings(write_original(self.folder, "llama", max_position_embeddings=512))[2]
+        for length in (256, 512, 1024):
+            folder = write_original(self.folder, "llama", max_position_embeddings=512, max_sequence_length=length)
+            self.assertEqual(read_settings(folder)[2], plain)
+            self.assertRaisesRegex(Unusable, "512", read_settings, folder, 1024)
+        for kind, length in (("llama", True), ("llama", -1), ("qwen3", 8192)):
+            self.assertRaisesRegex(Refused, "max_sequence_length", read_settings, write_original(self.folder, kind, max_sequence_length=length))
 
     def test_remarks_are_told_and_change_nothing(self):
         write_original(self.folder, "llama", trained_with="some tool", another_switch=False, unsloth_version="2025.1", dropout=0.1)

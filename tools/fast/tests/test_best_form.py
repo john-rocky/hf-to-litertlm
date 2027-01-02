@@ -23,6 +23,8 @@ class Best(unittest.TestCase):
     def setUp(self):
         self.parser = argparse.ArgumentParser()
         model.add_model_command(self.parser.add_subparsers())
+        self.enterContext(patch.object(choosing, "free_gpu", return_value=None))
+        self.enterContext(patch("fast.parallel.available", return_value=80 << 30))
         self.enterContext(patch.object(choose_steps, "program", return_value=[sys.executable, "-B", "-S", CHILD]))
         self.enterContext(patch.object(model, "need_runtime"))
         self.enterContext(patch.object(best_form, "try_it", return_value=["talk to it"]))
@@ -67,6 +69,22 @@ class Best(unittest.TestCase):
                 self.assertNotIn("fit", self.calls())
                 self.assertIn("written   " + str(self.new), self.said.getvalue())
                 self.assertTrue(opened_on_gpu(self.a.report["test"]["checks"]))  # what the second file, with drafts, goes by
+
+    def test_open_context(self):
+        from tests.test_original import write_original
+
+        for word, case in (("open:256", "first"), ("open", "plain"), ("open:4096", "none")):
+            self.start(case)
+            write_original(self.model, "olmo3", head_dim=256)
+            with patch.object(choosing, "settings", wraps=choosing.settings) as settings:
+                self.assertEqual(self.run_model("--context", word), 0)
+            if word == "open:256":
+                self.assertEqual(self.calls(), ["careful"])
+            self.assertTrue(settings.called)
+            for call in settings.call_args_list:
+                self.assertEqual(str(call.args[0].context), word)
+                words = call.args[0].more
+                self.assertEqual(words[words.index("--context") + 1], word)
 
     def test_trials_get_no_second_file(self):
         for name in ("careful", "row", choosing.AGAIN):
@@ -180,13 +198,40 @@ class Best(unittest.TestCase):
             (self.model / "config.json").write_text(json.dumps({"model_type": kind, "vision_config": {}}))
             self.assertIsNone(best_form.forms(self.model, a), kind)
         (self.model / "config.json").write_text('{"model_type": "llama"}')
-        for mixture, tried in ((None, ["row", "down"]), (object(), ["fit"])):
-            with patch("fast.read_hf.read_settings", return_value=(None, None, argparse.Namespace(mixture=mixture))):
+        for mixture, why, tried in ((None, None, ["row", "down"]), (None, "a norm stands behind", ["row", "down", "fit"]), (object(), None, ["fit"])):
+            with patch("fast.read_hf.read_settings", return_value=(None, None, argparse.Namespace(mixture=mixture))), patch("fast.spread.fits", return_value=why):
                 self.assertEqual(best_form.forms(self.model, a), tried)
                 # A text model that came with an encoder for pictures: the file holds its text part alone, and so do the files that are compared.
                 for kind in ("qwen3_5", "qwen3_vl", "mistral3", "lfm2_vl"):
                     (self.model / "config.json").write_text(json.dumps({"model_type": kind, "vision_config": {}}))
                     self.assertEqual(best_form.forms(self.model, a), tried, kind)
+
+    def test_models_that_do_not_take_the_spread(self):
+        """A light form of such a model is written without it; before, `model` refused every one."""
+        from tests.test_original import write_original
+
+        for kind, turns in (("olmo3", False), ("lfm3", False), ("qwen3", True)):
+            with self.subTest(kind=kind):
+                self.start()
+                write_original(self.model, kind)
+                a = argparse.Namespace(context=None, threads="2", kv_cache=None, cpu=False)
+                a.turns = choosing.turns(self.model, a)
+                self.assertEqual(a.turns, turns)
+                self.assertEqual("--spread" in choosing.settings(a, "row"), turns)
+                self.assertEqual(best_form.forms(self.model, a), ["row", "down"] if turns else ["row", "down", "fit"])
+
+    def test_one_query_per_key(self):
+        from tests.test_original import write_original
+
+        self.start()
+        for heads in (4, 1, 2):
+            write_original(self.model, "olmo3", num_key_value_heads=heads)
+            a = argparse.Namespace(context=None, threads=2, kv_cache=None, cpu=False)
+            a.turns = choosing.turns(self.model, a)
+            for form in ("row", "down"):
+                words = choosing.settings(a, form)
+                self.assertNotIn("--spread", words)
+                self.assertEqual("attention.rows" in words, heads == 2)
 
     def test_name_of_the_type(self):
         """The name goes into every file when the runtime then reads the calls of the template, and never against the user's word."""
@@ -275,8 +320,27 @@ class Best(unittest.TestCase):
         with patch.object(best_form.Best, "choose", finish):
             self.assertEqual(self.run_model(), 0)
         self.assertEqual((work / "notes").read_text(), "mine")
-        self.assertEqual([p.name for p in work.rglob("*") if p.is_file() and p.name != "notes"], ["other"])
+        self.assertEqual({p.name for p in work.rglob("*") if p.is_file()}, {"notes", "other", "steps.json", ".choose.lock"})
+        self.assertEqual(self.run_model(), 0)
         self.assertIn(str(work), self.said.getvalue())
+
+    def test_new_gone_after_partial_cleanup(self):
+        self.start("no gpu")
+        work = Path(str(self.new) + ".work")
+        note = work / ".DS_Store"
+        cleanup = choose_steps.Work.cleanup
+
+        def leave_note(run):
+            note.write_bytes(b"mine")
+            cleanup(run)
+
+        with patch.object(choose_steps.Work, "cleanup", leave_note):
+            self.assertEqual(self.run_model(), 0)
+        self.new.unlink()
+        self.assertEqual(self.run_model(), 0)
+        self.assertEqual(self.calls(), ["careful", "careful"])
+        self.assertEqual(note.read_bytes(), b"mine")
+        self.assertTrue(self.new.is_file())
 
     def test_original_follows_weights(self):
         self.start("stop timing")
@@ -516,6 +580,26 @@ class Best(unittest.TestCase):
         self.start("slow turn")
         self.assertEqual(self.run_model(), 0)
         self.assertEqual(self.told()["choice"]["selected"], "down")
+
+    def test_pair_timeout(self):
+        self.start("pair timeout")
+        normal = choose_steps.limit_for
+
+        def limit(words, automatic, cpu_retry):
+            if words[0] == "ask" and "row-" in words[1]:
+                return 8  # a crowded machine needs seconds to start a child
+            return normal(words, automatic, cpu_retry)
+
+        with patch.object(choosing, "free_gpu", return_value=80 << 30), patch.object(choose_steps, "limit_for", limit):
+            self.assertEqual(self.run_model("--no-command"), 0)
+        choice = self.told()["choice"]
+        self.assertEqual(choice["selected"], "careful")
+        self.assertIn("in time", choice["reason"])
+        self.assertGreater(choice["seconds_by_part"]["read-careful-1 and read-row-1"], 0)
+        self.assertGreater(choice["seconds_by_part"]["ask-careful-1 and ask-row-1"], 0)
+        self.assertEqual(self.calls().count("ask-row-1"), 1)
+        self.assertNotIn("questions-row-1", self.calls())
+        self.assertFalse(Path(str(self.new) + ".work").exists())
 
     def test_build_measurements(self):
         self.start("measure")

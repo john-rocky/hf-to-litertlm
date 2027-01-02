@@ -30,11 +30,12 @@ BATCH = 4096  # rows of the vocabulary at once
 
 
 def conversations(meta, pieces):
-    if not meta.jinja_prompt_template:
+    template = chat_template.stored(meta)
+    if not template:
         raise Refused("The file has no chat template. Make it again with a template for this model.")
 
     def prompt(messages, **context):
-        return chat_template.render(meta.jinja_prompt_template, chat_template.parts(messages), **context)
+        return chat_template.render(template, chat_template.parts(messages), **context)
 
     try:
         chat = SimpleNamespace(prompt=prompt)

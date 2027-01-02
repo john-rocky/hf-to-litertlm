@@ -37,6 +37,14 @@ def selection(graph, sub, op, made, attrs, product):
     k = int(sub.tensors[ids].shape[-1])
     n = attrs["num_experts"] - (attrs["num_active_experts"] - k)
     choice = Choice(made, ids, n, graph, sub)
+    if choice.real != n:
+        if product is None:
+            raise Refused("The padded router needs a single projection.")
+        matrix = graph.matrix(sub, product)
+        fill = slice(choice.real, n)
+        if (matrix.bits != 8 or matrix.block or matrix.bias is not None or matrix.rows not in (n, n + 4)
+                or matrix.codes[fill].any() or not np.all(matrix.scales[fill] == 1)):
+            raise Refused("Use zero router rows with scale one for the unused experts.")
     choice.cut = None
     if product is not None and sub.tensors[product.inputs[1]].shape[0] == n + 4:
         choice.cut = choice.gate(product, sub.operators)
@@ -181,6 +189,8 @@ def fingerprints(graph, checked):
             scheduled, bias = bool(getattr(graph.file, "blocks", "")), None
             if (product := router(graph, sub, op, made)) is not None:
                 choice = None if scheduled else selection(graph, sub, op, made, attrs, product)
+                if choice and choice.real != choice.n:
+                    fields.append(choice.real)
                 if choice and choice.correction is not None:
                     bias = graph.constant(sub.tensors[choice.correction])
                 m = graph.matrix(sub, product)

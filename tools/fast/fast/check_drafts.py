@@ -622,7 +622,7 @@ def _main(path, backend, threads, mode):
     if backend == "cpu":
         where, more = lm.Backend.CPU(thread_count=int(threads)), {"enable_ynnpack": needs_ynnpack(path)}
     file = File(path)
-    room = min(CONTEXT, opened(file.decoder.slots()) if mode.startswith("copy_") else file.decoder.slots())
+    room = min(CONTEXT, opened(file.decoder.slots()))
     tasks = COPY_TASKS if mode.startswith("copy_") else TASKS
     mode = mode.removeprefix("copy_")
     drafts = lm.SpeculativeDecodingConfig(mode=getattr(lm.SpeculativeDecodingMode, mode.upper()))

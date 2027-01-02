@@ -236,6 +236,14 @@ def _compare_counts(program, made, threads):
                             raise Disagree("the three updates and convolution use different mask rows")
                         continue
                     gate = source(result, "CUSTOM", i)
+                    if gate in made and program.graph.name(made[gate]) == "GATHER":
+                        op = made[gate]
+                        gate = source(gate, "GATHER")
+                        heads = program.sub.tensors[gate].shape[1]
+                        indices = program.constant(program.sub, op.inputs[1])
+                        if (op.builtinOptions.axis != 1 or op.builtinOptions.batchDims or indices is None
+                                or not np.array_equal(indices.view("<i4"), np.repeat(np.arange(heads), 5))):
+                            raise Disagree("the Mamba update must repeat each gate five times along the head axis")
                     dt = source(source(gate, "TRANSPOSE"), "MUL")
                     if source(dt, "MUL", 1) != flags:
                         raise Disagree("the Mamba update and convolution use different mask rows")

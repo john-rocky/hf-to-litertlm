@@ -192,7 +192,9 @@ class Student(Decoder):
         self.load()
 
     def packed(self, name):
-        bank = self.banks[name] = tensor_moe.tables_of(self.old.matrices[name + "_codes"], self.old.matrices[name + "_scales"], self.device)
+        real = self.original.config.mixture.experts
+        matrices = self.old.matrices
+        bank = self.banks[name] = tensor_moe.tables_of(matrices[name + "_codes"], matrices[name + "_scales"], self.device, real)
         return bank
 
     def free(self):
@@ -272,6 +274,11 @@ class Student(Decoder):
             scale = row_scales(bank).half().transpose(0, 1).contiguous().cpu().numpy()
             if not np.isfinite(scale).all():
                 raise Refused(f"The trained scales of {name} do not fit in 16 bits.")
+            table = self.old.matrices[name + "_scales"].tensor
+            if table.shape[1] != scale.shape[1]:
+                full = table.values().copy()
+                full[:, :scale.shape[1], 0] = scale
+                scale = full
             result[name + "_scales"] = scale.astype("<f2").tobytes(), b""
         print(f"codes     {moved:,} of {total:,} changed ({moved / total:.3%})", flush=True)
         return result

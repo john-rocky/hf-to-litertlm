@@ -23,6 +23,11 @@ from .reply_fields import check_draft_fields, reply_line
 from .right import ABOUT, BROKEN_WORDS, FORMAT, PREVIOUS, grade, regrade
 
 BREAKS = 3
+DIFFERENT = 5
+
+
+class DifferentRun(Unusable):
+    """The chooser can try again without the copied replies."""
 
 
 def names_of(text):
@@ -191,7 +196,14 @@ def _part(path, part, header=None):
         with ExitStack() as files:
             if os.name == "nt":
                 # Windows needs the part closed before it can be renamed.
-                lock = files.enter_context(_plain_file(part.with_suffix(".part.lock")))
+                name = part.with_suffix(".part.lock")
+                if os.environ.get("FAST_CHOICE_OUTPUT") == str(path):
+                    from .original_side import remember
+
+                    lock = files.enter_context(name.open("x+b"))
+                    remember(part.parent, name, name)
+                else:
+                    lock = files.enter_context(_plain_file(name))
                 _lock(lock, part)
                 _occupied(path)
             if header is not None:
@@ -200,6 +212,10 @@ def _part(path, part, header=None):
                     fresh = Path(folder, "header")
                     with fresh.open("xb") as stream:
                         _save(stream, header)
+                    if os.environ.get("FAST_CHOICE_OUTPUT") == str(path):
+                        from .original_side import remember
+
+                        remember(part.parent, part, fresh)
                     give_name(fresh, part)
             with _plain_file(part) as stream:
                 if os.name != "nt":
@@ -274,13 +290,21 @@ def _same(before, after, part):
     if before.get("drafts", False if drafts is not None else None) is not drafts:
         fields.append("drafts")
     if fields:
-        raise _take_away(part, f"the run differs in {', '.join(fields)}")
+        raise DifferentRun(f"Take {part} away or choose another name because the run differs in {', '.join(fields)}.")
 
 
 def _save(stream, row):
     stream.write(json.dumps(row).encode() + b"\n")
     stream.flush()
     os.fsync(stream.fileno())
+    if output := os.environ.get("FAST_CHOICE_OUTPUT"):
+        from .original_side import remember
+
+        part = Path(output + ".part")
+        if part.is_file() and os.path.samestat(os.fstat(stream.fileno()), part.lstat()):
+            remember(part.parent, part, part)
+            if "asked" in row or "stopped" in row:
+                remember(part.parent, Path(output), part)
 
 
 def _resume(lines, plan, part):
@@ -356,6 +380,16 @@ def _worker_rows(stream, path, stamp, pending):
         raise
 
 
+def peer_of(files, path):
+    if path.suffix == ".litertlm" and (connection := os.environ.get("FAST_ASK_PAIR")):
+        from .stop_early import Together
+
+        side, reader, writer = connection.split()
+        incoming = files.enter_context(os.fdopen(int(reader), "rb"))
+        outgoing = files.enter_context(os.fdopen(int(writer), "wb", buffering=0))
+        return Together(incoming, outgoing, side == "new")
+
+
 def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=None, tokens=None, template=None, drafts=False, report=None, against=None):
     """Ask the selected questions and give the file its name when all replies are in it."""
     if os.path.basename(out) == "":
@@ -365,12 +399,14 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=None, 
     part = Path(str(out) + ".part")
     _occupied(out)
     if against is not None:
-        from .stop_early import Against, order
+        from .stop_early import Against
 
         if path.suffix != ".litertlm" or path.is_dir():
             raise Unusable("Use --against with a packaged .litertlm file.")
         Against(against, sets, first)  # it has to be readable before the model opens
     with ExitStack() as files:
+        peer = peer_of(files, path)
+        candidate = against is not None or peer and peer.candidate
         lines, end, starts = [], 0, 0
         if os.path.lexists(part):
             stream = files.enter_context(_part(out, part))
@@ -421,8 +457,10 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=None, 
                     settings["think"] = None
                 ready = plan = worker.ready["ready"]
                 places = None
-                if against is not None:
-                    places, watch = order(ready), Against(against, sets, first)
+                if candidate:
+                    from .stop_early import order
+
+                    places = order(ready)
                     plan = [ready[i] for i in places]
                 header = settings | {key: worker.ready[key] for key in ("dated", "questions_sha256")} | {"gpu": worker.gpu}
                 if "set_sha256" in worker.ready:
@@ -430,6 +468,7 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=None, 
                 if "embedded_template" in worker.ready:
                     header["embedded_template"] = worker.ready["embedded_template"]
                 if against is not None:
+                    watch = Against(against, sets, first)
                     watch.check(header, plan)
                 add_digests = bool(lines) and "set_sha256" in header and "set_sha256" not in lines[0]
                 update_mode = bool(lines) and ("drafts" in header) != ("drafts" in lines[0])
@@ -476,6 +515,8 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=None, 
                     # Keep the count until a reply is ready.
                     _save(stream, {"starting": starts})
                 why = next(filter(None, map(watch.sees, rows)), None) if against is not None else None
+                if peer:
+                    why = peer.check(header, plan, rows)
                 if rows and not crashes and not ended:
                     progress.say(f"resuming  {part} after {len(rows)} of {len(plan)} questions")
                 for group in () if why else worker.groups(len(rows), places) if places else worker.groups(len(rows)):
@@ -508,9 +549,12 @@ def ask(path, out, sets=DEFAULTS, first=None, cpu=False, threads=8, think=None, 
                         raise Unusable(f"Run ask again to go on after errors on {', '.join(errors)}.")
                     broken = sum("error" in row for row in rows) if day else 0
                     if broken > max(BREAKS, len(plan) // 100):
-                        if against is None:
+                        if not candidate:
                             raise Unusable(f"The runtime failed on {broken} of {len(rows)} replies.")
-                        why = why or f"The runtime failed on {broken} of {len(rows)} replies"
+                        if os.environ.get("FAST_ASK_AUTOMATIC") == "1":
+                            why = why or f"The runtime failed on {broken} of {len(rows)} replies"
+                    if peer and not why:
+                        why = peer.check(header, plan, rows)
                     if group[-1] is None:
                         crashes.append(question["id"])
                         progress.say(f"broken    the runtime stopped while answering {question['id']}")
@@ -598,7 +642,13 @@ def _run(a):
     print(f"questions {sum(sizes.values())} ({counts}), requested token cap {limits}", flush=True)
     think = {"on": True, "off": False}.get(a.think, a.think)
     report = {}
-    rows = ask(a.file, a.replies, sets, a.first, a.cpu, a.threads, think, a.tokens, a.template, a.drafts, report, getattr(a, "against", None))
+    try:
+        rows = ask(a.file, a.replies, sets, a.first, a.cpu, a.threads, think, a.tokens, a.template, a.drafts, report, getattr(a, "against", None))
+    except DifferentRun:
+        if not os.environ.get("FAST_ASK_DAY"):
+            raise
+        print("The saved settings differ. Keeping the old replies and starting a fresh run.", file=sys.stderr)
+        return DIFFERENT
     print(BROKEN_WORDS)
     for name in sets:
         found = [row for row in rows if row["set"] == name]

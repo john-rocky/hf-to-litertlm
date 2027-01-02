@@ -1,6 +1,6 @@
 """Propose a decoder for a local config.json by running the installed Transformers class on CPU.
 
-Run python -m fast.describe FOLDER in an environment with the fast dependencies, torch and transformers.
+Run fast.py describe FOLDER with PyTorch and Transformers installed.
 The command uses random weights and never imports code from FOLDER. Review the proposed decoder before using it.
 """
 import argparse
@@ -221,7 +221,7 @@ def describe(original, audit=None):
 
 def add_describe_command(parsers):
     parser = parsers.add_parser("describe", description=__doc__, help="try to infer a decoder with the installed Transformers library")
-    parser.add_argument("folder", type=Path)
+    parser.add_argument("folder", type=Path, metavar="FOLDER", help="the local folder with the model's config.json")
     parser.set_defaults(run=run)
 
 

@@ -73,6 +73,7 @@ def other_sizes(c, *, proof=True):
         wide.update((2 * c.hidden, 3 * c.hidden, c.conv_length, c.conv_length - 1))
     if c.mamba_heads:
         wide.update((c.mamba_heads, c.mamba_width, c.mamba_heads * c.mamba_width, c.state_size, c.mamba_width * c.state_size, c.channels))
+        wide.update(c.mamba_state)
     if c.blocks:
         wide.update((c.groups, c.groups * c.state_size, c.mamba_heads * c.mamba_width // c.groups))
         if proof and c.mamba_heads:  # where the time steps begin in the joined input, and its width
@@ -93,7 +94,7 @@ def proof_sizes(c):
     sizes = other_sizes(c)
     if c.mixture:
         m = c.mixture
-        sizes.update((m.width, m.experts, m.chosen, m.experts + m.inside, m.chosen + m.inside, c.shared_width, 2 * c.shared_width))
+        sizes.update((m.width, m.padded, m.chosen, m.padded + m.inside, m.chosen + m.inside, c.shared_width, 2 * c.shared_width))
     return sizes
 
 

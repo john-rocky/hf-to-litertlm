@@ -14,8 +14,8 @@ def add_model_command(parsers):
 
     p = parsers.add_parser("model", help="write a file from the original model", description=description.splitlines()[0])
     add_model_options(p)
-    p.add_argument("--quick", action="store_true", help="with --bits 4 and no form named, write one careful file at once. Without it the command tries faster forms first, "
-                   "compares them with the careful file on your GPU, and delivers the first that keeps its answers")
+    p.add_argument("--quick", action="store_true", help="with --bits 4 and no form named, write one careful file at once. Without it the command tries faster forms first and "
+                   "compares them with the careful file on your GPU")
     p.add_argument("--device", choices=("auto", "cpu", "cuda", "mps"), default="auto",
                    help="read and round by text on this device. auto (default) takes a GPU that PyTorch can use, else the processor. "
                    "For a GPU add --with torch to uv run. After a stop the same command goes on from NEW.litertlm.layers")

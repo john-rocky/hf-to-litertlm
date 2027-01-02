@@ -1,4 +1,4 @@
-"""Run one child at a time and save the evidence needed to pick up after a stop."""
+"""Run the children and save the evidence needed to pick up after a stop."""
 import errno
 import hashlib
 import json
@@ -6,33 +6,81 @@ import math
 import os
 import platform
 import re
+import secrets
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
-from contextlib import contextmanager, suppress
+from collections import Counter, deque
+from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass
 from datetime import date
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from . import __version__, interrupted, original_side, progress
+from .asking import DIFFERENT
 from .check import _own_process
+from .check_stopped import software_adapter
 from .errors import Unusable
 from .names import failed_name, waiting_name
-from .publish import give_name, is_still, staging_directory
+from .publish import CannotReserve, give_name, is_still, staging_directory
 from .report import tool
 
 FAST = Path(__file__).resolve().parents[1] / "fast.py"
 NO_SPACE = re.compile(rf"no space left|\bENOSPC\b|\[Errno {errno.ENOSPC}\]|disk is full|not enough room in", re.I)
+MARKER = re.compile(r"\.choose-[0-9a-f]{32}")
 LITTLE = 1 << 26  # with fewer bytes free, a child that failed most likely found no room to write
 OUTSIDE = {end for number in (1, 2, 15) for end in (-number, 128 + number)}  # hang-up, Ctrl-C and terminate; a crash has other signals
 
 
+@dataclass
+class Job:
+    spec: dict
+    words: list
+    output: str
+    last: dict | None
+
+    @property
+    def done(self):
+        return bool(self.last and self.last["done"])
+
+    def resume(self):
+        self.last = self.last | {"done": False, "interrupted": True}
+
+
+class CancelPeer(Exception):
+    """The reference failed. Keep the candidate's prefix without charging a retry."""
+
+
 class NoComparison(Unusable):
     """The careful file passed but a comparison could not finish."""
+
+
+def limit_for(words, automatic, cpu_retry):
+    kind = words[0]
+    if kind == "benchmark" and words[3] == "gpu":
+        from .check_opens import _timeout
+
+        return 2 * _timeout(Path(words[1]).stat().st_size)
+    if kind in ("ask", "read") and "--cpu" not in words:
+        return 7 * 86400 if kind == "ask" else 86400
+    if automatic and kind == "model" and not cpu_retry:
+        return 7 * 86400
+
+
+def connections(stack):
+    def pipe():
+        reader, writer = os.pipe()
+        return stack.enter_context(os.fdopen(reader, "rb")), stack.enter_context(os.fdopen(writer, "wb"))
+
+    forward, send = pipe()
+    back, answer = pipe()
+    return (back, send), (forward, answer)
 
 
 def program(kind):
@@ -41,9 +89,37 @@ def program(kind):
     return [sys.executable, "-B", FAST]
 
 
+@contextmanager
+def benchmark_log(kind, out, step):
+    if kind != "benchmark":
+        yield None
+        return
+    path = out.with_suffix(".log")
+    with path.open("x+b") as log:
+        try:
+            yield log
+        finally:
+            log.seek(0)
+            if step.get("exit") == 0 and (driver := software_adapter(log.read().decode("utf-8", "replace"))):
+                step["exit"] = 1
+                log.seek(0, os.SEEK_END)
+                log.write(f"\n{driver} computes on the CPU and says nothing about the speed of a GPU.\n".encode())
+            if step.get("exit") != 0:
+                log.seek(0)
+                sys.stderr.write(b"".join(deque(log, 20)).decode("utf-8", "replace"))
+            if "outputs" in step:
+                info = os.fstat(log.fileno())
+                log.seek(0)
+                step["outputs"][str(path)] = {"id": [info.st_dev, info.st_ino], "sha256": hashlib.file_digest(log, "sha256").hexdigest()}
+
+
 def identity(path):
     s = path.lstat()
     return [s.st_dev, s.st_ino]
+
+
+def journal_id(record):
+    return [identity(record.parent), identity(record)]
 
 
 def read_json(path):
@@ -60,6 +136,44 @@ def reply_header(path):
             return {}
 
 
+def complete(report, words, inputs, runtime, day):
+    """Check a published reading or full set of replies without opening the runtime."""
+    from . import beside, pieces, questions, right
+
+    def option(name, default=None):
+        return words[words.index(name) + 1] if name in words else default
+
+    model = Path(words[1])
+    expected = dict(file=model.name, bytes=model.stat().st_size, sha256=inputs[words[1]],
+                    backend="cpu" if "--cpu" in words else "gpu", runtime=f"LiteRT-LM {runtime}")
+    if words[0] == "read":
+        data = beside._load(report)
+        given, number = pieces.load(words[2])
+        expected.update(set=number, pieces_sha256=pieces.digest(given), in_front="")
+        rows = data["pieces"]
+        if [(r["id"], r["kind"]) for r in rows] != [(p["id"], p["kind"]) for p in given]:
+            return False
+        if not all(data.get(k) for k in beside.SAID):
+            return False
+        if any(len(r["scores"]) != r["rest"][0] or not all(-1e39 < x <= 0 for x in r["scores"]) for r in rows):
+            return False
+    else:
+        data, rows = right.load(report)
+        expected.update(machine=platform.machine(), system=platform.system(), threads=int(option("--threads", 8)),
+                        sets=option("--sets", ",".join(questions.DEFAULTS)).split(","), first=int(option("--first", 0)) or None,
+                        tokens=int(option("--tokens", 0)) or None, template=None)
+        fields = ("id", "set", "answer", "prompt_sha256", "prompt_tokens", "limit")
+        rows.sort(key=lambda r: (data["sets"].index(r["set"]), int(r["id"].rsplit("-", 1)[1])))
+        expected["prompts_sha256"] = questions.digest([{k: r[k] for k in fields if k in r} for r in rows])
+        if data.get("drafts"):
+            return False
+        if data["dated"]:
+            expected["day"] = day
+        if data["think"] is not None:
+            expected["think"] = "--think" in words
+    return all(data[k] == v for k, v in expected.items())
+
+
 def flush(stream):
     stream.flush()
     os.fsync(stream.fileno())
@@ -72,6 +186,17 @@ def sync_folder(folder):
             os.fsync(fd)
         finally:
             os.close(fd)
+
+
+def marker():
+    return ".choose-" + secrets.token_hex(16)
+
+
+def clear_claim(path, claim):
+    if claim and path.is_symlink():
+        saved = path.lstat()
+        if os.readlink(path) == claim and is_still(saved, path):
+            path.unlink()
 
 
 @contextmanager
@@ -87,17 +212,25 @@ def working(folder, arguments):
         folder = folder.resolve()  # mkdtemp returns names without "..", and remove() compares them with this one
         lock = folder / ".choose.lock"
         fresh = not lock.exists()
-        if lock.is_symlink() or fresh and any(folder.iterdir()) or not fresh and (not lock.is_file() or lock.stat().st_size):
+        if lock.is_symlink() or fresh and any(folder.iterdir()) or not fresh and not lock.is_file():
             raise Unusable(f"Give an empty folder for --work because {folder} holds other files.")
         with lock.open("x+b" if fresh else "r+b") as stream:
             try:
                 _lock(stream, lock)
             except Unusable:
                 raise Unusable(f"Another run is using {folder}.") from None
+            if fresh and os.name == "posix":
+                stream.write(marker().encode())
+                flush(stream)
+                stream.seek(0)
+            claim = stream.read(41).decode("ascii") if os.name == "posix" else ""
+            if (claim and not MARKER.fullmatch(claim)) or (os.name == "nt" and lock.stat().st_size):
+                raise Unusable(f"Give an empty folder for --work because {folder} holds other files.")
             mine = os.fstat(stream.fileno())
             if not is_still(mine, lock):
                 raise Unusable(f"Another run is using {folder}.")
-            yield Work(folder, arguments, mine, fresh)
+            work = Work(folder, arguments, mine, fresh, claim)
+            yield work
     except PackageNotFoundError:
         raise Unusable("Install the released runtime to time and test both files.") from None
     except (ValueError, KeyError, TypeError, IndexError, AttributeError) as why:
@@ -109,16 +242,21 @@ def working(folder, arguments):
 
 
 class Work:
-    def __init__(self, folder, arguments, lock, fresh):
+    adapter = None
+
+    def __init__(self, folder, arguments, lock, fresh, claim=None):
+        self.claim = claim
         self.folder, self.lock = folder, lock
         self.private = arguments.get("no_command", False)
         self.automatic = arguments.get("automatic", False)
         self.path = folder / "steps.json"
+        self.journal = f".journal-{claim or lock.st_ino}-"
         self.hashes = {}
         self.observed = {}
         self.versions = {"tool": __version__, "runtime": version("litert-lm-api")}
         machine = [platform.node(), platform.system(), platform.machine()]
         header = {"format": 1, "arguments": arguments, "machine": machine, **self.versions}
+        clear_claim(self.path, claim)
         if self.path.is_symlink():
             raise Unusable(f"Give a work folder without a link at {self.path}.")
         self.record = self.path.lstat() if self.path.exists() else None
@@ -142,6 +280,7 @@ class Work:
         source = tool()["sha256"]
         if self.data.setdefault("tool_sha256", source) != source:
             raise Unusable(f"The tool changed, so use its previous version or start in another work folder.")
+        self.clear_journals()
         self.steps = self.data["steps"]
         self.latest = {s["key"]: s for s in self.steps}
         self.after = lambda: None
@@ -153,16 +292,35 @@ class Work:
                 del self.latest[key]
                 self.data["dropped"].pop(key, None)
 
+    def clear_journals(self):
+        for folder in self.folder.glob(self.journal + "*"):
+            if not re.fullmatch("[a-z0-9_]{8}", folder.name.removeprefix(self.journal)) or folder.is_symlink() or not folder.is_dir():
+                continue
+            record = folder / "record"
+            if list(folder.iterdir()) == [record] and not record.is_symlink() and record.is_file():
+                before = record.lstat()
+                try:
+                    saved = read_json(record)
+                except (OSError, ValueError, RecursionError):
+                    saved = None
+                if (isinstance(saved, dict) and saved.get("run") == self.data["run"]
+                        and saved.get("journal_id") == journal_id(record) and is_still(before, record)):
+                    record.unlink()
+                    folder.rmdir()
+                    continue
+            print(f"Check the unrecognized journal in {folder} before removing it.", flush=True)
+
     def save(self):
         if hasattr(self, "started"):
             self.data["seconds"] = self.elapsed()
-        with staging_directory(self.path, prefix=".journal-") as (folder, install):
+        with staging_directory(self.path, prefix=self.journal) as (folder, install):
             temporary = Path(folder) / "record"
             with temporary.open("x", encoding="utf-8") as out:
-                json.dump(self.data, out, indent=1)
+                self.data["journal_id"] = journal_id(temporary)
+                out.write(json.dumps(self.data, indent=1))
                 flush(out)
             if self.record is None:
-                install(temporary)
+                install(temporary, self.claim)
             elif is_still(self.record, self.path):
                 os.replace(temporary, self.path)
             else:
@@ -172,6 +330,26 @@ class Work:
 
     def elapsed(self):
         return self.spent + time.monotonic() - self.started
+
+    def seconds_by_part(self):
+        """Show the shared interval once and only the time alone under each child's name."""
+        parts, unknown = Counter(), {}
+        first = None
+        for step in self.steps:
+            key = step["key"]
+            if step["seconds"] is None:
+                unknown[key] = None
+            else:
+                parts[key] += step["seconds"]
+            if not first or step.get("together") != first["key"] or first["together"] != key:
+                first = step if "together" in step else None
+                continue
+            if shared := first.get("overlap_seconds") or step.get("overlap_seconds"):
+                for child in (first, step):
+                    parts[child["key"]] -= min(shared, child["seconds"] or 0)
+                parts[first["key"] + " and " + key] += shared
+            first = None
+        return unknown | dict(+parts)
 
     def digest(self, path):
         """Read the bytes again at each start and whenever a file changes."""
@@ -207,6 +385,8 @@ class Work:
                     raise Unusable(f"{path} has changed since removal, so it stays in place.")
             elif name == step.get("removing"):
                 self.remove(step, path)
+            elif step["words"][0] == "ask" and name == step["report"] + ".part" and not os.path.lexists(path):
+                continue
             elif starting and not os.path.lexists(path):
                 complete = False
             else:
@@ -235,9 +415,11 @@ class Work:
                 folder = Path(step["folder"])
                 if folder.parent != self.folder or not folder.is_dir() or folder.is_symlink() or identity(folder) != step.get("folder_id"):
                     continue
+                if "log" in step:
+                    original_side.discard(folder, step["log"])
                 for name, record in step["outputs"].items():
                     path = Path(name)
-                    if path.parent != folder or name == step.get("removed") or not path.is_file():
+                    if record.get("recovered") or path.parent != folder or name == step.get("removed") or not path.is_file():
                         continue
                     try:
                         self.check(path, record)
@@ -259,8 +441,11 @@ class Work:
                             path.unlink()
                 if not any(folder.iterdir()):
                     folder.rmdir()
-            if is_still(self.record, self.path):
-                self.path.unlink()
+            if self.automatic and any(path not in (lock, self.path) for path in self.folder.iterdir()):
+                raise OSError
+            if not is_still(self.record, self.path):
+                raise OSError
+            self.path.unlink()
             if self.data.get("lock_id") == [self.lock.st_dev, self.lock.st_ino] and is_still(self.lock, lock):
                 lock.unlink()
             self.folder.rmdir()
@@ -268,23 +453,40 @@ class Work:
             print(f"Files left in {self.folder} could not be removed safely.", flush=True)
 
     def check_target(self, target):
+        record = self.data["published"].get(str(target), {})
+        new = str(target) == self.data["run"]["arguments"].get("new")
         if os.path.lexists(target):
-            if not (record := self.data["published"].get(str(target))):
-                raise Unusable(f"{target} is there already, so choose will leave it alone.")
-            if claim := record.get("claim"):
-                s = target.lstat()
-                if [s.st_dev, s.st_ino, s.st_mtime_ns] == claim and not s.st_size and is_still(s, target):
-                    target.unlink()
-                    return
-            self.check(target, record)
+            clear_claim(target, record.get("claim"))
+            if not os.path.lexists(target):
+                return
+            saved = target.lstat()
+            if record and stat.S_ISREG(saved.st_mode) and not saved.st_size:
+                raise Unusable(f"The empty file at {target} may be left from the stop and the same command can continue once it is moved away.")
+            source = record.get("pending")
+            if record and (not source or identity(target) == record["id"]):
+                return self.check(target, record)
+            if source or self.steps and new:
+                where = f" The finished file is at {source}." if source and Path(source).is_file() else ""
+                raise Unusable(f"{target} is there already. Move that file away and repeat the same command.{where}")
+            raise Unusable(f"{target} is there already, so choose another name.")
         elif not target.parent.is_dir():
             raise Unusable(f"Give a file in an existing folder in place of {target}.")
 
     def publish(self, target, source=None, expected=None, report=None):
         with self.staged(target, source, expected, report) as install:
             if install:
+                record = self.data["published"][str(target)]
+                if source:
+                    record["pending"] = str(source)
                 self.save()
-                install()
+                try:
+                    install()
+                except (Unusable, OSError) as why:
+                    self.check_target(target)
+                    if isinstance(why, CannotReserve) and source and source.is_file():
+                        raise Unusable(f"{why} The finished file is at {source}.") from None
+                    raise
+                record.pop("pending", None)
 
     @contextmanager
     def staged(self, target, source=None, expected=None, report=None):
@@ -296,27 +498,28 @@ class Work:
             yield None
             return
 
-        def remember(mine):
-            self.data["published"][str(target)]["claim"] = [mine.st_dev, mine.st_ino, mine.st_mtime_ns]
-            self.save()
-
+        claim = marker()
         if self.automatic and source and source.stat().st_dev == target.parent.stat().st_dev:
             # Work is beside NEW. A checked move also fits when the disk has room for only one file.
             step = next(s for s in self.steps if s.get("model") == str(source))
             record = step["outputs"][str(source)]
             if record["sha256"] != expected:
                 raise Unusable(f"The selected file changed at {source}.")
-            self.data["published"][str(target)] = record.copy()
+            self.data["published"][str(target)] = record | {"claim": claim}
 
             def move():
                 self.check(source, record)
-                give_name(source, target, remember)
+                give_name(source, target, claim)
                 sync_folder(target.parent)
 
             yield move
             return
-        with staging_directory(target, prefix=".choose-") as (folder, install):
-            temporary = Path(folder) / "copy"
+        prefix = self.data.get("stage_prefix")
+        with staging_directory(target, prefix=prefix or ".choose-") as (folder, install):
+            temporary = Path(folder) / (claim if prefix else "copy")
+            if prefix:
+                self.data["stage"] = [Path(folder).name, identity(Path(folder)), claim]
+                self.save()
             with temporary.open("xb") as out:
                 if source:
                     with source.open("rb") as given:
@@ -327,34 +530,73 @@ class Work:
             digest = self.digest(temporary)
             if source and (digest != expected or self.digest(source) != expected):
                 raise Unusable(f"The copy of {source} changed before it was complete. Check the file and repeat the command.")
-            self.data["published"][str(target)] = {"id": identity(temporary), "sha256": digest}
+            self.data["published"][str(target)] = {"id": identity(temporary), "sha256": digest, "claim": claim}
 
             def finish():
-                install(temporary, remember)
+                install(temporary, claim)
                 sync_folder(target.parent)
 
             yield finish
 
     def step(self, key, words, inputs=(), output="report.json"):
+        return self.run(self.plan(key, words, inputs, output))
+
+    def plan(self, key, words, inputs=(), output="report.json"):
         """OUTPUT and MODEL stand for new names inside a fresh private folder, ORIGINAL for the folder that all files of the work share."""
         words = list(map(str, words))
         spec = {"key": key, "words": words, "inputs": self.checkpoint(inputs) if words[0] == "model" else self.sums(inputs)}
+        if self.adapter:
+            spec["adapter"] = self.adapter
         if self.private:
             spec.update(words=words[:1], options_sha256=hashlib.sha256(json.dumps(words).encode()).hexdigest())
         last = self.latest.get(key)
-        if last and all(last[k] == v for k, v in spec.items()):
+        if last and spec.items() <= last.items():
             if last["done"]:
                 self.outputs(last)
-                progress.say(f"checked   {key}")
-                return last
-            if last["exit"] is None:
+            elif words[0] in ("read", "ask") and (last["exit"] is None or last.get("interrupted")):
+                last["interrupted"] = True
+                self.recover_report(last, words, output)
+            elif last["exit"] is None:
                 last["interrupted"] = True
                 if words[0] == "model":
                     self.recover_stop(last)
         else:
             last = None
+        return Job(spec, words, output, last)
+
+    def recover_report(self, step, words, output):
+        folder = Path(step["folder"])
+        report = folder / output
+        if folder.parent != self.folder or folder.is_symlink() or not folder.is_dir() or identity(folder) != step["folder_id"]:
+            return
+        if str(report) != step["report"] or report.is_symlink() or not report.is_file():
+            return
+        if record := step["outputs"].get(str(report)):
+            self.check(report, record)
+        before = report.lstat()
+        try:
+            if not complete(report, words, step["inputs"], step["runtime"], self.day):
+                return
+        except (Unusable, KeyError, TypeError, ValueError, IndexError, AttributeError, OverflowError):
+            return
+        if not is_still(before, report):
+            raise Unusable(f"{report} changed during recovery.")
+        sync_folder(folder)
+        if not record:
+            step["outputs"][str(report)] = {"id": identity(report), "sha256": self.digest(report), "recovered": True}
+        step.update(done=True, exit=0, seconds=None)
+        step.pop("interrupted", None)
+        self.save()
+
+    def run(self, job):
+        last, words, key = job.last, job.words, job.spec["key"]
+        if last and last.get("cancelled") and not job.done:
+            self.recover_report(last, words, job.output)
+        if job.done:
+            progress.say(f"checked   {key}")
+            return last
         while True:
-            if last and not last.get("interrupted"):
+            if last and not last.get("interrupted") and not last.get("different"):
                 if last.get("timeout") and self.automatic and words[0] != "model":
                     raise NoComparison("The GPU did not finish the comparison in time.")
                 if last["attempt"] >= 2:
@@ -368,29 +610,126 @@ class Work:
                         return last
                     raise Unusable(f"{key} stopped twice (exit {last['exit']}). See {last['folder']} and start with a new work folder.")
                 progress.say(f"again     {key} did not finish, trying once more")
-            last = self.launch(spec, output, last, words)
+            with self.running(job):
+                pass
+            last = job.last
             self.after()
+            self.check_stop(last)
             if last["done"]:
                 return last
-            if last.get("interrupted"):
-                if last.get("full"):
-                    if self.automatic and key not in ("careful", "careful-text"):
-                        raise NoComparison("The disk has too little space for the comparison.")
-                    raise Unusable(f"The disk filled up during {key}. Make room and repeat the command.")
-                raise Unusable(f"{key} was stopped from outside. Repeat the command to continue.")
+
+    def check_stop(self, last):
+        key = last["key"]
+        if last.get("interrupted"):
+            if last.get("full"):
+                if self.automatic and key not in ("careful", "careful-text"):
+                    raise NoComparison("The disk has too little space for the comparison.")
+                raise Unusable(f"The disk filled up during {key}. Make room and repeat the command.")
+            raise Unusable(f"{key} was stopped from outside. Repeat the command to continue.")
+        if last.get("timeout") and self.automatic and last["words"][0] != "model":
+            raise NoComparison("The GPU did not finish the comparison in time.")
+
+    def pair(self, jobs, live=False):
+        """One parent writes the journal. Ordinary retries run in reference order."""
+        kind = jobs[0].words[0]
+        if kind not in ("ask", "read") or any(job.words[0] != kind or "--cpu" in job.words for job in jobs):
+            raise ValueError("Only GPU readings or questions can run together.")
+        keys = [job.spec["key"] for job in jobs]
+        title = " and ".join(keys)
+        progress.step(title)
+        progress.say(f"together  {title}")
+        with suppress(CancelPeer), ExitStack() as children:
+            links = connections(children) if live else ((), ())
+            pending = {}
+            for i, job in enumerate(jobs):
+                child = children.enter_context(ExitStack())
+                link = tuple(stream.fileno() for stream in links[i])
+                process, deadline = child.enter_context(self.running(job, keys[1 - i], link, live_new=live and i == 1))
+                for stream in links[i]:
+                    stream.close()
+                pending[i] = child, process, deadline
+            self.wait_pair(jobs, pending)
+
+    def wait_pair(self, jobs, pending):
+        start = time.monotonic() if all(p.poll() is None for _, p, _ in pending.values()) else None
+        try:
+            while pending:
+                ready = [i for i, (_, process, deadline) in pending.items() if process.poll() is not None or time.monotonic() >= deadline]
+                if not ready:
+                    time.sleep(.02)
+                    continue
+                if len(pending) == 2 and start is not None:
+                    jobs[ready[0]].last["overlap_seconds"] = time.monotonic() - start
+                for i in ready:
+                    child, _, _ = pending.pop(i)
+                    child.close()
+                    self.after()
+                for i in ready:
+                    self.check_stop(jobs[i].last)
+                if pending:
+                    if 0 in ready and not jobs[0].done:
+                        raise CancelPeer
+                    progress.step(jobs[next(iter(pending))].spec["key"])
+        finally:
+            if len(pending) == 2 and start is not None:
+                jobs[0].last["overlap_seconds"] = time.monotonic() - start
+
+    def resume_replies(self, entry, last):
+        part = Path(last["report"] + ".part")
+        if not part.exists():
+            part = Path(last["report"])  # cut after rename, or the reference stopped with a different form
+        if not part.is_file() or part.is_symlink() or not part.stat().st_size:
+            return
+        if str(part) in last["outputs"]:
+            self.check(part, last["outputs"][str(part)])
+        header = reply_header(part)
+        if header and (not header.get("dated") or header.get("day") == self.day):
+            entry["resumed_from"] = self.sums([part])
+            with part.open("rb") as old, Path(entry["report"] + ".part").open("xb") as new:
+                shutil.copyfileobj(old, new)
+                flush(new)
+            folder = Path(entry["folder"])
+            if "log" in entry:
+                path = Path(entry["report"] + ".part")
+                original_side.remember(folder, path, path)
+            sync_folder(folder)
 
     def recover_stop(self, step):
-        """A child can leave its own signal number when the parent never saw the exit."""
+        """The child can finish its report before the parent sees the exit."""
         report = Path(step["report"])
-        if not report.is_file() or report.is_symlink():
+        folder = Path(step["folder"])
+        if folder.parent != self.folder or folder.is_symlink() or not folder.is_dir() or identity(folder) != step["folder_id"]:
+            return
+        if report != folder / "report.json" or report.is_symlink() or not report.is_file():
             return
         try:
-            code = read_json(report).get("exit")
+            data = read_json(report)
         except ValueError:
             return
-        if isinstance(code, int) and code >= 128:
+        code = data.get("exit") if isinstance(data, dict) else None
+        if type(code) is not int:
+            return
+        model = folder / "file.litertlm"
+        paths = {"OUTPUT": report, "MODEL": model}
+        if code >= 128:
             step["exit"] = code
-            self.finish(step, {"OUTPUT": report, "MODEL": report.parent / "file.litertlm"})
+            self.finish(step, paths)
+        elif code == 0:
+            output = data.get("output")
+            if not isinstance(output, dict) or output.get("path") != str(model) or model.is_symlink() or not model.is_file():
+                return
+            if output.get("bytes") != model.stat().st_size or output.get("sha256") != self.digest(model):
+                return
+            if step["words"][0] == "file":
+                source = data.get("input")
+                if not isinstance(source, dict) or source.get("sha256") not in step["inputs"].values():
+                    return
+            recovered = step | dict(exit=0, seconds=None, outputs={})
+            self.finish(recovered, paths)
+            if recovered["done"]:
+                step.update(recovered)
+                step.pop("interrupted", None)
+                self.save()
 
     def originals(self, inputs, attempt):
         from .text_inputs import SAMPLE
@@ -401,14 +740,44 @@ class Work:
         name = "original-" + (attempt.name if None in shared.values() else key)
         folder = self.folder / name
         caches = self.data.setdefault("original", {})
-        if name not in caches:
-            folder.mkdir(mode=0o700)
-            caches[name] = {"id": identity(folder), "files": {}, "log": original_side.start_log(folder)}
-        elif folder.is_symlink() or identity(folder) != caches[name]["id"]:
-            raise Unusable(f"The folder for the original answers changed at {folder}.")
+        if not os.path.lexists(folder):
+            caches[name] = {"id": None, "files": {}}
+            self.save()
+            try:
+                folder.mkdir(mode=0o700)
+            except FileExistsError:
+                del caches[name]
+                self.save()
+        cache = caches.get(name)
+        if cache is None or folder.is_symlink() or not folder.is_dir():
+            raise Unusable(f"Move {folder} aside and repeat the command to create the cache.")
+        if cache["id"] is None and not any(folder.iterdir()):
+            cache["id"] = identity(folder)
+            self.save()
+        if identity(folder) != cache["id"]:
+            raise Unusable(f"Check the changed cache at {folder} and use a new work folder.")
+        if "log" not in cache:
+            log = folder / ".written"
+            files = list(folder.iterdir())
+            if not files:
+                cache["log"] = original_side.start_log(folder)
+            elif files == [log] and not log.is_symlink() and log.is_file():
+                with log.open("r+b") as stream:
+                    saved = os.fstat(stream.fileno())
+                    key = [saved.st_dev, saved.st_ino]
+                    header = json.dumps(key).encode() + b"\n"
+                    if saved.st_nlink != 1 or not is_still(saved, log) or saved.st_size and stream.read() != header:
+                        raise Unusable(f"Move {log} aside and repeat the command to create the cache log.")
+                    if not saved.st_size:
+                        stream.write(header)
+                cache["log"] = key
+            else:
+                raise Unusable(f"Check the unexpected files in {folder} and use a new work folder.")
+            self.save()
         return folder
 
-    def launch(self, spec, output, last, words):
+    def prepare(self, job, partner, live_new):
+        spec, output, last, words = job.spec, job.output, job.last, job.words
         folder = Path(tempfile.mkdtemp(dir=self.folder, prefix=spec["key"] + "-"))
         paths = {"OUTPUT": folder / output, "MODEL": folder / "file.litertlm", "ORIGINAL": self.folder / "original"}
         if words[0] == "model" and "--original-side" in words:
@@ -432,49 +801,65 @@ class Work:
             line = f"cd {shlex.quote(str(cwd))} && {line}"
         entry = spec | self.versions | {
             "tool_sha256": self.data["tool_sha256"], "command": line, "folder": str(folder), "folder_id": identity(folder), "report": str(paths["OUTPUT"]),
-            "attempt": last["attempt"] + (not last.get("interrupted")) if last else 1,
+            "attempt": last["attempt"] + (not last.get("interrupted") and not last.get("different")) if last else 1,
             "done": False, "exit": None, "seconds": 0, "outputs": {},
         }
+        if self.automatic and words[0] in ("ask", "read"):
+            entry["log"] = original_side.start_log(folder)
         if self.private:
             del entry["command"]
+        if words[0] == "ask":
+            if last and not last.get("different"):
+                self.resume_replies(entry, last)
+            if "--against" in words:
+                entry["reference"] = words[words.index("--against") + 1]
+                entry["reference_sha256"] = self.digest(Path(entry["reference"]))
+        if partner:
+            entry["together"] = partner
+            if live_new:
+                entry["reference"] = self.latest[partner]["report"]
         self.steps.append(entry)
+        job.last = entry
         self.latest[spec["key"]] = entry
         self.save()
-        progress.step(spec["key"])
+        if not partner:
+            progress.step(spec["key"])
         if not self.private:
             progress.say(f"run       {line}")
+        return paths, command, cwd, limit_for(words, self.automatic, cpu_retry)
+
+    def options(self, entry, link):
+        kind = entry["words"][0]
+        options = {}
+        if kind == "pieces" and self.automatic:
+            options["env"] = os.environ | {"FAST_PIECE_THREADS": str(self.data["run"]["arguments"]["threads"])}
+        if kind == "ask":
+            options["env"] = os.environ | {"FAST_ASK_DAY": self.day, "FAST_ASK_AUTOMATIC": str(int(self.automatic))}
+        if "log" in entry:
+            options.setdefault("env", os.environ.copy())["FAST_CHOICE_OUTPUT"] = entry["report"]
+        if "together" in entry:
+            env = options.setdefault("env", os.environ.copy())
+            env["FAST_CHOICE_STEP"] = entry["key"]
+            if link:
+                side = "new" if "reference" in entry else "careful"
+                env["FAST_ASK_PAIR"] = f"{side} {link[0]} {link[1]}"
+                options["pass_fds"] = link
+        return options
+
+    @contextmanager
+    def running(self, job, partner=None, link=(), live_new=False):
+        paths, command, cwd, limit = self.prepare(job, partner, live_new)
+        entry = job.last
+        options = self.options(entry, link)
         start = time.monotonic()
         try:
-            if last and words[0] == "ask":
-                part = Path(last["report"] + ".part")
-                if part.is_file() and not part.is_symlink() and part.stat().st_size:
-                    if str(part) in last["outputs"]:
-                        self.check(part, last["outputs"][str(part)])
-                    header = reply_header(part)
-                    if header and (not header.get("dated") or header.get("day") == self.day):
-                        entry["resumed_from"] = self.sums([part])
-                        self.save()
-                        with part.open("rb") as old, Path(entry["report"] + ".part").open("xb") as new:
-                            shutil.copyfileobj(old, new)
-            kind = words[0]
-            options = {}
-            if kind == "pieces" and self.automatic:
-                options["env"] = os.environ | {"FAST_PIECE_THREADS": str(self.data["run"]["arguments"]["threads"])}
-            if kind == "ask":
-                options["env"] = os.environ | {"FAST_ASK_DAY": self.day}
-            limit = None
-            if kind == "benchmark" and words[3] == "gpu":
-                from .check_opens import _timeout
-
-                limit = 2 * _timeout(Path(words[1]).stat().st_size)
-            elif kind in ("ask", "read") and "--cpu" not in words:
-                limit = 7 * 86400 if kind == "ask" else 86400
-            elif self.automatic and kind == "model" and not cpu_retry:
-                limit = 7 * 86400
             process = None
             try:
-                with _own_process(command, stdout=sys.stderr, cwd=cwd, start_new_session=limit is not None, **options) as process:
-                    entry["exit"] = process.wait(timeout=limit) if limit is not None else process.wait()
+                with benchmark_log(job.words[0], paths["OUTPUT"], entry) as log, _own_process(
+                        command, stdout=sys.stderr, stderr=log, cwd=cwd, start_new_session=limit is not None, **options) as process:
+                    deadline = start + limit if limit is not None else None
+                    yield process, deadline
+                    entry["exit"] = process.wait(timeout=max(0, deadline - time.monotonic())) if limit is not None else process.wait()
                     if entry["exit"] in OUTSIDE:
                         entry["interrupted"] = True
             except subprocess.TimeoutExpired:
@@ -487,6 +872,8 @@ class Work:
         except BaseException as error:
             if interrupted.asked(error):
                 entry.update(interrupted=True, exit=interrupted.exit_code())
+            elif partner and isinstance(error, (Unusable, CancelPeer)):
+                entry.update(interrupted=True, cancelled=True, exit=process.returncode if process else None)
             elif isinstance(error, OSError):
                 entry["error"] = str(error)
                 if error.errno == errno.ENOSPC:
@@ -498,6 +885,13 @@ class Work:
             self.save()
             raise
         entry["seconds"] = time.monotonic() - start
+        self.record_exit(entry, paths)
+
+    def record_exit(self, entry, paths):
+        if entry["exit"] == DIFFERENT and "resumed_from" in entry:
+            entry["different"] = True
+        if "reference_sha256" in entry and self.digest(Path(entry["reference"])) != entry["reference_sha256"]:
+            raise Unusable(f"The reference changed while {entry['key']} ran.")
         for name, digest in entry["inputs"].items():
             if digest is None and Path(name).is_file():
                 entry["inputs"].update(self.sums([Path(name)]))
@@ -514,7 +908,6 @@ class Work:
             if entry.get("full"):
                 entry.update(interrupted=True, done=False)
         self.save()
-        return entry
 
     def finish(self, entry, paths):
         kind, code = entry["words"][0], entry["exit"]

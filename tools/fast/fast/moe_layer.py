@@ -7,7 +7,7 @@ from .choice import ranked as by_rank
 from .errors import Refused
 from .record import scheduled_layers
 from .squared_relu import Folded, LABEL
-from .graph import INT32, OP, WEIGHT, filled, tfl
+from .graph import BOOL, INT32, OP, WEIGHT, filled, tfl
 
 
 def picked(g, probabilities, numbers):
@@ -31,9 +31,17 @@ def short_routing(call):
     return bool(getattr(call.c, "blocks", ()) and call.short) and call.form.choice != "by_rank"
 
 
+def padded_scores(g, scores, m):
+    real = g.constant(np.arange(m.padded) < m.experts, [1, 1, m.padded], BOOL)
+    finite = g.op(OP.LESS, [g.each(OP.ABS, scores), g.number(np.inf)], g.shapes[scores], BOOL)
+    # Even an entirely invalid row has finite, tied real scores above the filling rows.
+    clean = g.select(finite, scores, g.number(-65504.))
+    return g.select(real, clean, g.number(-np.inf))
+
+
 def choose(call, layer, x):
     g, m, t = call.g, call.c.mixture, call.t
-    n, k, p = m.experts, m.chosen, f"{layer}.expert_"
+    n, k, p = m.padded, m.chosen, f"{layer}.expert_"
     rank = call.form.choice == "by_rank"
     joined = call.form.router == "with_gate"
     scores = g.linear(x, g.weight(p + "router", [n + 4 * joined, call.c.hidden]))
@@ -41,10 +49,13 @@ def choose(call, layer, x):
         call.shared_gate = g.slice(scores, [0, 0, n], [1, t, 1])
         if not rank:
             scores = g.slice(scores, [0, 0, 0], [1, t, n])
-        elif m.shares == "all" or m.bias:
+        elif m.shares == "all" or m.bias or n != m.experts:
             # Normalize exactly the old row, or add exactly the original correction.
             scores = g.gather(scores, g.integers(range(n)), axis=2)
-    ranked = g.softmax(scores) if m.shares == "all" else scores
+    if n != m.experts:
+        ranked = padded_scores(g, scores, m)
+    else:
+        ranked = g.softmax(scores) if m.shares == "all" else scores
     # Keep the original gated graph, which takes the sigmoid after TOPK.
     late = m.shares == "sigmoid" and m.gate and not (m.bias or m.total)
     if m.shares == "sigmoid" and not late:
@@ -59,16 +70,21 @@ def choose(call, layer, x):
             ranked = g.add(ranked, g.weight(p + "bias", [1, 1, n]))
     log_space = m.direct or m.epsilon == 1e-6
     selected = scores if log_space else probabilities if m.bias else None
+    padded_all = n != m.experts and m.shares == "all"
+    if padded_all:
+        probabilities = selected = g.softmax(ranked)
     short = short_routing(call)
     width = k + (-k % 4) if short else k
     if rank:
-        values, numbers = by_rank(g, ranked, n, k, selected, corrected=m.bias)
+        values, numbers = by_rank(g, ranked, n, k, selected, corrected=m.bias, real=m.experts)
     else:
         count = g.constant([width], [], INT32)
         values = g.op(OP.TOPK_V2, [ranked, count], [1, t, width], options=tfl.TopKV2OptionsT())
         numbers = g.tensor([1, t, width], INT32)
         g.sub.operators[-1].outputs.append(numbers)
-    shares = g.softmax(values) if m.shares == "chosen" else values
+    shares = values
+    if m.shares == "chosen":
+        shares = g.softmax(values)
     if late:
         shares = g.each(OP.LOGISTIC, values)
     if getattr(call.c, "inkling", False):
@@ -79,7 +95,7 @@ def choose(call, layer, x):
         if width != k:
             numbers = g.slice(numbers, [0, 0, 0], [1, 1, k])
             shares = g.slice(shares, [0, 0, 0], [1, 1, k])
-    elif compact:
+    elif compact or padded_all and not rank:
         from . import expert_groups
         shares = expert_groups.picked(g, probabilities, numbers)
     elif selected is not None and not rank:
@@ -115,7 +131,7 @@ def choose(call, layer, x):
 def write(call, layer, x):
     g, c, t = call.g, call.c, call.t
     m, h, p = c.mixture, c.hidden, f"{layer}.expert_"
-    n, k, f = m.experts, m.chosen, m.width
+    n, k, f = m.padded, m.chosen, m.width
     numbers, shares = choose(call, layer, x)
     if m.inside:
         if layer not in c.shared_layers or (c.shared_width or c.ffn) != m.inside * f:

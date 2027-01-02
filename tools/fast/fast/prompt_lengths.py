@@ -22,6 +22,7 @@ behind it makes 350): too few for half of 1,024, so that they would take three c
 
 All graphs of a file read the same matrices, so the file hardly grows."""
 import argparse
+import os
 
 from .errors import Refused, Unusable
 from .given import opened
@@ -173,7 +174,7 @@ def resized(port, shape, before, after):
 def of_a_new_file(config, lengths=LENGTHS):
     """The prompt graphs of a file that is written from the original model, from the longest to the shortest."""
     more = [PICTURES] if config.prefill_input == "embeddings" else []
-    return sorted((n for n in {*lengths, *more} if n < config.cache and fits(n, config)), reverse=True) or [min(lengths)]
+    return sorted((n for n in {*lengths, *more} if n < opened(config.cache) and fits(n, config)), reverse=True) or [min(lengths)]
 
 
 def lacking(old, cache):
@@ -189,7 +190,7 @@ def lengths_for(old, cache):
 
 
 def defaults(old, form, reasons, counted):
-    lengths = lengths_for(old.lengths, old.config.cache) if "prompt" in form["prompt"] else old.lengths
+    lengths = lengths_for(old.lengths, old.config.cache) if "prompt" in form["prompt"] and not os.getenv("FAST_KEEP_PROMPTS") else old.lengths
     if lengths != old.lengths:
         lengths = [n for n in lengths if n in old.lengths or fits(n, old.config)]
         lengths = old.lengths if len(lengths) == len(old.lengths) else lengths

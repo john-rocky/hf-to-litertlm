@@ -1,5 +1,6 @@
 """Nemotron-H settings. Each entry describes one residual addition."""
 import math
+from ctypes import c_float
 
 from .errors import Refused
 from . import mixtures
@@ -11,6 +12,7 @@ EXPERT_MODELS = {
     "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
     "third-intelligence/edama-petit-0.1-31b-a3b",
 }
+TABLES = {f"{prefix}.{name}.weight" for prefix in ("backbone", "model") for name in ("embeddings", "embedding")}
 NAMES = {"mamba": "M", "linear_attention": "M", "attention": "*", "full_attention": "*", "mlp": "-", "moe": "E"}
 CODE = {"AutoConfig": "configuration_nemotron_h.NemotronHConfig", "AutoModelForCausalLM": "modeling_nemotron_h.NemotronHForCausalLM"}
 FIXED = dict(attention_bias=False, mlp_bias=False, use_bias=False, mamba_proj_bias=False, use_conv_bias=True,
@@ -70,8 +72,10 @@ def config(c, context):
 
     check_class(c, "NemotronHForCausalLM")
     if c.get("auto_map") not in (None, CODE, CODE | {"AutoModel": CODE["AutoModelForCausalLM"]}):
-        raise Refused("The auto_map in config.json names unknown code. Use the original Nemotron-H configuration.")
+        raise Refused("Use the original Nemotron-H auto_map in config.json.")
     c = dict(c)
+    if c.get("attention_head_dim", 128) is None:
+        c["head_dim"] = None
     for name, others in ALIASES.items():
         for key in others:
             if (value := c.pop(key, None)) is not None:
@@ -81,18 +85,18 @@ def config(c, context):
     for name, (default, others) in REPEATED.items():
         for key in others:
             if (value := c.pop(key, None)) is not None and value != c.get(name, default):
-                raise Refused(f"Nemotron-H ignores {key}. Remove it or make it agree with {name} (default {default}).")
+                raise Refused(f"Remove {key} or make it agree with {name} (default {default}).")
     pattern = c.pop("mtp_hybrid_override_pattern", None)
     if pattern not in (None, "*E"):
-        raise Refused("Cannot use this prediction schedule. Use a checkpoint with mtp_hybrid_override_pattern set to *E.")
+        raise Refused("Use a checkpoint with mtp_hybrid_override_pattern set to *E.")
     count = c.get("num_nextn_predict_layers")
     if type(count) is int and count == 1:
         names = c.get("mtp_layers_block_type")
         if names not in (["attention", "moe"], ["full_attention", "moe"]) and not (names is None and pattern == "*E"):
-            raise Refused("Cannot read the prediction layer. Use mtp_layers_block_type with full_attention followed by moe.")
+            raise Refused("Use mtp_layers_block_type with full_attention followed by moe.")
         del c["num_nextn_predict_layers"]
     if extra := c.keys() - SILENT - OTHER - FIXED.keys() - ALIASES.keys() - REPEATED.keys():
-        raise Refused(f"Unknown Nemotron-H setting {min(extra)}. Check the original config.json.")
+        raise Refused(f"Check the unknown Nemotron-H setting {min(extra)} in config.json.")
     blocks = schedule(c)
     for key, value in FIXED.items():
         if key == "num_nextn_predict_layers" and "E" in blocks and c.get("mtp_layers_block_type") == ["attention", "moe"]:
@@ -113,9 +117,12 @@ def config(c, context):
         return value
 
     eps = c.get("layer_norm_epsilon", 1e-5)
-    if type(eps) not in (float, int) or not math.isfinite(eps) or eps <= 0:
-        raise Refused("Give a finite, positive layer_norm_epsilon in config.json.")
+    eps = c_float(eps).value if type(eps) in (float, int) and 0 < eps < 2**128 else 0
+    if not 0 < eps < math.inf:
+        raise Refused("Give a positive finite 32-bit number for layer_norm_epsilon.")
     heads = size("num_attention_heads", 32)
+    if c.get("head_dim", 128) is None:
+        c["head_dim"] = size("hidden_size") // heads
     keys = heads if c.get("num_key_value_heads", 8) is None else size("num_key_value_heads", 8)
     cache = choose_context(context, [(size("max_position_embeddings", 4096), "The model was made for {} positions")])
     try:
@@ -128,7 +135,7 @@ def config(c, context):
             **(with_experts(blocks, c) if "E" in blocks else {}),
         )
     except ValueError as e:
-        raise Refused(f"Check the Nemotron-H sizes in config.json. {e}.") from None
+        raise Refused(f"Check the Nemotron-H sizes in config.json ({e}).") from None
     return result if context else without_doubles(result)
 
 

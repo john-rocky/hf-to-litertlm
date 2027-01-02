@@ -58,4 +58,7 @@ class Zero(unittest.TestCase):
                 self.assertIn(pass_file.LEGACY, result.stdout + result.stderr)
                 if args[0] != "test":
                     self.assertEqual(result.returncode, 0, result.stderr)
+        result = command(self.folder, "file", path, out, "--context", "open")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertEqual((result.stdout + result.stderr).strip(), "--context open cannot be used with Dory 2. For another room, run model on the original checkpoint with --context N.")
         self.assertFalse(out.exists())

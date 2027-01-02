@@ -368,7 +368,8 @@ def need_room(a, original, pieces, groups, head_only):
             if isinstance(bank, Bank):
                 rows, width = bank.each
                 copies = 2 if not m.gate and name.endswith(".expert_up") else 1
-                size += copies * 2 * rows * (m.experts + m.inside) * (width // (block or width))
+                size += rows * (m.padded - m.experts) * width // 2
+                size += copies * 2 * rows * (m.padded + m.inside) * (width // (block or width))
         if not m.gate:
             sums += 4 * m.experts * m.width**2
         h = original.config.hidden

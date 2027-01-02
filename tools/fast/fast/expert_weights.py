@@ -43,7 +43,7 @@ class Table(Matrix):
 
     def __init__(self, cache, bank, bits, width, index, dual=False, count=None):
         self.cache, self.bank, self.bits, self.index = cache, bank, bits, index
-        count = count or bank.experts + cache.inside
+        count = count or cache.stride(bank)
         self.shape = bank.each[0] * count, width
         self.tensor_shape = bank.each[0], count, 1, width
         self.dual = dual
@@ -88,6 +88,9 @@ class Tables:
             return self.block
         return self.mixture.block_for(int(self.names[bank].partition(".")[0]))
 
+    def stride(self, bank):
+        return getattr(self.mixture, "padded", bank.experts) + self.inside
+
     def pair(self, bank, dual=False):
         width = bank.each[1]
         blocks = width // (self.block_for(bank) or width)
@@ -114,7 +117,7 @@ class Tables:
             return self.found
         self.clear()
         rows, width = bank.each
-        stride = bank.experts + self.inside
+        stride = self.stride(bank)
         block = self.block_for(bank)
         columns = width * self.bits // 8, width // (block or width)
         total = rows * stride
@@ -157,7 +160,8 @@ class Tables:
 
     def piece(self, bank, dual, block, columns, start, count):
         """A flat interval can begin and end between two experts of the same row."""
-        stride = bank.experts + self.inside
+        stride = self.stride(bank)
+        routed = stride - self.inside
         codes = np.empty((count, columns[0]), "i1")
         scales = np.empty((count, columns[1]), "<f2")
         pending = deque()
@@ -166,6 +170,10 @@ class Tables:
             offset = (e - start) % stride
             return (start + offset) // stride, slice(offset, None, stride)
 
+        for e in range(bank.experts, routed):
+            _, part = run(e)
+            codes[part] = 0
+            scales[part] = 1
         try:
             for e in bank.order:
                 first, part = run(e)
@@ -187,7 +195,7 @@ class Tables:
                         high = min(low + step, (start + count - 1) // stride + 1)
                         data = read_expert(dense, low, high - low)
                         for j in range(self.inside):
-                            first, part = run(bank.experts + j)
+                            first, part = run(routed + j)
                             a, b = max(first, low), min(first + len(codes[part]), high)
                             if a < b:
                                 take = slice(a - first, b - first)
@@ -195,7 +203,7 @@ class Tables:
                                 self.round_expert(dense.name, x, codes[part][take], scales[part][take], block)
                 else:
                     for j in range(self.inside):
-                        first, part = run(bank.experts + j)
+                        first, part = run(routed + j)
                         if n := len(codes[part]):
                             x = read_expert(dense, j * rows + first, n)
                             self.round_expert(dense.name, x, codes[part], scales[part], block, dual)

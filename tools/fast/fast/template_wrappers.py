@@ -25,6 +25,36 @@ FRONT = """\
 {%- endfor -%}
 {%- set messages = plain.messages -%}
 """
+
+
+def tool_results(unwrap, value):
+    """Split tool responses for authors who already handle parts."""
+    return """\
+{%- set plain = namespace(messages=[]) -%}
+{%- for message in messages -%}
+    {%- set words = message.content -%}
+    {%- if words and words is not string and message.role == 'tool' -%}
+        {%- for part in words -%}
+            {%- if part.type == 'tool_response' -%}
+                {%- set result = part.response if part.response is string else part.response | tojson -%}
+                {%- set plain.messages = plain.messages + [dict(role='tool', name=part.name, content=result)] -%}
+            {%- else -%}
+                {%- set plain.messages = plain.messages + [dict(message, content=[part])] -%}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- else -%}
+        {%- if UNWRAP -%}
+            {%- set message = dict(message, content=VALUE) -%}
+        {%- endif -%}
+        {%- set plain.messages = plain.messages + [message] -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- set messages = plain.messages -%}
+""".replace("UNWRAP", unwrap).replace("VALUE", value)
+
+
+TOOL_RESULTS = tool_results("words and words is not string and words is not mapping and words | length == 1 "
+                            "and words[0].type == 'text' and (words[0].text is none or words[0].text is mapping)", "words[0].text")
 # The same loop for a template that takes the parts as they are.
 PARTS = """\
 {%- set plain = namespace(messages=[]) -%}

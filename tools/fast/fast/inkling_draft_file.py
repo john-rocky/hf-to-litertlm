@@ -14,7 +14,7 @@ from .dflash2_settings import with_kernels
 from .drafted import write_drafted
 from .drafter import Checkpoint
 from .drafter_weights import matrices
-from .drafting import Both
+from .drafting import Both, fixed_context
 from .errors import Refused
 from .forms import version, wanted
 from .hand_out import sections
@@ -47,7 +47,8 @@ class Language:
     def __init__(self, file):
         self.container = Container(file.path)
         self.section = next(s for s in self.container.sections if s.begin == file.decoder.begin)
-        if base_history(self.container)[0]:
+        history, self.asked = base_history(self.container)
+        if history:
             raise Refused("Use an Inkling file without rollback across turns.")
         self.lengths = check_signatures(file.decoder.signatures)
         try:
@@ -82,6 +83,8 @@ class Plan(Rewrite):
         self.graph_notes = GraphNotes(self.old.model, {"CONVERSION_METADATA"})
         self.lines = LineEnds(self.old.container)
         self.lengths = self.old.lengths
+        self.original_cache = self.old.config.cache
+        self.old.config = fixed_context(self.old.config, self.old.asked, self.lengths, self.old.config.mixture)
         self.oldest_runtime = "0.21.0"
         self.automatic_table, self.notes, self.biases = None, {}, {}
         self.form = {kind: {"decoder": "inkling"} for kind in ("prompt", "decode")}
@@ -95,7 +98,7 @@ class Combined(Both):
         self.a, self.source, self.plan = a, source, Plan(a)
         self.turned, self.asked, self.gpu_only, self.look = False, None, False, None
         c = self.plan.old.config
-        self.original_cache = c.cache
+        self.original_cache = self.plan.original_cache
         raw = draft_settings.checked_settings(a, source.folder)
         settings = inkling_drafted.read(raw, c, mask_token=getattr(a, "mask_token", None))
         d = inkling_drafted.build(settings, c)

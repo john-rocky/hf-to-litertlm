@@ -158,6 +158,65 @@ class Asking(unittest.TestCase):
         with mock.patch.object(asking, "version", return_value="0.21.0"):
             return asking.ask(self.file, self.out, ["sums"], first=4, cpu=True, **options)
 
+    def test_two_files_stop_at_the_same_problem(self):
+        from contextlib import ExitStack
+        from concurrent.futures import ThreadPoolExecutor
+        from fast.choose_steps import connections
+        from fast.stop_early import Together
+
+        names, count = questions.DEFAULTS, 20
+        rows = [questions.question(name, i, name, answer) for name in names
+                for i, answer in enumerate(questions.answers(name, count), 1)]
+        plan = [ask_prompt.for_replies(r) | ask_prompt.record(r["question"], 20) for r in rows]
+        old, new = self.file, self.file.with_name("new.litertlm")
+        new.write_bytes(b"new")
+        before, after = self.out, self.out.with_name("new")
+        calls = {old: [], new: []}
+
+        @contextmanager
+        def engine(path, settings):
+            def groups(start, order=None):
+                for i in (order or range(len(rows)))[start:]:
+                    calls[path].append(i)
+                    text = "0" if path == new and rows[i]["set"] == "problems" else rows[i]["answer"]
+                    yield [dict(text=text, thought="", tokens=1, cut=False)]
+
+            yield SimpleNamespace(ready={"ready": plan, **questions.digests(rows), "dated": False}, gpu=None, groups=groups)
+
+        self.enterContext(mock.patch.object(asking, "engine", engine))
+        self.enterContext(mock.patch.object(asking, "version", return_value="0.21.0"))
+        self.enterContext(mock.patch.object(asking, "questions", return_value=[]))
+
+        def together():
+            links = connections(self.enterContext(ExitStack()))
+            peers = dict(zip((old, new), links))
+
+            def connect(files, path):
+                reader, writer = peers[path]
+                return Together(files.enter_context(reader), files.enter_context(writer), path == new)
+
+            with mock.patch.object(asking, "peer_of", connect), ThreadPoolExecutor(2) as pool:
+                jobs = [pool.submit(asking.ask, path, out, names, count, True) for path, out in ((old, before), (new, after))]
+                self.assertEqual([len(job.result()) for job in jobs], [75, 75])
+
+        together()
+        self.assertEqual(calls[old], calls[new])
+        for path, out, kept in ((old, before, 71), (new, after, 68)):
+            part = out.rename(Path(str(out) + ".part"))
+            part.write_bytes(b"".join(part.read_bytes().splitlines(keepends=True)[:kept + 1]))
+            del calls[path][kept:]
+        together()
+        for path in (old, new):
+            self.assertEqual(calls[path], list(range(75)))
+        self.assertIn("problems lost", json.loads(after.read_text().splitlines()[-1])["why"])
+        for path, out in ((old, before), (new, after)):
+            out.rename(Path(str(out) + ".part"))
+            asking.ask(path, out, names, count, cpu=True)
+            self.assertEqual(calls[path], list(range(len(rows))))
+        self.assertEqual(right.verdict(right.load(before), right.load(after))["word"], "BELOW")
+        serial = asking.ask(new, self.out.with_name("serial"), names, count, cpu=True, against=before)
+        self.assertEqual(len(serial), 60 + 6)
+
     def test_whole(self):
         rows = self.ask()
         about, saved = right.load(self.out)
@@ -644,6 +703,16 @@ class Asking(unittest.TestCase):
 
 
 class Engine(unittest.TestCase):
+    def test_open_room(self):
+        from fast.metadata import LlmMetadata
+
+        with mock.patch("fast.check_file.File") as file:
+            for slots, asked, expected in ((521, None, 512), (8209, 0, 4096), (521, 500, 500), (8192, 0, 8192)):
+                file.return_value.decoder.slots.return_value = slots
+                data = {} if asked is None else {("LlmMetadataProto", ""): memoryview(LlmMetadata(max_num_tokens=asked).SerializeToString())}
+                file.return_value.others.return_value = data
+                self.assertEqual(ask_engine.room_of("model.litertlm"), expected)
+
     class LiteRtLmError(RuntimeError):
         pass
 

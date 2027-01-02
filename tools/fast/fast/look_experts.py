@@ -25,12 +25,14 @@ def write(call, unit, dense):
 
 def matrices(checkpoint, pool):
     from .drafter_weights import Numbers
-    from .quantize import LEAST_BLOCK_SCALE, Rounded
+    from .quantize import GatedRouter, LEAST_BLOCK_SCALE, Rounded
 
     m = checkpoint.drafter.config.mixture
     found = {"look.post_norm": Numbers(checkpoint.row("post_norm"))}
     for role in ("expert_router", "shared_gate"):
         found["look." + role] = Rounded(checkpoint.weights[role], 8, pool, least=LEAST_BLOCK_SCALE)
+    if m.padded != m.experts:
+        found["look.expert_router"] = GatedRouter(found["look.expert_router"])
     for role in ("expert_gate", "expert_up", "expert_down"):
         # All draft steps reuse the same three packed banks.
         tables = Tables(m, pool, 2)
@@ -60,7 +62,7 @@ def plain(config, matrices):
     banks = {}
     for part in ("gate", "up", "down"):
         table = matrices["look.expert_" + part + "_codes"]
-        banks[part] = [a.reshape(-1, m.experts, 1, a.shape[-1]) for a in table.cache.get(table.bank)]
+        banks[part] = [a.reshape(-1, m.padded, 1, a.shape[-1]) for a in table.cache.get(table.bank)]
 
     def answer(x):
         def rows(part, i):

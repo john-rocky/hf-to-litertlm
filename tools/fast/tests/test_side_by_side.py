@@ -99,6 +99,7 @@ class SideBySide(unittest.TestCase):
             mock.patch.object(check_file, "layers"),
             mock.patch.object(check_weights, "compare_weights", return_value=GOOD),
             mock.patch.object(check, "_pictures", return_value=None),
+            mock.patch.object(check, "_media", return_value=None),
             mock.patch.object(check, "run_lines", return_value=[(n, GOOD) for n in GRAPHS]) as graphs,
             mock.patch.object(check_opens, "check_opens", return_value=GOOD) as opens,
             mock.patch.object(check_answers, "cpu_answers", return_value=GOOD) as answers,

@@ -695,6 +695,16 @@ class TestMamba(unittest.TestCase):
         got[-1] = 0
         self.assertGreater(padded._apart(got, want), padded.HALF)
 
+    def test_deep_rows_keep_their_line(self):
+        from fast import padded, parallel
+
+        with mock.patch.object(padded, "DEEP", 0), mock.patch.object(parallel, "workers", return_value=1), \
+                mock.patch.object(padded, "_apart", wraps=padded._apart) as calls:
+            self.write(products=True)
+            plan = Rewrite(self.old, [mamba.FORM])
+            plan.write(self.new)
+        self.assertEqual({bool(call.args[2]) for call in calls.call_args_list if len(call.args) > 2}, {False})
+
     def test_large_sum(self):
         rng = np.random.default_rng(45)
         a = rng.normal(size=(1, 2, 7, 1, 3, 16))

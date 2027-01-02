@@ -267,7 +267,7 @@ class Models(Folder):
                     self.assertIn("texts     ok", log)
                 if bits == "8":
                     self.command("test", self.folder, path, *cpu)
-                    self.command("file", path, self.folder / "changed.litertlm", "--form", "decode:attention.two_products", *cpu)
+                    self.command("file", path, self.folder / "changed.litertlm", "--form", "decode:attention.two_products", "--form", "activations.fp32", *cpu)
 
     def test_cpu_scores(self):
         import litert_lm as lm

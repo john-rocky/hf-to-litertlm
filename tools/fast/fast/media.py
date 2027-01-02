@@ -26,18 +26,21 @@ Every part of such a file names the GPU first and the CPU behind it. The release
 another one; without the note a picture is looked at on the CPU while the language model runs on the GPU.
 """
 import json
+import os
 import re
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 
-from . import embedder, hf_config, pack, places
+from . import embedder, hf_config, outside_weights, pack, places
 from .chat_template import FRONT, SWITCHES, SYSTEM, TemplateError, render
 from .container import Source
 from .errors import Refused, Unusable
 from .graph import INT32, OP, Model
 from .old_graph import Model as StoredModel
+from .publish import is_still
 
 SECTIONS = {"picture": {"encoder": "tf_lite_vision_encoder", "adapter": "tf_lite_vision_adapter"}, "sound": {"encoder": "tf_lite_audio_encoder_hw"}}
 KEYS = {"picture": {"encoder", "adapter", "height", "width", "mark", "text", "switch"}, "sound": {"encoder", "rate", "frame", "mark", "text", "switch"}}
@@ -49,7 +52,7 @@ QUESTION = "What is this?"
 
 
 class Media:
-    constraints = {}
+    constraints, graphs = {}, {}
 
     def __init__(self, path):
         try:
@@ -187,7 +190,27 @@ class Media:
 
     def words(self):
         for name, path in self.graphs.items():
-            yield f"part      {name.removeprefix('tf_lite_').replace('_', ' ')}: {path.name}, {path.stat().st_size:,} bytes, taken as it is"
+            yield f"part      {name.removeprefix('tf_lite_').replace('_', ' ')}: {path.name}, {path.stat().st_size:,} bytes"
+
+    def parts(self, a):
+        """{graph: its matrices in a section of their own, or None where they stay inside}"""
+        where = getattr(a, "picture_weights", None)
+        if where == "inside" or not where and getattr(a, "path", None) == "cpu":
+            return dict.fromkeys(self.graphs)
+        found = {name: outside_weights.apart(outside_weights.open_file(path)) for name, path in self.graphs.items()}
+        for name, part in found.items():
+            half = outside_weights.in_16_bits(getattr(self, "constraints", {}).get(name, {}))
+            if part and half and where:
+                raise Refused("Leave out --picture-weights outside. With 16-bit numbers, a GPU then read a page wrongly in our test.")
+            if part and not where and (outside_weights.stays(name, part) or half):
+                found[name] = None
+        return found
+
+    def weights_in_words(self, a):
+        for name, part in self.parts(a).items():
+            if part:
+                yield (f"outside   {name.removeprefix('tf_lite_').replace('_', ' ')}: {part.size:,} bytes of matrices lie in a section of their own"
+                       + (". A CPU computes with them less exactly. For a CPU, add --picture-weights inside" if part.rounds else ""))
 
     def write(self, path, plan, matrices, items, a):
         """The token table lies in the embedder's section, from its first byte on, and the graph of an answer reads it there."""
@@ -195,29 +218,41 @@ class Media:
         elsewhere = {"embed": (embedder.EMBEDDER, 0)}
         if matrices["embed"] is matrices["head"]:
             elsewhere["head"] = elsewhere["embed"]
-        extra = [len(token.graph_header), token.weights.size, *(p.stat().st_size for p in self.graphs.values())]
+        outside = self.parts(a)
+        media = [x for name, p in self.graphs.items() for x in outside_weights.sections(name, self.constraints.get(name, RUNS_ON), p, outside[name])]
+        extra = [len(token.graph_header), token.weights.size, *(size for *_, size in media)]
 
         def room(size):
-            need = pack.next_page(size) + sum(map(pack.next_page, extra))
+            need = pack.next_page(size) + pack.file_size(extra) - pack.PAGE
             pack.need_room(path, need, 0 if a.no_test else need)
 
         items = (items or {"model_type": "tf_lite_prefill_decode"}) | RUNS_ON
         parts = pack.file_parts(plan.graph, matrices, plan.sections, items, None, elsewhere, None, plan.oldest_runtime, room=room)
         notes = {"model_type": embedder.EMBEDDER}
         parts += [("TFLiteModel", notes, token.graph), ("TFLiteWeights", notes, token.weights.pieces)]
-        parts += [("TFLiteModel", {"model_type": name} | self.constraints.get(name, RUNS_ON), lambda p=p: pieces(p)) for name, p in self.graphs.items()]
-        return pack.write_sections(path, parts, a.origin)
+        parts += [(kind, notes, data) for kind, notes, data, _ in media]
+        result = pack.write_sections(path, parts, a.origin)
+        with own_file(path):
+            self.placement = outside_weights.check_file(path, self.graphs, outside)
+        return result
+
+
+@contextmanager
+def own_file(path):
+    """The file just written goes away when its check fails, but not one that somebody else has put there since."""
+    mine = os.lstat(path)
+    try:
+        yield
+    except BaseException:
+        if is_still(mine, path):
+            os.unlink(path)
+        raise
 
 
 def outputs(path):
     model = StoredModel(Source(path))
     return [x for name in model.signature_names for x in model.signature(name).outputs.values()]
 
-
-def pieces(path, size=1 << 24):
-    with open(path, "rb") as f:
-        while data := f.read(size):
-            yield data
 
 
 def token_graph(config):

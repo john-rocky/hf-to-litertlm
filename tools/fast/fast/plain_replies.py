@@ -14,7 +14,7 @@ from .ask_prompt import BAD_CHAT, BAD_TEMPLATE, dated, finish, follow_up, messag
 from .check import _own_process
 from .check_template import small_model
 from .errors import Refused, Unusable
-from .find_model import find_model
+from .find_model import SENTENCE_PIECE, find_model
 from .plain_decoder import Decoder, groups
 from .questions import digests
 from .right import AUTHOR, FORMAT
@@ -42,6 +42,8 @@ class Plain:
                 # A folder can change between runs. Check its weights and the files that describe them.
                 names = ("config.json", read_hf.INDEX, "chat_template.jinja", "tokenizer.json", "tokenizer_config.json",
                          "special_tokens_map.json", "added_tokens.json", "generation_config.json")
+                if not (folder / "tokenizer.json").is_file():
+                    names += SENTENCE_PIECE
                 files = sorted(set(source.read) | {file for file in names if (folder / file).is_file()})
                 stats = [(file, (folder / file).stat()) for file in files]
                 self.about["source_files"] = [[file, stat.st_size, stat.st_mtime_ns] for file, stat in stats]

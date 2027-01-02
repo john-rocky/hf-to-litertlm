@@ -62,6 +62,10 @@ class LedgerError(ValueError):
     pass
 
 
+class NotAnew(LedgerError):
+    """A decoder that is written anew does not take this form, and one that is edited in place may."""
+
+
 class Unavailable(LedgerError):
     """The ledger has no form for this model, path or runtime without another choice."""
 
@@ -276,7 +280,7 @@ def expert_bytes(config):
     m = getattr(config, "mixture", None)
     if not m:
         return getattr(config, "expert_bytes", 0)
-    return (m.experts + m.inside) * (3 if m.gate else 2) * m.width * config.hidden * m.bits * len(config.expert_layers) // 8
+    return (m.padded + m.inside) * (3 if m.gate else 2) * m.width * config.hidden * m.bits * len(config.expert_layers) // 8
 
 
 def table_layout(config, switches):
@@ -304,18 +308,22 @@ def ratios(config):
 
 
 def fits(entry, config, bits, paths, runtime, *, groups=None):
+    from .given import opened
+
     a = entry["applies"]
     if "min_expert_gib" in a and expert_bytes(config) < a["min_expert_gib"] << 30:
         return False
     if "dense_pieces" in a and not inside(a, "dense_pieces", dense_pieces(config)):
         return False
-    return all(within(a, group, bits, runtime) for group in groups or ratios(config)) and inside(a, "cache_places", config.cache) and set(paths) <= set(a.get("paths", PATHS))
+    return all(within(a, group, bits, runtime) for group in groups or ratios(config)) and inside(a, "cache_places", opened(config.cache)) and set(paths) <= set(a.get("paths", PATHS))
 
 
 def why_not(entry, config):
     """In words, which limit of an entry this model does not keep; where that is none of its numbers, all limits as they stand in the ledger."""
+    from .given import opened
+
     a, heads = entry["applies"], config.heads // config.kv_heads
-    for key, number, words in (("heads_per_key_head", heads, "query heads on a key head"), ("cache_places", config.cache, "places in the cache")):
+    for key, number, words in (("heads_per_key_head", heads, "query heads on a key head"), ("cache_places", opened(config.cache), "places in the cache")):
         if not inside(a, key, number):
             low, high = a[key]
             return f"is only for {f'{low:,} to ' if low > 1 else 'up to '}{high:,} {words}, and this model has {number:,}"
@@ -380,7 +388,8 @@ def asked_for(name, entries, config, bits, paths, runtime):
         from .half_products import refusal
 
         if reason := refusal(config):
-            raise LedgerError(reason)
+            other_way = bare == "products.fp16" and not getattr(config, "expert_layers", ()) and not getattr(config, "blocks", ())
+            raise (NotAnew if other_way else LedgerError)(reason)
         if place:
             raise LedgerError(f"Use {bare} for prompt and decode together.")
     if bare == "steps.short" and not getattr(config, "blocks", ()):

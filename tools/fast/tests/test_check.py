@@ -247,6 +247,52 @@ class Check(unittest.TestCase):
         wrong_files.make(new, "hidden_too_low", self.new("hidden_too_low"))
         self.assertIn("minus infinity", self.refused(self.old[8], self.new("hidden_too_low"), "kernels"))
 
+    def test_open_slots(self):
+        for slots, room, most in ((521, 512, 520), (4099, 4096, 4096)):  # an app can ask for `most`
+            path = self.new(f"open{room}")
+            write_tiny_file(path, cache=slots, asked=room)
+            file = File(path)
+            check = check_logits.Comparison(file, file, 1)
+            self.assertEqual(check.last, most - 1)
+            self.assertEqual(check.programs[file]["last"].slots, most)
+            self.assertEqual(answer_tasks.sizes_of(path)[1], room)
+            fixed = self.new(f"fixed{room + 4}")
+            write_tiny_file(fixed, cache=room + 4)
+            self.assertEqual(check_answers.common_room(File(fixed), file), room)
+            with mock.patch.object(check_answers, "_ask", return_value=({}, None, None)) as ask:
+                check_answers.answers(path)
+            self.assertEqual(ask.call_args.args[1], min(room, 1024))
+
+    def test_the_room_in_the_settings(self):
+        old, new = self.new("open520"), self.new("cut512")
+        write_tiny_file(old, cache=521, asked=520)
+        cut = wrong_files.File(old)
+        wrong_files.rotation_table(cut, missing=9)
+        cut.write(new)
+        line, _ = check_logits.Comparison(File(old), File(new), 1).run()
+        self.assertFalse(line.passed, line.sentence)
+        self.assertIn("512 positions for a cache of 520 slots", line.sentence)
+
+    def test_the_room_behind_the_default(self):
+        """An app can ask for more than the settings name, so the check goes up to there."""
+        old, new = self.new("open256"), self.new("cut256")
+        write_tiny_file(old, cache=521, asked=256)
+        cut = wrong_files.File(old)
+        wrong_files.rotation_table(cut, missing=200)
+        cut.write(new)
+        line, _ = check_logits.Comparison(File(old), File(new), 1).run()
+        self.assertFalse(line.passed, line.sentence)
+        write_tiny_file(path := self.new("large_prompt"), cache=521, asked=256, prompts=(512,))
+        line, control = check_logits.Comparison(File(path), File(path), 1).run()
+        self.assertTrue(line.passed and control.passed, line.sentence)
+
+    def test_a_prompt_longer_than_the_default(self):
+        path = self.new("long_prompt")
+        write_tiny_file(path, cache=521, asked=520, prompts=(516,))
+        line, control = check_logits.Comparison(File(path), File(path), 1).run()
+        self.assertTrue(line.passed and control.passed, line.sentence)
+        self.assertEqual(line.details["position_range"], [0, 519])
+
     def test_computed_rotation_at_short_and_long_contexts(self):
         for slots in (1024, 4096):
             old, new = self.new(f"waves{slots}"), self.new(f"computed{slots}")
@@ -409,12 +455,14 @@ class Check(unittest.TestCase):
 
     def test_only_a_placeholder_gets_another_length(self):
         """The runtime changes a length that is a prime number, and no other: a graph for 2,048 slots runs with 2,048."""
-        for cache, changed in ((2053, True), (2048, False)):
+        for cache, changed, room in ((2053, True, 2052), (2048, False, 2048)):
             path = self.new(f"cache{cache}")
             write_tiny_file(path, cache=cache)
             programs = check_logits.Comparison(File(path), File(path), 2).programs
             for by_name in programs.values():
-                self.assertEqual({name: program.slots != cache for name, program in by_name.items()}, {name: changed and name != "last" for name in by_name})
+                self.assertEqual(by_name["last"].slots, room)
+                for name, program in by_name.items():
+                    self.assertEqual(program.slots < 2048, changed and name != "last")
 
     def test_a_constant_as_long_as_a_placeholder(self):
         """A layer that sees only the last tokens compares their place with the number of every slot, a row as long as the cache. The runtime

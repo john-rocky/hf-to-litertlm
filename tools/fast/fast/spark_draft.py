@@ -1,6 +1,7 @@
 """The dense Spark-X2.5/2.6 DSpark checkpoint, before the common DSpark checks."""
 from .draft_parent import DIGESTS
 from .draft_settings import check, positive_float
+from .given import opened
 
 ARCH = "SparkX25DSparkDraftModel"
 MODEL = "sparkx25_dspark"
@@ -108,7 +109,7 @@ def settings(s, language):
     check(s.get("draft_vocab_size", s.get("vocab_size")) == s.get("vocab_size"), "draft_vocab_size", "must equal vocab_size")
     if "max_position_embeddings" in s:
         n = s["max_position_embeddings"]
-        check(type(n) is int and n > 0 and (not language or n >= language.cache), "max_position_embeddings", "must cover the target context")
+        check(type(n) is int and n > 0 and (not language or n >= opened(language.cache)), "max_position_embeddings", "must cover the target context")
     normalized = {k: v for k, v in s.items() if k in COMMON}
     return normalized | rotation(s) | dict(num_target_layers=depth, layer_types=kinds, sliding_window=s["dspark_sliding_window"],
                                           block_size=s["dspark_block_size"])

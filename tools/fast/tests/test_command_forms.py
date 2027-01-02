@@ -18,6 +18,7 @@ from test_nemotron_experts import EXPERTS, make, proof
 import test_original
 from test_original import Folder, write_original
 from fast import blocks, check_opens, check_original, forms, interrupted, mamba_step, metadata, model, pack, read_lm, rewrite
+from fast.arguments import KEEP_FULL
 from fast.check_file import File, Line
 from fast.errors import Differs, Refused
 from fast.hf_config import to_config
@@ -57,7 +58,7 @@ class Commands(Folder):
                 for more in ([], flags):
                     self.assertIn("in the fast form already", cli("file", self.old, self.new, "--no-test", *more))
                     self.assertFalse(self.new.exists())
-                cli("file", self.old, self.new, "--form", "decode:attention.two_products", "--no-test")
+                cli("file", self.old, self.new, "--form", "decode:attention.two_products", "--form", KEEP_FULL, "--no-test")
                 before = json.loads(cli("look", self.new, "--json"))["form_before"]["decode"]
                 for form in (SHORT, *extra):
                     part, value = form.split(".")
@@ -69,7 +70,7 @@ class Commands(Folder):
         checkpoint(self.folder, "*-")
         cli(*self.args, "--form", SHORT, "--no-test")
         self.assertIn(SHORT, cli("look", self.old))
-        cli("file", self.old, self.new, "--form", "decode:attention.two_products", "--no-test")
+        cli("file", self.old, self.new, "--form", "decode:attention.two_products", "--form", KEEP_FULL, "--no-test")
         before = json.loads(cli("look", self.new, "--json"))["form_before"]["decode"]
         self.assertEqual(before["steps"], "short")
 
@@ -112,7 +113,7 @@ class Commands(Folder):
         cli(*self.args[:2], clean, *self.args[3:], "--no-test")
         write = rewrite.write_sections
         with patch.object(rewrite, "write_sections", changed):
-            words = cli("file", clean, self.new, "--form", SHORT, "--no-test", code=1)
+            words = cli("file", clean, self.new, "--form", SHORT, "--form", KEEP_FULL, "--no-test", code=1)
         self.assertIn("differs from the one proved", words)
         self.assertTrue(self.new.with_suffix(".failed.litertlm").exists())
 

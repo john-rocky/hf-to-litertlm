@@ -506,7 +506,9 @@ def _refuse_other_matrices(graph, filters):
 
 def _other_graphs(old, new, checked_embedder=False):
     """Check copied helpers, the token table and any Pixtral projector moved into the encoder."""
+    from . import outside_weights
     from .check_picture_pair import moved
+
     def content(file, graph):
         kinds = KIND.TFLiteModel, KIND.TFLiteWeights
         return [memoryview(file.bytes[begin:end]) for kind, name, begin, end in file.sections if kind in kinds and name == graph.model_type]
@@ -522,7 +524,7 @@ def _other_graphs(old, new, checked_embedder=False):
         if graph.model_type not in there:
             if not any(place == TABLE for signature in graph.signatures for place, _ in matrices(graph, signature)):
                 faults.append(f"{name}: it is missing")
-        elif content(old, graph) != content(new, there[graph.model_type]):
+        elif content(old, graph) != content(new, there[graph.model_type]) and not any(outside_weights.moved(*pair, graph.model_type) for pair in ((old.path, new.path), (new.path, old.path))):
             faults.append(f"{name}: it is not the old file's")
     return faults
 

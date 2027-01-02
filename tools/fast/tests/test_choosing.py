@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from fast import choose_steps, choosing
+from fast import choose_steps, choosing, publish
 from fast.arguments import add_choose_command, choose_forms
 from fast.errors import Unusable
 from tiny_file import write_tiny_file
@@ -21,11 +21,13 @@ from tiny_file import write_tiny_file
 CHILD = Path(__file__).with_name("choose_child.py").absolute()
 
 
-class Tests(unittest.TestCase):
+class ChoiceTest(unittest.TestCase):
     def setUp(self):
         parser = argparse.ArgumentParser()
         add_choose_command(parser.add_subparsers())
         self.parser = parser
+        self.enterContext(patch.object(choosing, "free_gpu", return_value=None))
+        self.enterContext(patch("fast.parallel.available", return_value=80 << 30))
         self.enterContext(patch.object(choose_steps, "program", return_value=[sys.executable, "-B", "-S", CHILD]))
         self.enterContext(redirect_stdout(StringIO()))
         self.start()
@@ -53,6 +55,273 @@ class Tests(unittest.TestCase):
 
     def journal(self):
         return json.loads((self.work / "steps.json").read_text())["steps"]
+
+    def save_forms(self, forms="row,down", *options):
+        self.saved = self.folder / "forms"
+        a = self.parser.parse_args(["choose", str(self.model), str(self.saved), "--for-another-gpu", "--forms", forms,
+                                    "--work", str(self.work), *options])
+        self.assertEqual(a.run(a), 0)
+        self.assertFalse(any(key.startswith("time-") for key in self.calls()))
+        return json.loads((self.saved / "forms.json").read_text())
+
+    def time_forms(self, case="first", refused=None, *options):
+        from fast.check_opens import Probe
+
+        def probe(path, size, threads):
+            return Probe(None, "No answer.") if path.stem == refused else Probe(True, "Opened.", {"name": "Card", "software": False})
+
+        (self.folder / "case").write_text(case)
+        a = self.parser.parse_args(["choose", "--from-folder", str(self.saved), str(self.best), *options])
+        before = len(self.calls())
+        with patch("fast.check_opens._probe", probe), patch.object(choosing, "find_model", side_effect=AssertionError), redirect_stdout(StringIO()) as out:
+            self.assertEqual(a.run(a), 0)
+        self.assertTrue(all(k.startswith("time-") for k in self.calls()[before:]))
+        return out.getvalue()
+
+
+class Tests(ChoiceTest):
+    def test_folder(self):
+        import hashlib
+
+        self.start("folder")
+        report = self.save_forms("down,row,fit")
+        self.assertEqual(report["model"], str(self.model))
+        self.assertIsNone(report["revision"])
+        self.assertEqual(report["runtime"], choose_steps.version("litert-lm-api"))
+        self.assertEqual([r["form"] for r in report["files"]], ["careful", "down", "row", "fit"])
+        for row in report["files"]:
+            data = (self.saved / row["file"]).read_bytes()
+            self.assertEqual((row["bytes"], row["sha256"]), (len(data), hashlib.sha256(data).hexdigest()))
+            if row["form"] != "careful":
+                self.assertEqual((row["text"], row["questions"], row["pieces"]), ("CLEAR", "CLEAR", 42))
+                self.assertEqual(row["gpu"]["name"], "Server GPU")
+                self.assertEqual(row["sets"]["sums"]["right"], 998)
+                self.assertEqual(row["reference_sets"]["sums"]["right"], 997)
+        self.model.rename(self.folder / "elsewhere")
+        out = self.time_forms("faster")
+        self.assertIn("counted on Server GPU", out)
+        self.assertIn("reply/s", out)
+        self.assertIn("time-fit-3-fit", self.calls())
+        self.assertEqual(self.best.read_bytes(), (self.saved / "row.litertlm").read_bytes())  # down is first in order, row replies faster
+        with self.assertRaisesRegex(Unusable, "already"):
+            self.time_forms()
+
+    def test_folder_speed(self):
+        for case, winner in (("slow reply", "careful"), ("slow prompt", "careful"), ("slow turn", "careful"),
+                             ("a little smaller", "row"), ("faster", "row"), ("noise", "careful")):
+            with self.subTest(case=case):
+                self.start(case)
+                self.save_forms("row")
+                self.time_forms(case)
+                self.assertEqual(self.best.read_bytes(), (self.saved / (winner + ".litertlm")).read_bytes())
+
+    def test_folder_cut(self):
+        self.start("undated")
+        day = self.folder / "day"
+        day.write_text("2000-01-01")
+        with self.assertRaisesRegex(Unusable, "stopped from outside"):
+            self.save_forms("down,row")
+        self.assertFalse((self.saved / "forms.json").exists())
+        before = self.calls()
+        day.write_text("today")
+        self.save_forms("down,row")
+        self.assertEqual(self.calls()[len(before):], ["ask-row-1", "questions-row-1"])
+        self.assertIn("resumed_from", self.journal()[-2])
+        calls = self.calls()
+        self.save_forms("down,row")
+        self.assertEqual(self.calls(), calls)
+
+    def test_folder_cut_before_manifest(self):
+        publish = choose_steps.Work.publish
+
+        def cut(work, target, **kwargs):
+            if target.name == "forms.json":
+                raise KeyboardInterrupt
+            publish(work, target, **kwargs)
+
+        with patch.object(choose_steps.Work, "publish", cut), self.assertRaises(KeyboardInterrupt):
+            self.save_forms("row", "--json", str(self.report))
+        calls = self.calls()
+        saved = self.saved / "row.litertlm"
+        identity = saved.stat().st_ino
+        report = self.save_forms("row", "--json", str(self.report))
+        self.assertEqual(self.calls(), calls)
+        self.assertEqual(saved.stat().st_ino, identity)
+        self.assertEqual(report, json.loads(self.report.read_text()))
+
+    def test_folder_cpu(self):
+        for flag in ("--for-another-gpu", "--from-folder"):
+            a = self.parser.parse_args(["choose", "M", "N", flag, "--cpu"])
+            with self.assertRaisesRegex(Unusable, "--cpu"):
+                a.run(a)
+
+    def test_folder_changed(self):
+        self.save_forms()
+        file = self.saved / "down.litertlm"
+        file.write_bytes(b"x" * file.stat().st_size)
+        with patch("fast.check_opens.check_opens", side_effect=AssertionError):
+            with self.assertRaisesRegex(Unusable, "down.litertlm.*changed"):
+                self.time_forms()
+            file.unlink()
+            with self.assertRaisesRegex(Unusable, "down.litertlm.*missing"):
+                self.time_forms()
+            with patch.object(choose_steps, "version", return_value="other"), self.assertRaisesRegex(Unusable, "LiteRT-LM.*other"):
+                self.time_forms()
+        self.assertFalse(self.best.exists())
+
+    def test_folder_gpu(self):
+        self.save_forms()
+        with self.assertRaisesRegex(Unusable, "GPU.*careful.litertlm"):
+            self.time_forms(refused="careful")
+        self.assertFalse(self.best.exists())
+        self.assertIn("GPU could not open row.litertlm", self.time_forms(refused="row"))
+        self.assertNotIn("time-row-1-careful", self.calls())
+        self.assertEqual(self.best.read_bytes(), (self.saved / "down.litertlm").read_bytes())
+
+    def test_folder_no_clear(self):
+        self.start("none")
+        with redirect_stdout(StringIO()) as out:
+            rows = self.save_forms()["files"]
+        self.assertIn("only careful.litertlm", out.getvalue())
+        self.assertEqual(sorted(p.name for p in self.saved.iterdir()), ["careful.litertlm", "forms.json"])
+        for row in rows[1:]:
+            self.assertIn("BELOW", row["reason"])
+            self.assertNotIn("file", row)
+        self.time_forms()
+        self.assertEqual(self.best.read_bytes(), (self.saved / "careful.litertlm").read_bytes())
+
+    def test_folder_early_stop(self):
+        self.start("early")
+        rows = self.save_forms()["files"]
+        self.assertEqual(rows[1]["stopped"]["stopped"], 40)
+        self.assertNotIn("questions-row-1", self.calls())
+        self.assertFalse((self.saved / "row.litertlm").exists())
+        self.assertTrue((self.saved / "down.litertlm").is_file())
+        self.assertTrue(self.journal()[1]["removed"])
+
+    def test_pair_and_benchmarks(self):
+        self.start("pair lost")
+        with patch.object(choosing, "free_gpu", return_value=80 << 30), patch("fast.progress.say") as say:
+            result = self.run_choice()
+        self.assertIn("together  ask-careful-1 and ask-row-1", [c.args[0] for c in say.call_args_list])
+        active, pairs = set(), []
+        for line in (self.folder / "events").read_text().splitlines():
+            what, key = line.split()
+            if what == "end":
+                active.remove(key)
+            else:
+                if active:
+                    pairs.append(active | {key})
+                active.add(key)
+        self.assertFalse(active)
+        parts = result["seconds_by_part"]
+        self.assertGreater(parts["ask-careful-1 and ask-row-1"], 0)
+        self.assertAlmostEqual(sum(parts.values()), sum(step["seconds"] - step.get("overlap_seconds", 0) for step in self.journal()))
+        self.assertEqual(pairs, [{"read-careful-1", "read-row-1"}, {"ask-careful-1", "ask-row-1"}])
+        self.assertEqual(result["selected"], "down")
+        self.assertEqual(self.calls().count("ask-careful-1"), 1)
+        before = self.calls()
+        self.assertEqual(self.run_choice(), result)
+        self.assertEqual(self.calls(), before)
+        self.start("lost")
+        serial = self.run_choice()
+        self.assertEqual(result["files"], serial["files"])
+        self.assertEqual(result["sha256"], serial["sha256"])
+
+    def test_pair_cut(self):
+        for stopped in (None, "ask-row-1", "ask-careful-1"):
+            with self.subTest(stopped=stopped):
+                self.cut_pair(stopped)
+
+    def cut_pair(self, stopped):
+        self.start("pair cut " + stopped if stopped else "pair cut")
+        actual = choose_steps.time.sleep
+        cut = False
+
+        def stop(seconds):
+            nonlocal cut
+            saved = len(list(self.folder.glob("*.saved")))
+            if not cut and saved and saved + sum(s["done"] for s in self.journal()[-2:]) == 2:
+                cut = True
+                with self.assertRaisesRegex(Unusable, "Another run"):
+                    self.run_choice()
+                raise KeyboardInterrupt
+            actual(seconds)
+
+        with patch.object(choosing, "free_gpu", return_value=80 << 30):
+            with patch.object(choose_steps.time, "sleep", stop), self.assertRaises(KeyboardInterrupt):
+                self.run_choice()
+            old = self.journal()[-2:]
+            old = [s for s in old if not s["done"]]
+            self.assertEqual(len(old), 1 if stopped else 2)
+            self.assertTrue(all(s["interrupted"] for s in old))
+            (self.folder / "case").write_text("pair resume")
+            self.assertEqual(self.run_choice()["selected"], "row")
+        new = self.journal()[-len(old)-1:-1]
+        if stopped:
+            self.assertEqual(self.calls().count("ask-row-1") + self.calls().count("ask-careful-1"), 3)
+        for a, b in zip(old, new):
+            part = a["report"] + ".part"
+            self.assertEqual(b["resumed_from"], {part: a["outputs"][part]["sha256"]})
+            self.assertEqual((b["attempt"], b["done"]), (1, True))
+        calls = self.calls()
+        self.run_choice()
+        self.assertEqual(self.calls(), calls)
+
+    def test_cut_after_one_time_was_saved(self):
+        self.start("pair")
+        record = choose_steps.Work.record_exit
+
+        def cut(work, step, paths):
+            record(work, step, paths)
+            if "together" in step:
+                raise RuntimeError("cut")
+
+        with (patch.object(choosing, "free_gpu", return_value=80 << 30),
+              patch.object(choose_steps.Work, "record_exit", cut), self.assertRaises(RuntimeError)):
+            self.run_choice()
+        pair = self.journal()[-2:]
+        self.assertTrue(any(s.get("overlap_seconds") for s in pair))
+        missing, = [s for s in pair if not s["done"]]
+        parts = self.run_choice()["seconds_by_part"]
+        solo, = [s for s in self.journal() if s["key"] == missing["key"] and s["done"]]
+        self.assertEqual(parts.get(solo["key"]), solo["seconds"])
+
+    def test_pair_failure(self):
+        self.start("pair retry")
+        with patch.object(choosing, "free_gpu", return_value=80 << 30):
+            self.assertEqual(self.run_choice()["selected"], "row")
+        self.assertEqual(self.calls().count("ask-careful-1"), 1)
+        self.assertEqual(self.calls().count("ask-row-1"), 2)
+        self.assertIn("--against", self.journal()[-2]["command"])
+        self.start("pair fail")
+        with patch.object(choosing, "free_gpu", return_value=80 << 30):
+            for _ in range(2):
+                with self.assertRaisesRegex(Unusable, "ask-careful-1 stopped twice"):
+                    self.run_choice()
+        self.assertEqual(self.calls().count("ask-careful-1"), 2)
+        self.assertNotIn("questions-row-1", self.calls())
+        self.assertTrue(next(s for s in self.journal() if s["key"] == "ask-row-1")["cancelled"])
+
+    def test_joint_stop_and_next_form(self):
+        self.start("joint")
+        with patch.object(choosing, "free_gpu", return_value=80 << 30):
+            result = self.run_choice()
+        self.assertEqual((result["selected"], result["files"][1]["stopped"]["stopped"]), ("down", 40))
+        reference, resumed = [s for s in self.journal() if s["key"] == "ask-careful-1"]
+        self.assertIn(reference["report"], resumed["resumed_from"])
+        self.assertNotIn("questions-row-1", self.calls())
+        before = self.calls()
+        self.assertEqual(self.run_choice(), result)
+        self.assertEqual(self.calls(), before)
+
+    def test_little_or_unknown_memory(self):
+        for free in (None, 1 << 30):
+            self.start("pair")
+            with patch.object(choosing, "free_gpu", return_value=free):
+                self.assertEqual(self.run_choice()["selected"], "row")
+            self.assertFalse(any("together" in step for step in self.journal()))
+            self.assertIn("--against", self.journal()[-2]["command"])
 
     def test_int8_cache_in_model_commands(self):
         self.start("none")
@@ -447,6 +716,46 @@ class Tests(unittest.TestCase):
             self.assertEqual(self.run_choice("--hours", 0), result)
         self.assertFalse(list(self.folder.glob(".choose-*")))
 
+    def test_only_empty_reservations(self):
+        link, reserve = os.link, os.open
+
+        def limited(old, new):
+            if self.work in Path(new).parents:
+                return link(old, new)
+            raise OSError(errno.ENOTSUP, "No hard links")
+
+        def refuse(path, *args, **kwargs):
+            if path == self.best:
+                raise PermissionError(errno.EACCES, "Cannot reserve this name")
+            return reserve(path, *args, **kwargs)
+
+        with (patch("os.link", limited), patch.object(publish, "exclusive_move", publish.claimed_move),
+              patch("os.symlink", side_effect=OSError(errno.ENOTSUP, "No symbolic links"))):
+            with patch("os.open", refuse), self.assertRaises(Unusable) as why:
+                self.run_choice("--hours", 0)
+            self.assertIn(self.journal()[0]["model"], str(why.exception))
+            self.assertEqual(self.run_choice("--hours", 0)["selected"], "careful")
+            self.assertEqual(self.best.read_bytes(), Path(self.journal()[0]["model"]).read_bytes())
+            self.assertEqual(self.calls(), ["careful"])
+
+    def test_other_writer_during_choice(self):
+        link = os.link
+
+        def compete(old, new):
+            if new == self.best:
+                self.best.write_bytes(b"theirs")
+            link(old, new)
+
+        for attempt in range(2):
+            with self.subTest(attempt=attempt), patch("os.link", compete), self.assertRaises(Unusable) as why:
+                self.run_choice("--hours", 0)
+            self.assertIn(f"{self.best} is there already. Move that file away and repeat the same command.", str(why.exception))
+            self.assertIn(self.journal()[0]["model"], str(why.exception))
+            self.assertEqual(self.best.read_bytes(), b"theirs")
+        self.best.rename(self.folder / "other")
+        self.assertEqual(self.run_choice("--hours", 0)["selected"], "careful")
+        self.assertEqual(self.calls(), ["careful"])
+
     def test_cpu_attention_in_guide(self):
         guide = (CHILD.parents[1] / "CHOOSE.md").read_text(encoding="utf-8")
         sentence = guide.split("With `--cpu`", 1)[1].split(".")[0]
@@ -496,6 +805,17 @@ class Tests(unittest.TestCase):
         a = self.parser.parse_args([*self.options, "--cpu"])
         self.assertEqual(choosing.recipes(a)[0], "fit")
         self.assertNotIn("attention.rows", choosing.settings(a, "row"))
+
+    def test_changed_settings(self):
+        for options in ([], ["--forms", "row"]):
+            a = self.parser.parse_args([*self.options, *options])
+            a.turns = a.rows = False
+            with patch("fast.progress.say") as say:
+                flags = choosing.settings(a, choosing.recipes(a)[0])
+            self.assertNotIn("--spread", flags)
+            self.assertNotIn("attention.rows", flags)
+            say.assert_called_once()
+            self.assertRegex(say.call_args.args[0], "row.*--spread.*one operator.*rows")
 
     def test_changed_trusted_file(self):
         old = self.folder / "trusted.litertlm"
@@ -595,3 +915,17 @@ class Tests(unittest.TestCase):
         self.run_choice(*options)
         with choose_steps.working(self.work, words) as work:
             self.assertEqual(choosing.Choice(a, work).cost.estimate()[0], 0)
+
+
+class Memory(unittest.TestCase):
+    def test_memory_sources(self):
+        with patch.object(choosing.sys, "platform", "darwin"), patch.object(choosing.platform, "machine", return_value="arm64"):
+            with patch("subprocess.check_output", return_value="(page size of 16384 bytes)\nPages free: 12345."):
+                self.assertEqual(choosing.free_gpu(), 12345 * 16384)
+        with patch.object(choosing.sys, "platform", "linux"), patch("shutil.which", return_value="nvidia-smi"), patch("subprocess.check_output") as query:
+            query.return_value = "77000\n11000\n"
+            self.assertEqual(choosing.free_gpu(), 11000 << 20)
+            query.return_value = "N/A\n"
+            self.assertIsNone(choosing.free_gpu())
+            query.side_effect = OSError
+            self.assertIsNone(choosing.free_gpu())

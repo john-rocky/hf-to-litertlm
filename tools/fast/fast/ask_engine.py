@@ -43,6 +43,7 @@ def room_of(path, details=None, template=None, day=None):
     from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
 
     from .check_file import File
+    from .given import by_itself
     from .reply_channels import stored_marks, stored_prompt_end
 
     try:
@@ -50,7 +51,7 @@ def room_of(path, details=None, template=None, day=None):
         data = next((data for (kind, _), data in file.others().items() if kind == "LlmMetadataProto"), None)
         meta = LlmMetadata.FromString(data.tobytes()) if data is not None else LlmMetadata()
         room = meta.max_num_tokens
-        room = room if room > 0 else file.decoder.slots()
+        room = room if room > 0 else by_itself(file.decoder.slots(), None)
     except (Refused, Unusable, OSError, AttributeError, KeyError, ValueError, DecodeError):
         room = 0
     if room <= 0:

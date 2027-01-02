@@ -28,7 +28,7 @@ def sizes_beside(language, drafter, drafts):
         fixed.update((COLUMNS, d.groups))
         for m in (language.mixture, c.mixture):
             if m:
-                fixed.update((m.experts, m.chosen, m.width))
+                fixed.update((m.padded, m.chosen, m.width))
         for start, count, size in d.runs():
             fixed.update((start, count, size, count * size))
     else:

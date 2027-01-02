@@ -105,6 +105,9 @@ class OldFile:
         self.experts = None
         if c.expert_layers:
             self.experts = Experts(self.model, self.restored or open_graph(self.container, self.section), c, decoded)
+            if any(part.choice.real != part.n for part in decoded) or "model_experts" in self.section.items:
+                if any(str(part.choice.real) != self.section.items.get("model_experts") for part in decoded):
+                    raise Refused("The expert count in the file notes disagrees with the router.")
             self.matrices.update(self.experts.matrices)
             gated = tuple(i for i, part in self.experts.parts["decode"].items() if part.shared_gate or part.with_gate)
             size = sum(m.tensor.place[1] for name, m in self.experts.matrices.items() if name.endswith("_codes"))

@@ -2,6 +2,7 @@
 import math
 
 from .errors import Refused
+from .given import largest_room
 from .hf_rotation import decoder_rope
 from .record import ExpertConfig, Mixture
 
@@ -206,7 +207,7 @@ def configuration(c, context):
     turns = one_rotation(s, s["rope_parameters"], r)
     bounds = limits(s, turns.longest)
     cache = choose_context(context, bounds)
-    local = tuple(i for i, t in enumerate(s["layer_types"]) if t == "sliding_attention" and s["sliding_window"] < cache)
+    local = tuple(i for i, t in enumerate(s["layer_types"]) if t == "sliding_attention" and s["sliding_window"] < largest_room(cache))
     normalize = s["norm_topk_prob"]
     sparse = tuple(range(s["first_k_dense_replace"], n))
     try:

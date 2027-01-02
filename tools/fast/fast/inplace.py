@@ -11,18 +11,20 @@
 An edit finds its place in a graph and says what it will do, as {signature: Claim}; then it changes the tables. check_inplace.py
 compares both graphs afterwards, operator by operator and number by number, and refuses everything that no claim names.
 """
+import os
 import re
 from functools import cached_property
 from typing import Callable, NamedTuple
 
 import numpy as np
 
-from . import contract, conv_state, empty_places, forms as ledger, gate, lift, linear, linear_counts, linear_rows, norms, precision
+from . import contract, conv_state, empty_places, forms as ledger, gate, half_places, lift, linear, linear_counts, linear_rows, norms, precision
 from .check_inplace import ABOUT, PROMPT, SCORES, Claim, compare_files, compare_graphs, only_prompt_ends
 from .container import Container
-from .errors import Refused
+from .errors import Refused, Unusable
 from .fields import Rows, open_graph, readers
 from .forms import version
+from .given import opened
 from .kinds import check_notes, compiled, no_decoder
 from .line_ends import LineEnds
 from .old_graph import OUTSIDE, Model
@@ -135,10 +137,16 @@ def unread_scores(skim):
     )
 
 
-def slots_of(skim):
-    """How many tokens the caches hold, by the mask of `decode`; None if it has no mask."""
+def stored_slots(skim):
+    """The length of the caches as it stands in the graph, by the mask of `decode`; None if it has no mask. A prime only holds the place of the real one."""
     call = skim.signatures["decode"]
     return max((max(call.graph.shape(t)) for name, t in call.inputs if "mask" in name), default=None)
+
+
+def slots_of(skim):
+    """How many tokens the caches hold once the file is open."""
+    slots = stored_slots(skim)
+    return opened(slots) if slots else slots
 
 
 def share_of(skim, claims):
@@ -218,6 +226,15 @@ EDITS = [
         "0.20.0",
         operator=conv_state.NAME,
     ),
+    Edit(
+        "half_products",
+        "The large matrix products run in 16 bits on a GPU, and all other numbers stay in 32 bits.",
+        half_places.find,
+        half_places.change,
+        half_places.only_products,
+        form=half_places.FORM,
+        asked=True,
+    ),
 ]
 
 
@@ -241,20 +258,20 @@ def find_decoder(container):
     return models[0]
 
 
-def plan_edits(container, forms=(), head=False, path=None, *, for_check=False):
-    """`forms`: names of edits that somebody asks for."""
-    return Plan(container, forms, without=ledger.in_place_without(path), head=head, for_check=for_check)
+def plan_edits(container, forms=(), head=False, path=None, *, for_check=False, threads=None, runtime=None):
+    """`forms`: names of edits that somebody asks for. `threads`: for half_places.py, which runs the decoder."""
+    return Plan(container, forms, without=ledger.in_place_without(path), head=head, for_check=for_check, threads=threads, path=path, runtime=runtime)
 
 
-def edit_claims(edit, skim, found):
-    """An RMS norm inside a previously claimed block belongs to that block."""
-    if edit.form != ledger.NORM:
+def edit_claims(edit, skim, found, chosen=None):
+    """An RMS norm inside a previously claimed block belongs to that block, and so does a product. `chosen`: the matrices for half_places.py."""
+    if edit.form not in (ledger.NORM, half_places.FORM):
         return edit.find(skim)
     covered = {}
     for _, claims in found:
         for name, claim in claims.items():
             covered[name] = covered.get(name, frozenset()) | claim.gone
-    return edit.find(skim, covered)
+    return edit.find(skim, covered, chosen) if edit.form == half_places.FORM else edit.find(skim, covered)
 
 
 def plan_of_pair(old, new, head=False):
@@ -264,17 +281,27 @@ def plan_of_pair(old, new, head=False):
     asked = [activation] if activation else []
     before, after = (Skim(Model(c.source, find_decoder(c).begin)) for c in (a, b))
     names = {edit.form for edit in EDITS if edit.form}
-    found = []
+    found, half, gone = [], frozenset(), {}
     for edit in EDITS:
-        if edit.form and (claims := edit_claims(edit, before, found)) and not edit.find(after):
+        if edit.form == half_places.FORM:
+            if half := half_places.chosen_in(before, after, gone):
+                asked.append(edit.form)
+            continue
+        claims = edit_claims(edit, before, found)
+        if edit.form and (not claims or edit.find(after)):
+            continue
+        for name, claim in claims.items():
+            gone[name] = gone.get(name, frozenset()) | claim.gone
+        if edit.form:
             found.append((edit, claims))
             asked.append(edit.form)
-    return Plan(a, asked, without=names, head=head)
+    return Plan(a, asked, without=names, head=head, chosen=half)
 
 
 class Plan:
-    def __init__(self, container, forms=(), without=(), head=False, *, for_check=False):
-        """`without`: names of edits that are not made by themselves, but only where `forms` has them."""
+    def __init__(self, container, forms=(), without=(), head=False, *, for_check=False, chosen=None, threads=None, path=None, runtime=None):
+        """`without`: names of edits that are not made by themselves, but only where `forms` has them. `chosen`: the matrices whose products
+        run in 16 bits, where that is known."""
         self.for_check = for_check
         activation = precision.requested(forms)
         self.container, self.section = container, find_decoder(container)
@@ -296,10 +323,25 @@ class Plan:
             if note.text(0) not in NOTES:
                 raise Refused(f"The graph has the note `{note.text(0)}`, which may name operators by their numbers, and an edit changes those.")
         every, found = [], []
+        self.header, self.choice = {}, None
+        already = self.section.items.get("products") == precision.HALF
+        if half_places.FORM in forms:
+            if path == "cpu":
+                raise Unusable(f"{half_places.FORM} needs a GPU, so omit --path cpu.")
+            if already:
+                raise Refused("The large products of this file run in 16 bits already.")
+            if activation or not precision.fact(self.section) or precision.takes_half(self.skim):
+                raise Refused(f"{half_places.FORM} is for a decoder that asks a GPU for 32-bit numbers in every product, and it keeps that note. Give no other form for the numbers.")
+            if chosen is None:
+                self.choice = half_places.choose(container, self.section, self.skim, threads or min(8, os.cpu_count() or 1))
+                chosen = self.choice.chosen
+            self.header = half_places.HEADER
         for edit in EDITS:
             if edit.form == ledger.NORM and edit.form in without and edit.form not in forms:
                 continue
-            if claims := edit_claims(edit, self.skim, found):
+            if edit.form == half_places.FORM and edit.form not in forms and (already or not precision.fact(self.section) or precision.takes_half(self.skim)):
+                continue
+            if claims := edit_claims(edit, self.skim, found, chosen):
                 every.append((edit, claims))
                 if edit.form in forms or not edit.asked and edit.form not in without:
                     found.append((edit, claims))
@@ -311,14 +353,19 @@ class Plan:
         self.facts = [x for x in (conv_state.fact(self.skim), empty_places.fact(self.container, self.skim), unread_scores(self.skim), precision.fact(self.section)) if x]
         self.facts += [f"Only for those who ask, with --form {edit.form}: {edit.what}" for edit, _ in every if edit.asked and edit.form not in forms]
         if not found and not self.notes and not head:
-            raise NothingToEdit(" ".join(["The prompt graphs of this file end at the caches already; there is nothing that can be edited in place.", *self.facts]))
+            nothing = NothingToEdit(" ".join(["The prompt graphs of this file end at the caches already; there is nothing that can be edited in place.", *self.facts]))
+            nothing.way_out = precision.way_out(self.section, self.skim, forms, path, container=container, runtime=runtime)
+            raise nothing
         self.facts += [x for x in [other_senses(container)] if x]
         self.lines = LineEnds(container)
         self.found, self.claims, self.order = found, {}, {}
         for name in dict.fromkeys(name for _, claims in found for name in claims):
             count = self.skim.signatures[name].graph.count
             self.claims[name], self.order[name] = together(count, [claims[name] for _, claims in found if name in claims])
-        self.edits = [{"name": edit.name, "what": edit.what} for edit, _ in found]
+        self.edits = [{"name": edit.name, "what": self.choice.what if self.choice and edit.form == half_places.FORM else edit.what} for edit, _ in found]
+        if self.header:
+            self.edits[-1]["warning"] = precision.HALF_WARNING if self.choice else f"{precision.HALF_WARNING} This check did not read the largest values again. The command file reads them before it writes."
+            self.facts += self.choice.facts() if self.choice else ()
         self.runtime = max((edit.runtime for edit, _ in found if edit.runtime), key=version, default="")
         self.activation_runtime = precision.oldest_runtime(activation)
         self.runtime = max(self.runtime, self.activation_runtime, contract.expert_runtime(self.skim.model), key=version)
@@ -387,7 +434,7 @@ class Plan:
             if self.runtime and s.kind == ABOUT:
                 first = contract.oldest_runtime(self.skim.model)
                 data = with_oldest_runtime(s.number, data, max(first, self.activation_runtime, key=version))
-            out.append((s.number, notes | self.notes if s is self.section else notes, data))
+            out.append((s.number, notes | self.notes | self.header if s is self.section else notes, data))
         return out
 
     def _new_graph(self):
@@ -472,8 +519,8 @@ class Plan:
 
     def check(self, path, *, checked_embedder=False, schedule=None):
         """Reads the finished file and compares it with the old one: every section, every table, every number."""
-        result = compare_files(self.container, Container(path), find_decoder, self.claims, self.notes, self.runtime,
-                               checked_embedder=checked_embedder, restore_lifts=not self.already_lifted, schedule=schedule)
+        result = compare_files(self.container, Container(path), find_decoder, self.claims, self.notes | self.header, self.runtime,
+                               checked_embedder=checked_embedder, restore_lifts=bool(self.notes) and not self.already_lifted, schedule=schedule)
         if self.lifts:
             result.update(lifted=True, what="Every code is unchanged and the graph undoes each change of scale exactly.")
         return result
@@ -481,7 +528,7 @@ class Plan:
     @property
     def needs_gpu(self):
         """Whether a CPU can not show what this plan changes: the new file is not checked before a GPU has answered with it."""
-        return self.only_on_a_gpu or bool(self.notes)
+        return self.only_on_a_gpu or bool(self.notes or self.header)
 
     def run(self, path, threads=4, gpu=False):
         """Runs the old and the new file on a CPU, and with `gpu` on the GPU of this machine, and compares caches, scores and answers.

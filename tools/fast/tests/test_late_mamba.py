@@ -47,6 +47,7 @@ class LateMamba(unittest.TestCase):
         for drafts in (1, 4):
             with self.subTest(drafts=drafts):
                 prove(drafts=drafts)
+        prove(replace(NEMOTRON, mamba_width=80))
         prove(d=replace(DFLASH, taps=(1, 3)), lengths=(16, 32))
 
     def test_beside_attention(self):

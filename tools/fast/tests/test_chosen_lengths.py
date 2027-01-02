@@ -154,7 +154,7 @@ class Chosen(Folder):
         parts = [(s.kind, s.items, lambda s=s: [old.container.data(s)]) for s in old.container.sections]
         parts.append(("ExecutorMetadataProto", {}, lambda: [metadata.caches(old.config).SerializeToString()]))
         pack.write_sections(self.old, parts)
-        cli("file", self.old, self.new, "--threads", 1, "--no-test", "--prompt-lengths", "16,4")
+        cli("file", self.old, self.new, "--threads", 1, "--no-test", "--prompt-lengths", "16,4", "--form", "mamba.step")
         self.signatures(self.new, [16, 4])
         self.prompts(self.new, "a", (3, 4, 16, 35))
         for line in Comparison(File(self.old), File(self.new), 1).run():
@@ -297,8 +297,8 @@ class Chosen(Folder):
             edit.assert_not_called()
 
     def test_already_fast_fallback_stays_check_only(self):
-        found = SimpleNamespace(signs_of_a_switch=[plans.COMPUTED], is_fast=False, looks_like=lambda names: True)
-        finished = SimpleNamespace(is_fast=True, stays=True)
+        found = SimpleNamespace(signs_of_a_switch=[plans.COMPUTED], has_the_form=False, looks_like=lambda names: True)
+        finished = SimpleNamespace(has_the_form=True, stays=True)
         with patch.object(plans, "Whole", side_effect=[Refused(plans.HAS_BLOCK), found, finished]) as whole, \
                 patch.object(plans, "InPlace", side_effect=Refused("Nothing to edit.")):
             plan = plans.graph_plan(self.old, [], None, None, False, False, False, for_check=True)

@@ -420,9 +420,10 @@ class EditInPlace(unittest.TestCase):
             with self.subTest(name):
                 weights_inside(self.at / f"{name}.litertlm", old := self.at / f"{name}.fp32.litertlm", no_angles, {precision.NOTE: "fp32"})
                 if cut:
-                    scores, bits = plan_edits(Container(old)).facts
+                    scores, bits, asked = plan_edits(Container(old)).facts
                     self.assertRegex(scores, r"of all 16 tokens \(logits \[1, 16, \d+\], in decode \[1, 1, \d+\]\).* \d+ % of the multiplications \(with a cache of 64 tokens\)")
                     self.assertEqual(bits, precision.FACT)
+                    self.assertIn("with --form products.fp16:", asked)
                 else:
                     with self.assertRaisesRegex(NothingToEdit, precision.FACT):  # a fact, and no advice
                         plan_edits(Container(old))

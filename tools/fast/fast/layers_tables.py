@@ -32,7 +32,7 @@ class Moved(Matrix):
         self.rescale = rescale
         self.table, self.shared, self.down, self.factor = table, shared, down, factor
         self.shape, self.bits, self.tensor_shape = want.shape, want.bits, want.tensor_shape
-        self.n = want.bank.experts if shared else self.tensor_shape[1]
+        self.n = want.cache.mixture.padded if shared else self.tensor_shape[1]
 
     def scales(self, start, count):
         return b""
@@ -72,7 +72,7 @@ class Separate(Matrix):
 
     def __init__(self, name, want, mixture, codes, scales, gate, source):
         self.name, self.shape, self.block = name, want.shape, want.block
-        self.n, self.down = mixture.experts, name.endswith(".down")
+        self.n, self.down = mixture.padded, name.endswith(".down")
         self.data, self.steps, self.gate = codes, scales, gate
         self.square = source
 
@@ -123,7 +123,7 @@ def take_tables(old, original, wanted, matrices):
             for key in [codes, scales] + ([gate] if dual else []):
                 table, want = matrices.get(key), wanted[key]
                 h, _, _, width = want.tensor_shape
-                if not table or table.bits != want.bits or table.tensor.shape != (h, m.experts + before, 1, width):
+                if not table or table.bits != want.bits or table.tensor.shape != (h, m.padded + before, 1, width):
                     raise Refused(f"The shape, bits or block of {key} in --layers-from do not match this model.")
                 table.tensor_shape = table.tensor.shape
             if before != after:

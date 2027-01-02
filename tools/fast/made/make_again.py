@@ -7,6 +7,8 @@
 #     'litert-lm-builder==0.21.0',
 #     'huggingface-hub==2.8.0',
 #     'jinja2==3.1.6',
+#     'sentencepiece==0.2.3',
+#     'tokenizers==1.0.1',
 #     'ai-edge-litert==2.5.0; sys_platform != "darwin" or platform_machine == "arm64"',
 #     'litert-lm==0.21.0; sys_platform != "darwin" or platform_machine == "arm64"',
 # ]
@@ -49,6 +51,7 @@ from struct import pack
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from fast import reading
+from fast.arguments import KEEP_FULL
 from fast.check_file import File
 from fast.check_texts import TEXTS
 from fast.check_weights import compare_weights
@@ -175,7 +178,10 @@ def write(tool, row, old, new):
     # An older tool may replace existing files. Only edit a result from this run.
     with tempfile.TemporaryDirectory(dir=new.parent) as folder:
         target = Path(folder, new.name)
-        command = [tool / "fast.py", "file", old, target, *row["words"].split(), "--no-test"]
+        words = row["words"].split()
+        if tool == HERE.parent and not any(w.startswith("activations.") for w in words):
+            words += ["--form", KEEP_FULL]  # the published files go on asking a GPU for 32-bit floats, and `file` wants a word about that
+        command = [tool / "fast.py", "file", old, target, *words, "--no-test"]
         if row["prompt_graphs"]:
             command = [HERE / "with_lengths.py", tool, row["prompt_graphs"], *command]
         done = subprocess.run([sys.executable, "-B", *command], cwd=tool, stdout=subprocess.PIPE, text=True)

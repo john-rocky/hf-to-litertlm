@@ -3,6 +3,7 @@ import math
 from dataclasses import dataclass, replace
 
 from .errors import Refused
+from .given import opened
 from .pixtral import image_settings, positive
 from .qwen_eye import WORD
 
@@ -251,7 +252,7 @@ def memory(c):
 def configure(media, folder, decoder, a, outer):
     c = media.config = settings(folder, decoder, a, outer)
     media.places = c.canvas
-    media.context = decoder.cache
+    media.context = opened(decoder.cache)
     media.sizes = (*c.smaller, c.cells)
     media.usual = usual*math.prod(c.grid) if (usual := getattr(a, "picture_default", None)) else c.cells
     media.info = dict(cells=c.cells, sizes=media.sizes, bits=c.bits, max_tokens=c.tokens, grid=c.grid,

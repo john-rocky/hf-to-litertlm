@@ -93,7 +93,7 @@ class Kernels:
         if kind == "SOFTMAX":
             if op.option(0, "f", 0.) != 1:
                 raise Refused("unknown softmax factor")
-            return [softmax(np.clip(x[0], -65504, 65504) if small else x[0], coarse)]
+            return [softmax(np.clip(x[0], -65504, 65504) if small and op.inputs[0] not in self.visible else x[0], coarse)]
         if kind == "CUMSUM" and small and x[0].dtype.kind == "f":
             if op.option(0, "?") or op.option(1, "?"):
                 raise Refused("unexpected sum order")
@@ -324,6 +324,10 @@ def experts(walk, op, inputs, weight):
     ids = ids.reshape(3, -1)
     if ids.dtype.kind != "i" or ids.min() < 0 or ids.max() >= n or ids.shape[1] != x[0].size // h * k:
         raise Refused("invalid expert indices")
+    router = walk.routers[op]
+    routed = k - (n - router.n)
+    if np.any(ids.reshape(-1, k)[:, :routed] >= router.real):
+        raise Refused("invalid routed expert indices")
     factors = op.inputs[9].values().reshape(n).astype("f4")
     tables = []
     bits = int(op.attributes["weight_type"][3:])

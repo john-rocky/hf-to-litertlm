@@ -152,7 +152,7 @@ def configuration(c, context):
         raise Refused("Check partial_rotary_factor against qk_rope_head_dim.")
     turns = one_rotation(c, rope, r)
     before = rope.get("original_max_position_embeddings", 8192)
-    if softmax and context and context > before:
+    if softmax and isinstance(context, int) and context > before:
         raise Refused(f"Use at most {before:,} positions for this original_max_position_embeddings.")
     bounds = limits(c, before if softmax else turns.longest)
     cache = choose_context(context, bounds)

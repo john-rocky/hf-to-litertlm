@@ -4,14 +4,16 @@ config.json decides what the model computes, so nothing in it is passed over: a 
 express, and a key that this module does not know all end the work with one sentence. Only a text and a switch that is off are taken for
 remarks when their key is not known, and the user is told; what changes a model comes with a number, a list or a switch that is on.
 """
+from ctypes import c_float
 from dataclasses import replace
 import json
 
 from . import inkling, ocr, bailing, flint, nanbeige, qwen_next, mixtures, passes as looped, hf_corrected, hf_decoder, hf_experts, hf_latent, laguna, wholes
 from .errors import Refused, Unusable
+from .given import Open, largest_room, place_holder
 from .graph import frequencies
 from .hf_layers import active_window, check_schedule, scheduled, unturned_layers
-from .hf_rotation import olmo_rotations, read_rotation, relic_rotations, one_spelling, rope_settings
+from .hf_rotation import olmo_rotations, read_rotation, relic_rotations, one_spelling, qwen_beta, rope_settings
 from .hf_types import CONVOLUTION, DECODERS, ENDS, GRANITE, HYBRIDS, LAYER, PICTURES, SHORT, TYPES, Type
 from .lengths import final_context
 from .record import Config, ExpertLinearConfig, ExpertMixedConfig, LinearConfig, MixedConfig, Mixture
@@ -48,6 +50,8 @@ HANDLED = set(SIZES.values()) | set(ONLY) | set(
     "head_dim layer_types max_position_embeddings max_window_layers rope_parameters rope_scaling rope_theta sliding_window tie_word_embeddings use_sliding_window".split()
 )
 OWN_CODE = wholes.OWN_CODE | hf_latent.CODE | {"laguna": {"AutoConfig": "configuration_laguna.LagunaConfig", "AutoModelForCausalLM": "modeling_laguna.LagunaForCausalLM"}}
+OWN_CODE["spark2_5"] = {"AutoConfig": "configuration_spark.Spark2_5Config", "AutoModel": "modeling_spark.Spark2_5Model",
+                       "AutoModelForCausalLM": "modeling_spark.Spark2_5ForCausalLM"}
 WHOLE_TEXT = "full_attention", "attention"  # what layer_types calls a layer that sees the whole text
 
 
@@ -84,6 +88,9 @@ def language_part(c):
     for key in c.keys() - allowed:
         if key in inside and c[key] != inside[key]:
             raise Refused(f"Check {key} inside and outside text_config.")
+    flag = {"qwen3_5_moe": "language_model_only", "qwen3_5": "unsloth_fixed_mtp"}.get(c["model_type"])
+    if flag and c.get(flag) is True:
+        allowed.add(flag)
     refuse_unknown(unknown({k: v for k, v in c.items() if k not in inside and v != inner.get(k)}, allowed))
     if inner.get("model_type") not in TYPES:
         raise Refused(unknown_type(inner.get("model_type")))
@@ -159,16 +166,28 @@ def refuse_unknown(found):
 
 def known_keys(c):
     t = TYPES[c["model_type"]]
-    return SILENT | HANDLED | set(t.keys.split()) | set(t.must) | set(t.only) | set(t.sizes.values()) | {"lm_head_bias"} | own_code(c)
+    keys = SILENT | HANDLED | set(t.keys.split()) | set(t.must) | set(t.only) | set(t.sizes.values()) | {"lm_head_bias"} | own_code(c)
+    if c["model_type"] == "llama" and type(c.get("max_sequence_length")) is int and c["max_sequence_length"] > 0:
+        keys.add("max_sequence_length")
+    if c["model_type"] == "qwen3_moe":
+        if c.get("use_qk_norm") is True:
+            keys.add("use_qk_norm")
+        shared = c.get("shared_expert_intermediate_size")
+        if type(shared) is int and shared == 0:
+            keys.add("shared_expert_intermediate_size")
+    return keys
 
 
-def qwen_norms(c, config, tensors):
-    """A partial set of gains still has to pass every shape check."""
-    if c["model_type"] != "qwen3" or c.get("use_qk_norm") is None:
+def qwen_norms(c, config, tensors, whole=None):
+    """A wrapped decoder can omit both norms when it declares use_qk_norm."""
+    if c["model_type"] != "qwen3":
         return config, []
     if not any(name.endswith((LAYER["qn"], LAYER["kn"])) for name in tensors):
-        config = replace(config, qk_norm="none")
-    warning = qwen_norm_note(c["use_qk_norm"], config)
+        if whole is None:
+            raise Refused(f"The Qwen3 checkpoint has no {LAYER['qn']} or {LAYER['kn']}.")
+        if c.get("use_qk_norm") is not None:
+            config = replace(config, qk_norm="none")
+    warning = qwen_norm_note(c.get("use_qk_norm"), config)
     return config, [warning] if warning else []
 
 
@@ -198,8 +217,33 @@ def notes(c, whole):
     if c["model_type"] == "laguna":
         return ["The separate model for guessing tokens ahead is left out."] + ([told] if found else [])
     cache = [nanbeige.NOTE] if nanbeige.has_schedule(c) else []
+    if qwen_beta(c):
+        cache.append("Qwen3 ignores llama_4_scaling_beta in the rotary settings.")
     draft = c["model_type"] == qwen_next.KIND or c.get("mtp_num_hidden_layers") or c.get("num_nextn_predict_layers") or c.get("num_mtp_layers")
     return cache + ([whole.note] if whole else []) + ([ahead] if draft else []) + ([again] if passes(c) > 1 else []) + ([told] if found else [])
+
+
+def check_spark(c, found):
+    if found:
+        raise Refused(f"Spark does not support {min(found)} in config.json.")
+    for key in ("attention_bias", "mlp_bias", "headwise_attn_output_gate", "tie_word_embeddings", "use_cache"):
+        hf_experts.boolean(c, key)
+    for key in ("hidden_size", "intermediate_size", "num_attention_heads", "vocab_size", "max_position_embeddings"):
+        hf_experts.integer(c, key)
+    for key in ("head_dim", "num_key_value_heads"):
+        if c.get(key) is not None:
+            hf_experts.integer(c, key)
+    if c.get("num_key_value_heads") and c["num_attention_heads"] % c["num_key_value_heads"]:
+        raise Refused("Give a multiple of num_key_value_heads for num_attention_heads.")
+    eps = needed(c, "rms_norm_eps")
+    eps = c_float(eps).value if type(eps) in (float, int) and 0 < eps < 2**128 else 0
+    if not 0 < eps < float("inf"):
+        raise Refused("Give a positive finite 32-bit number for rms_norm_eps.")
+    kinds = kinds_of_layers(c)
+    if any(k not in ("sliding_attention", "full_attention") for k in kinds):
+        raise Refused("Give full_attention or sliding_attention for each Spark layer in layer_types.")
+    if "sliding_attention" in kinds:
+        hf_experts.integer(c, "sliding_window")
 
 
 def check(c):
@@ -213,9 +257,14 @@ def check(c):
     if kind == "laguna":
         laguna.validate(c)
     found = unknown(c, known_keys(c))
-    if kind in hf_experts.KINDS or kind == "lfm2_moe":
+    if kind == "spark2_5":
+        check_spark(c, found)
+    if kind in hf_experts.KINDS or kind in ("lfm2_moe", qwen_next.KIND, "qwen3_5_moe_text"):
         for key, value in found.items():
-            if not is_remark(value) or key in ("scoring_func", "router_score_func", "mlp_hidden_act", "topk_method"):
+            if kind == "qwen3_moe" and key == "shared_expert_intermediate_size":
+                hf_experts.refuse(key, value, "only integer zero means no shared expert in Qwen3 MoE")
+            if not is_remark(value) or key in ("scoring_func", "router_score_func", "router_score_function",
+                                               "mlp_hidden_act", "topk_method", "capacity_policy", "norm_topk_prob"):
                 hf_experts.refuse(key, value, "the graph does not support this setting")
     refuse_unknown(found)
     if nanbeige.has_schedule(c):
@@ -258,6 +307,9 @@ def one_rotation(c, rope, width):
     way = rope.get("rope_type", "default")
     if way not in TYPES[c["model_type"]].ways:
         raise Refused(f"The rotary positions are scaled in a way that this tool does not know for the type {c['model_type']} ({way}).")
+    if c["model_type"] == "lfm3" or (c["model_type"] == "qwen3" and way == "yarn"):
+        if type(base) in (float, int) and base < 1:
+            raise Refused("With rope_theta below 1 the frequencies grow along the head.")
     if way == "default":
         rope.pop(before)  # it says nothing where nothing is scaled
     return read_rotation(rope, base, width, needed(c, "max_position_embeddings"))
@@ -329,7 +381,7 @@ def window(c):
 
 def near_layers(c, cache):
     """The fields of record.Config about the layers that see only the last tokens, where the file has room for more."""
-    if not TYPES[c["model_type"]].near or not window(c) or window(c) >= cache:
+    if not TYPES[c["model_type"]].near or not window(c) or window(c) >= largest_room(cache):
         return {}
     layers = tuple(i for i, kind in enumerate(kinds_of_layers(c)) if kind == "sliding_attention")
     return {"window": window(c), "window_layers": layers} if layers else {}
@@ -345,16 +397,24 @@ def in_groups(turned, width):
 
 
 def two_rotations(c, width):
-    """LFM 3: the layers with a window turn whole heads, by a base of their own. The others turn the first numbers of both halves of a head, and the rest
-    stays as it is. The author's code calls that `default` as well, the transformers library `proportional`."""
+    """LFM 3 uses a separate base for window layers. Older two-entry settings also call proportional rotation default."""
     rope = rope_settings(c)
     near, far = (one_spelling(rope.get(kind) or {}) for kind in ("sliding_attention", "full_attention"))
     layers = tuple(i for i, kind in enumerate(kinds_of_layers(c)) if kind in WHOLE_TEXT)
     if not layers and "sliding_attention" in rope:
         return {"theta": one_rotation(c, near, width).base}, None
     share = far.pop("partial_rotary_factor", None)
-    if set(rope) != {"sliding_attention", "full_attention"} or not share or near.get("partial_rotary_factor") not in (None, 1):
+    kinds = {"sliding_attention", "full_attention"}
+    extra = rope.keys() - kinds
+    if not kinds <= rope.keys() or extra - {"rope_type", "rope_theta"} or not share or near.get("partial_rotary_factor") not in (None, 1):
         raise Refused("config.json does not say for both kinds of layers how their heads turn (rope_parameters), and this tool does not guess it.")
+    if extra:
+        if any(rope[key] != far.get(key) for key in extra):
+            raise Refused("Check rope_type and rope_theta against full_attention in rope_parameters.")
+        if type(share) not in (float, int) or not 0 < share <= 1:
+            raise Refused("Check partial_rotary_factor in full_attention.")
+        if far.get("rope_type", "default") == "default" and share != 1:
+            raise Refused("With these rope_parameters, default rotation turns the whole head in full_attention, but the graph would leave part fixed with this partial_rotary_factor.")
     if far.get("rope_type") == "proportional":
         far["rope_type"] = "default"
     near, far = one_rotation(c, near, width), one_rotation(c, far, width)
@@ -363,12 +423,47 @@ def two_rotations(c, width):
     return {"theta": near.base, "frequencies": tuple(turns.tolist()), "frequency_layers": layers}, None
 
 
+def spark_rotations(c, width):
+    """Spark pairs the halves of the prefix that turns, with frequencies for that width (modeling_spark.py:25-57)."""
+    rope = needed(c, "rope_parameters")
+    if extra := rope.keys() - {"sliding_attention", "full_attention"}:
+        raise Refused(f"Spark does not support {min(extra)} in rope_parameters.")
+    if width % 8:
+        raise Refused("Give a multiple of eight for head_dim in Spark.")
+
+    def rotation(kind):
+        part = rope.get(kind, {})
+        if not isinstance(part, dict):
+            raise Refused(f"Give an object for rope_parameters.{kind}.")
+        if part.get("rope_type", "default") != "default":
+            raise Refused(f"Spark supports only the default rope_type in rope_parameters.{kind}.")
+        if extra := part.keys() - {"rope_theta", "partial_rotary_factor", "rope_type"}:
+            raise Refused(f"Spark does not support {min(extra)} in rope_parameters.{kind}.")
+        share = part.get("partial_rotary_factor", 1.)
+        if type(share) not in (int, float) or not 0 < share <= 1:
+            raise Refused(f"Give a partial_rotary_factor above zero and at most one for {kind}.")
+        turned = in_groups(int(width * share), width)
+        base = read_rotation({}, part.get("rope_theta", 10000.), turned, c["max_position_embeddings"]).base
+        return base, turned
+
+    near, far = rotation("sliding_attention"), rotation("full_attention")
+    layers = tuple(i for i, kind in enumerate(c["layer_types"]) if kind == "full_attention")
+    if len(layers) == c["num_hidden_layers"]:
+        near = far
+    fields = dict(theta=near[0], turned=near[1] if near[1] != width else 0)
+    if layers and far != near:
+        fields.update(frequencies=tuple(frequencies(*far).tolist()), frequency_layers=layers)
+    return fields, None
+
+
 def rotation_fields(c, head_dim):
     """(the fields of record.Config about the rotation, the number of positions up to which they hold)"""
     if c["model_type"] == "laguna":
         return laguna.rotation(c, head_dim)
     if c["model_type"] == "lfm3":
         return two_rotations(c, head_dim)
+    if c["model_type"] == "spark2_5":
+        return spark_rotations(c, head_dim)
     if c["model_type"] == "relic":
         return relic_rotations(c, tuple(i for i, kind in enumerate(kinds_of_layers(c)) if kind in WHOLE_TEXT), head_dim)
     turned = c["qk_rope_head_dim"] if c["model_type"] == bailing.KIND else in_groups(int(head_dim * turned_share(c)), head_dim)
@@ -402,6 +497,19 @@ def choose_context(asked, found):
         if longest < 64:
             raise Unusable("No default context fits the model, which needs at least 64 positions for --context.")
         return min(CONTEXT, longest // 64 * 64)
+    if isinstance(asked, Open):
+        if longest < 256:
+            raise Unusable(f"{why.format(longest)}. Open lengths need at least 256 positions.")
+        most = min(asked.most or CONTEXT, longest // 256 * 256)
+        if largest_room(place_holder(most)) > longest:
+            most -= 256
+        if asked.most is None:
+            return place_holder(most)
+        if asked.most > most or asked.prime and largest_room(asked.prime) > longest:
+            best = min(most, asked.most - 256)
+            advice = f"give at most --context open:{best}" if best else "give a fixed length"
+            raise Unusable(f"{why.format(longest)}, so {advice}.")
+        return asked.prime or place_holder(asked.most)
     if asked > longest:
         raise Unusable(f"{why.format(longest)}; {asked} were asked for.")
     if asked < 64 or asked % 4:  # a GPU joins the operators of an attention only for a cache of such a length
@@ -410,7 +518,7 @@ def choose_context(asked, found):
 
 
 def to_config(c, context=None, count=None):
-    """The Config for the graph writer. `context` is the number of tokens that the file shall have room for."""
+    """The Config for the graph writer. `context` is a fixed length, an Open request or None."""
     if c.get("model_type") == "dory2":
         return looped.settings(c, context, count)
     if count is not None:
@@ -442,12 +550,14 @@ def to_config(c, context=None, count=None):
     if handlers := EXPERTS.get(c.get("model_type")):
         c = handlers[0](c)
     c = scheduled(c)
+    if c["model_type"] == "spark2_5" and c.get("layer_types") is None:
+        c = dict(c, layer_types=["full_attention"] * needed(c, "num_hidden_layers"))
     if c["model_type"] == "laguna":
         c = laguna.whole_sizes(c)
     ordinary = c.get("model_type") in hf_experts.KINDS
     if ordinary:
         c, kind, more = hf_experts.ordinary(c)
-        if context is not None and context > c["max_position_embeddings"]:
+        if isinstance(context, int) and context > c["max_position_embeddings"]:
             raise Unusable(f"The context of {context} exceeds max_position_embeddings ({c['max_position_embeddings']}).")
     check(c)
     t = TYPES[c["model_type"]]
@@ -463,7 +573,12 @@ def to_config(c, context=None, count=None):
             raise Refused(f"config.json gives two sizes of a head (head_dim and {key}).")
     rotation, turn_limit = rotation_fields(c, head_dim)
     bounds = limits(c, turn_limit)
+    if context is None and (rope := qwen_beta(c)) and rope.get("attn_factor") is None:
+        before = c.get("original_max_position_embeddings") or rope["original_max_position_embeddings"]
+        bounds.append((int(before), "The old default stops at {} positions"))
     cache = choose_context(context, bounds)
+    if c["model_type"] == "spark2_5":
+        sizes["norm_eps"] = c_float(sizes["norm_eps"]).value
     scale = float(needed(c, "attention_multiplier")) if "attention_multiplier" in t.keys else 0.0
     if "attention_multiplier" in t.keys and scale == 0:
         raise Refused("This tool cannot write zero attention scaling. Use a checkpoint with a nonzero attention_multiplier.")

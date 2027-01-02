@@ -32,6 +32,8 @@ def dimensions(call, blocks, tensors):
     if "M" in blocks:
         i = blocks.index("M")
         _, h, s, d = call.inputs[f"kv_cache_mr_{i}"].shape
+        if d == 16 and h == 5 * math.prod(tensors[f"{i}.dt_bias"].shape):
+            h, d = h // 5, 80
         channels = call.inputs[f"kv_cache_mc_{i}"].shape[-1]
         groups = (channels - h * d) // (2 * s)
     expert = {}
@@ -69,7 +71,10 @@ def short_steps(old):
     made = {t: op for op in ops for t in op.outputs}
     for op in ops:
         if op.kind == "custom operator gated_delta_update":
-            return made[op.inputs[3]].kind == "TRANSPOSE"
+            step = made[op.inputs[3]]
+            if step.kind == "GATHER":
+                step = made[step.inputs[0]]
+            return step.kind == "TRANSPOSE"
     if old.experts:
         part = next(iter(old.experts.parts["decode"].values()))
         shares = made[part.moe.inputs[1]]

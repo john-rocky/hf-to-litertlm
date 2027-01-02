@@ -36,6 +36,7 @@ from .check_file import Line, Refused, layers, tables
 from .check_spread import in_the_coordinates_of_the_file, same_rows
 from .check_stopped import NotFinished
 from .check_one_block import one_block, plain_rows, text_bounds
+from .given import context_for
 from .hf_config import TYPES, settled
 from .product_places import BACK, by_place, first_product, stored_by_place
 from .quantize import LARGEST_BLOCK_SCALE, LEAST_BLOCK_SCALE, as_stored
@@ -110,7 +111,7 @@ def compare_with_original(file, folder, threads, by_text=None):
         from .pass_checks import compare
         from .read_hf import read_model
         from .check_cache import balanced
-        return compare(file, balanced(file, read_model(folder, file.decoder.slots(), file.passes)), threads, by_text)
+        return compare(file, balanced(file, read_model(folder, context_for(file.decoder.slots()), file.passes)), threads, by_text)
     try:
         original, extra, passes, groups, tied = _original(Path(folder), file.blocks)
     except Refused as why:
@@ -177,11 +178,16 @@ def compare_with_original(file, folder, threads, by_text=None):
                             and [words.split()[0] for words, *_ in parts] == ["q", "k", "v"]
                             and len(full) == 3 and [m.identity for m in stack] == [m.identity for m in full[1:]]):
                         parts = parts[1:]
-                if place[1] == 2 and (bank := banks.get((place[0] - 1) % own)) and bank.with_gate:
-                    # selection checks the three filling rows separately in every signature.
-                    router = copy(stack[-1])
-                    router.rows -= 3
-                    stack = [*stack[:-1], router]
+                if place[1] == 2 and (bank := banks.get((place[0] - 1) % own)):
+                    m = bank.mixture
+                    if bank.with_gate or m.padded != m.experts:
+                        # The router proof checks filling rows separately.
+                        router = copy(stack[-1])
+                        router.rows -= 3 * bank.with_gate + m.padded - m.experts
+                        if bank.with_gate and m.padded != m.experts:
+                            rows = [*range(m.experts), m.padded]
+                            router.codes, router.scales = router.codes[rows], router.scales[rows]
+                        stack = [*stack[:-1], router]
                 learned = trained and place not in ((count, 4), (count, 5))
                 jobs.append((signature, parts, stack, "trained" if learned else by_text))
         faults = (check_nemotron.compare_gains(file.decoder, signature, gains) if file.blocks else
@@ -341,6 +347,11 @@ def _original(folder, blocks=()):
             delta_projections(found, int(layer[1]), layer[2], mapped_tensor(mapped, entry), settings)
             continue
         key = (int(layer[1]), PARTS.get(layer[2])) if layer else (None, ENDS.get(short))
+        if model_type == "spark2_5":
+            if short == "embedding.weight":
+                key = None, "table"
+            if layer and layer[2] == "self_attn.q_k_v_proj":
+                key = key[0], "q k v"
         if model_type == bailing.KIND:
             key = key[0], bailing_file.part(layer, settings, key[1])
         if model_type == "lfm3" and layer and layer[2] == "self_attn.g_proj":
@@ -440,7 +451,7 @@ def _some_rows(words, m, start, stop, tensor, first, bias, by_text):
 
 
 def lost_row(table, expert, read, energies=None, text_scales=None):
-    erased = ~table.codes[:, expert].any(1)
+    erased = ~table.codes[:, table.slot(expert)].any(1)
     if not erased.any():
         return
     if energies is None:

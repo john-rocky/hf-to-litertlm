@@ -7,7 +7,7 @@ from unittest.mock import patch
 import numpy as np
 from flatbuffers import flexbuffers
 
-from fast import moe_layer, padded, prove
+from fast import forms, moe_layer, padded, prove, simulate
 from fast.container import Source
 from fast.decoder import write_graph
 from fast.errors import Differs, Refused
@@ -120,6 +120,48 @@ def faulty(fault):
 
 
 class Proof(unittest.TestCase):
+    def test_padding_sizes(self):
+        for n, k, width in ((1, 1, 4), (6, 6, 8), (7, 2, 8), (25, 4, 28)):
+            with self.subTest(experts=n):
+                c = replace(ATTENTION, mixture=replace(MIX, experts=n, chosen=k))
+                aligned = replace(c, mixture=replace(c.mixture, experts=width))
+                self.assertEqual(forms.expert_bytes(c), forms.expert_bytes(aligned))
+                model = Model(Source(write_graph(c, lengths=LENGTHS)))
+                part = branches(model.signature("decode"))[0]
+                self.assertEqual((part.choice.real, part.n), (n, width))
+                self.assertEqual(part.moe.attributes["num_active_experts"], k)
+                self.assertEqual(part.moe.inputs[-1].shape[-1], width)
+
+    def test_padding_loses_even_to_zero(self):
+        x = np.array([[-400, -300, -200, -500, -1], [-7, -6, -5, -4, -3]], "f4")
+        number_type = simulate.number_type
+        for rule in ("chosen", "all"):
+            m = replace(MIX, experts=5, chosen=2, shares=rule)
+            c = replace(ATTENTION, mixture=m)
+            model = Model(Source(write_graph(c, lengths=(2,))))
+            part = branches(model.signature("prefill_2"))[0]
+            part.inputs = part.router.outputs
+            part.operators = part.operators[1:-1]
+            probabilities = next(o.outputs[0] for o in part.operators if o.kind == "SOFTMAX")
+            part.outputs = [probabilities, part.choice.scores, *part.routed]
+            for dtype in ("f4", "f2"):
+                with self.subTest(rule=rule, dtype=dtype):
+                    scores = np.pad(x.astype(dtype), ((0, 0), (0, 3)))[None]
+                    with patch.object(simulate, "number_type", lambda t: np.dtype(dtype).type if t.type == "FLOAT32" else number_type(t)):
+                        probs, ranks, shares, ids = simulate.run(part, [scores], lambda t: None)
+                    self.assertEqual(probs.dtype, dtype)
+                    np.testing.assert_array_equal(probs[..., 5:], 0)
+                    self.assertTrue((ranks[..., 5:] < 0).all())
+                    self.assertTrue((ids < 5).all())
+                    np.testing.assert_array_equal(shares[0, 0], [1, 0])
+                    np.testing.assert_array_equal(ids[0, 1], [4, 3])
+                    real = scores[..., :5]
+                    weights = np.exp(real - real.max(-1, keepdims=True))
+                    expected = np.take_along_axis(weights / weights.sum(-1, keepdims=True), ids, -1)
+                    if rule == "chosen":
+                        expected /= expected.sum(-1, keepdims=True)
+                    np.testing.assert_allclose(shares, expected, rtol=np.finfo(dtype).eps * 2)
+
     def agree(self, c, form="published"):
         worst, gaps = checked(c, form)
         self.assertLess(worst, LIMIT)
@@ -221,7 +263,7 @@ class Reader(unittest.TestCase):
 
 class Records(unittest.TestCase):
     def test_invalid_mixtures(self):
-        for change in (dict(experts=6), dict(chosen=9), dict(block=48), dict(block=32, width=40), dict(bits=2), dict(shares="some"),
+        for change in (dict(experts=5, chosen=6), dict(chosen=9), dict(block=48), dict(block=32, width=40), dict(bits=2), dict(shares="some"),
                        dict(experts=0), dict(chosen=0), dict(width=0)):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 replace(MIX, **change)

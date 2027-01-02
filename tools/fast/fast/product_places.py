@@ -34,6 +34,8 @@ def product_rows(graph, original, config, experts=None):
                 rows = original.weights[name].shape[0]
                 yield name, stored[place], first, rows
                 first += rows
+                if part == "expert_router" and layer in joined:
+                    first += config.mixture.padded - rows
 
 
 def product_places(count, back=False, blocks=(), between=(), packed=(), joined=(), low_rank=False, ling=False):
@@ -76,7 +78,7 @@ def by_place(original, count, own, blocks, back, between):
     ling = any(part == "kva" for _, part in original)
     for i, parts, place in product_places(count, back, blocks, between, packed, gates, (0, "qa") in original, ling):
         joined = ("gate up",) if "gate" in parts else ("q k v" if "q" in parts else " ".join(parts),)
-        for part in dict.fromkeys([*joined, *parts] if "gate" in parts else [*parts, *joined]):  # some originals have them in one matrix
+        for part in dict.fromkeys([*joined, *parts] if "gate" in parts or "q" in parts else [*parts, *joined]):  # joined q k v precedes the head gate
             part = {"head_gate": "head gate", "abc": "a b c"}.get(part, part)
             n = i if i is None else i % own
             if (n, part) in original:

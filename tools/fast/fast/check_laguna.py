@@ -1,6 +1,7 @@
 """The schedules, gates and rotations of the published Laguna decoders."""
 from . import check_rotation
 from .errors import Refused
+from .given import largest_room
 from .record import ExpertConfig, Mixture
 
 # The class puts the correction under the gate. The published header uses
@@ -101,7 +102,7 @@ def dimensions(c, context):
             and set(layers) == {"full_attention", "sliding_attention"})
     full = tuple(i for i in range(n) if layers[i] == "full_attention")
     window = c["sliding_window"]
-    local = tuple(i for i in range(n) if i not in full and context > window)
+    local = tuple(i for i in range(n) if i not in full and largest_room(context) > window)
     theta, far = rotations(c, d, context)
     sparse = tuple(range(1, n))
     require("num_experts and num_experts_per_tok", c["num_experts"] % 4 == 0 and c["num_experts_per_tok"] <= c["num_experts"])

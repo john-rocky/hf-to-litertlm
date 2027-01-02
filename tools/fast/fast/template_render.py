@@ -10,6 +10,14 @@ import jinja2.sandbox
 
 from .errors import TemplateError, Unusable
 
+SPARK_TOOL = r"{{- '\n' + (tool.function | tojson(separators=(',', ':'))) }}"
+SPARK_VALUE = "{{- '<arg_key>' ~ k ~ '</arg_key><arg_value>' ~ (v if v is string else v | tojson(separators=(', ', ': '))) ~ '</arg_value>' }}"
+
+
+def spark_tools(template):
+    return ("<｜start▁of▁sentence｜><|Bot|>" in template and "{%- for tool in tools %}" in template
+            and "{%- for k, v in args.items() %}" in template and SPARK_TOOL in template and SPARK_VALUE in template)
+
 
 @lru_cache(maxsize=32)
 def compiled(template):
@@ -20,7 +28,7 @@ def compiled(template):
         raise TemplateError(message)
 
     env = jinja2.sandbox.ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[jinja2.ext.loopcontrols])
-    if has_headers(template):
+    if has_headers(template) or spark_tools(template):
         env.filters["tojson"] = lambda x, ensure_ascii=False, indent=None, **kw: json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, **kw)
     else:
         env.filters["tojson"] = lambda x, ensure_ascii=False, indent=None, **kw: json.dumps(x, ensure_ascii=ensure_ascii, indent=indent)
@@ -69,6 +77,12 @@ def in_words_of_the_runtime(template):
     """The template engine of the runtime (LiteRT-LM 0.21.0) lacks a few things, and it knows other words for the same. Each change stands
     between the marks of the template only, and check() and check_template.py hold the result against the author's prompts."""
 
+    if spark_tools(template):
+        from .inkling_chat import COMPACT
+
+        template = COMPACT + template.replace(SPARK_TOOL, r"{{- '\n' + (compact(tool.function, false)) }}")
+        template = template.replace(SPARK_VALUE, SPARK_VALUE.replace("(separators=(', ', ': '))", ""))
+
     def inside(tag):
         # The runtime sorts a new call's keys, then puts the name first in history.
         if call := re.fullmatch(r"(\{\{-?\s*)(\w+\.function)(\s*\|\s*tojson\s*-?\}\})", tag[0]):
@@ -82,6 +96,11 @@ def in_words_of_the_runtime(template):
 
     template = re.sub(r"\{[{%].*?[}%]\}", inside, template, flags=re.DOTALL)
     return re.sub(r"%\}\n\n\Z", "%}\n", template)  # the library drops the last line break of the source before it reads it
+
+
+def group_suffix_filter(template):
+    """The runtime can apply trim to the result of endswith instead of its argument."""
+    return re.sub(r"(\{%-?\s*(?:if|elif)\s+\w+\.endswith\()\s*(\w+\s*\|\s*trim)\s*\)", r"\1(\2))", template)
 
 
 def none_is_no_list(template, name):
@@ -115,6 +134,6 @@ def parts(messages):
             response = json.loads(text)
         except (TypeError, ValueError):
             response = "" if text is None else text
-        return [{"type": "tool_response", "name": message["name"], "response": response}]
+        return [{"type": "tool_response", "name": message.get("name", ""), "response": response}]
 
     return [m | {"content": content(m)} for m in messages]

@@ -19,6 +19,7 @@ from .languages import card_of, of_a_card
 from .read_hf import ADAPTER, INDEX, ONE, read_header, weight_files
 from .refetch import damaged
 
+SENTENCE_PIECE = "tokenizer.model", "spiece.model"
 SMALL = ["*.json", "*.jinja"]
 FOLDERS = ["*/*"]  # other forms of the model
 
@@ -199,6 +200,11 @@ def ask_server(model, revision=None, small=SMALL):
     except Exception as e:
         raise not_downloaded(model, e) from None
     sizes = {f.rfilename: f.size for f in now.siblings or [] if "/" not in f.rfilename}
+    if small in (SMALL, TEXT_FILES) and "tokenizer.json" not in sizes:
+        for name in SENTENCE_PIECE:
+            if name in sizes:
+                small = [*small, name]
+                break
     changed = now.last_modified and now.last_modified.strftime("%Y-%m-%d")
     card = now.card_data.to_dict() if now.card_data else {}
     return Source(download(model, now.sha, small), model, now.sha, changed, sizes, languages=of_a_card(card.get("language")), licence=licence_of(card, f"https://huggingface.co/{model}/blob/{now.sha}/"))

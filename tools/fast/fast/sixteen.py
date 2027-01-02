@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import numpy as np
 
 from . import check_definitions, embedder, lift, moe, precision, progress, simulate, sixteen_memory
+from .check_choice import routed
 from .check_file import Line, Matrix
 from .check_run import look_up
 from .container import Container
@@ -122,6 +123,15 @@ class Walk(Kernels):
         self.coarse, self.saved = coarse, {}
         self.slots = call.inputs["mask"].shape[-1]
         self.compact = cache_scores(call.graph.operators, self.slots, call.inputs["mask"])
+        made = {t: op for op in call.graph.operators for t in op.outputs}
+        self.routers = {op: routed(made, op) for op in call.graph.operators if op.kind == moe.MOE}
+        self.visible, self.guards = {}, set()
+        for choice in self.routers.values():
+            if choice.masked:
+                self.visible[choice.masked.outputs[0]] = (choice.n, choice.real)
+                self.guards.add((choice.masked, 2))
+                if choice.finite:
+                    self.guards.add((choice.finite, 1))
         self.masked, self.cache = {call.inputs["mask"]}, {}
         self.pieces, self.ranges = pieces, {}
         start = 0
@@ -156,11 +166,14 @@ class Walk(Kernels):
         self.both("failure", fault)
         raise Broken(failure(self.details["failure"]))
 
-    def check(self, x, small, rounded=False, mask=False):
+    def check(self, x, small, rounded=False, mask=False, lanes=None):
         if x.dtype.kind != "f":
             return x
         x = x.astype("f4", copy=False)
         observed = np.where(np.arange(x.shape[-1]) <= self.pos.reshape(-1, 1, 1, 1, 1), x, 0) if mask else x
+        if lanes:
+            width, real = lanes
+            observed = x.reshape(-1, width)[:, :real]
         lo, hi = float(observed.min()), float(observed.max())
         peak = max(-lo, hi)
         if not small or self.wide:
@@ -305,7 +318,7 @@ class Walk(Kernels):
                         x = x.astype("f4", copy=False)
                         y = half(x)
                         bad = np.isinf(y)
-                        if bad.any():
+                        if bad.any() and (op, i) not in self.guards:
                             value = float(x.flat[np.where(bad, np.abs(x), 0).argmax()])
                             self.both("failure", self.where | dict(reason="constant outside 16 bits", value=value))
                             self.both("invalid", True)
@@ -375,7 +388,9 @@ class Walk(Kernels):
                 masked = len(t.shape) == 4 and t.shape[-1] == self.slots and any(u in self.masked for u in op.inputs) and kind != "SOFTMAX"
                 if masked:
                     self.masked.add(t)
-                checked = tuple(a if i and self.reports[i].get("invalid") else self.check(y, i, kind in MOVES, masked)
+                if kind == "RESHAPE" and op.inputs[0] in self.visible:
+                    self.visible[t] = self.visible[op.inputs[0]]
+                checked = tuple(a if i and self.reports[i].get("invalid") else self.check(y, i, kind in MOVES, masked, self.visible.get(t))
                                 for i, y in enumerate(triple))
                 for i in (1, 2):
                     if self.overflow[i] and not np.isfinite(checked[i]).all():

@@ -1,5 +1,6 @@
 """Inkling opens a new assistant message for every part of a reply."""
 from .reply_channels import EFFORTS
+from .template_wrappers import tool_results
 
 THOUGHT = "<|message_model|><|content_thinking|>"
 TEXT = "<|message_model|><|content_text|>"
@@ -32,29 +33,9 @@ def matches(chat, user):
     return True
 
 
-# The author accepts text parts directly. Only the runtime's tool responses need translation.
-FRONT = """\
-{%- set plain = namespace(messages=[]) -%}
-{%- for message in messages -%}
-    {%- set words = message.content -%}
-    {%- if words and words is not string and message.role == 'tool' -%}
-        {%- for part in words -%}
-            {%- if part.type == 'tool_response' -%}
-                {%- set result = part.response if part.response is string else part.response | tojson -%}
-                {%- set plain.messages = plain.messages + [dict(role='tool', name=part.name, content=result)] -%}
-            {%- else -%}
-                {%- set plain.messages = plain.messages + [dict(message, content=[part])] -%}
-            {%- endif -%}
-        {%- endfor -%}
-    {%- else -%}
-        {%- if message.role == 'assistant' and (message.reasoning_content or message.tool_calls) and words and words is not string and words | length == 1 and words[0].text == '' -%}
-            {%- set message = dict(message, content='') -%}
-        {%- endif -%}
-        {%- set plain.messages = plain.messages + [message] -%}
-    {%- endif -%}
-{%- endfor -%}
-{%- set messages = plain.messages -%}
-"""
+FRONT = tool_results("message.role == 'assistant' and (message.reasoning_content or message.tool_calls) "
+                     "and words and words is not string and words | length == 1 and words[0].text == ''", "''")
+
 
 # LiteRT-LM 0.21 accepts no arguments to tojson. Let it quote the scalar values.
 COMPACT = """\

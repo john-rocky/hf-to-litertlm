@@ -19,7 +19,10 @@ class InstalledTests(unittest.TestCase):
         self.project = tomllib.loads((HERE / "pyproject.toml").read_text("utf-8"))
 
     def test_the_versions_are_those_of_the_requirements(self):
-        self.assertEqual([x.replace("'", '"') for x in self.project["project"]["dependencies"]], lines((HERE / "requirements.txt").read_text("utf-8")))
+        package = [x.replace("'", '"') for x in self.project["project"]["dependencies"]]
+        loose = next(x for x in package if x.startswith("tokenizers"))  # one environment with Transformers, which still asks for an older one
+        self.assertEqual(loose, "tokenizers>=0.23.1,<1.1")
+        self.assertEqual([x.replace(loose, "tokenizers==1.0.1") for x in package], lines((HERE / "requirements.txt").read_text("utf-8")))
 
     def test_every_file_that_the_package_takes_is_there(self):
         for name in self.project["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]:

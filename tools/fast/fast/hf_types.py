@@ -238,6 +238,16 @@ TYPES["flint"] = Type(
 )
 
 TYPES[bailing.KIND] = bailing.description(Type)
+TYPES["spark2_5"] = Type(
+    "Spark2_5ForCausalLM",
+    must={"headwise_attn_output_gate": True},
+    only={"hidden_act": ("gelu",), "gate_attn_act_mode": ("sigmoid",), "use_cache": (True,),
+          "rope_scaling": (None,), "rope_theta": (None,), "use_sliding_window": (None,), "max_window_layers": (None,)},
+    config={"head_gates": True, "activation": "gelu"},
+    tensors={"embed": "model.embedding.weight", "head_gate": "self_attn.g_proj.weight", "o": "self_attn.out_proj.weight"},
+    joined={"qkv": "self_attn.q_k_v_proj.weight"},
+    same={"num_key_value_heads": "num_attention_heads"}, near=True, ways=("default",),
+)
 
 # Paired decoders and models with a schedule of single blocks.
 HYBRIDS = small_hybrids.types(Type)

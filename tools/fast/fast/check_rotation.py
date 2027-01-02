@@ -4,6 +4,7 @@ import math
 import numpy as np
 
 from .errors import Refused
+from .given import opened
 from .hf_rotation import Rotation
 
 
@@ -85,7 +86,7 @@ def parameters(c):
 
 def rotation(c, p, width, context):
     longest = c["max_position_embeddings"]
-    if context > longest:
+    if opened(context) > longest:
         raise Refused("The original context exceeds max_position_embeddings.")
     default = {"solar_open": 1e6, "minimax_m2": 5e6}.get(c["model_type"], 10000.)
     base = float(rotary_number("rope_theta", p.get("rope_theta", default)))
@@ -114,7 +115,7 @@ def rotation(c, p, width, context):
     for key in options - {"truncate"}:
         rotary_number(key, p[key], key in ("factor", "attention_factor"))
     limit = before if p.get("llama_4_scaling_beta") or c["model_type"] == "mistral4" else None
-    if limit and context > limit:
+    if limit and opened(context) > limit:
         raise Refused(f"Use at most {limit:,} positions for this original_max_position_embeddings.")
     factor = p["factor"]
 

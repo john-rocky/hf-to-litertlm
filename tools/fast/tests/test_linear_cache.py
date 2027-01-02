@@ -130,6 +130,17 @@ class LinearCache(unittest.TestCase):
                     self.assertTrue(all(slots < room for _, _, slots in tried))
                 self.assertTrue(any(call.args[4] == room - 1 for call in calls.call_args_list))
 
+    def test_deep_rows(self):
+        """Only from layer DEEP on does a row of the state count against all rows."""
+        from fast import padded
+
+        c, graph = LANGUAGE, write_graph(LANGUAGE, "max", (16, TOKENS))
+        for first, wide in ((c.layers, set()), (0, {True})):
+            with self.subTest(first=first), mock.patch.object(padded, "DEEP", first), mock.patch.object(parallel, "workers", return_value=1), \
+                    mock.patch.object(padded, "_apart", wraps=padded._apart) as calls:
+                prove_graph(graph, c, weights(c))
+                self.assertEqual({call.args[2] for call in calls.call_args_list if len(call.args) > 2 and call.args[2]}, wide)
+
     def test_wrong_masks(self):
         right = operators.mask_rows
 

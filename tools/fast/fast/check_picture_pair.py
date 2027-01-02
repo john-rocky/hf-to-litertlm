@@ -34,10 +34,10 @@ def split(pair):
 
 
 def matrices(graph, name):
-    """The stored weight behind each product, in execution order."""
+    """The stored weight of each product, in execution order, whether or not the graph widens it first."""
     sub = graph.subgraph(name)
     stored = {op.outputs[0]: sub.tensors[op.inputs[0]] for op in sub.operators if graph.name(op) == "DEQUANTIZE"}
-    return [stored[op.inputs[1]] for op in sub.operators if graph.name(op) == "FULLY_CONNECTED"]
+    return [stored.get(op.inputs[1], sub.tensors[op.inputs[1]]) for op in sub.operators if graph.name(op) == "FULLY_CONNECTED"]
 
 
 def same_matrix(a, x, b, y):
@@ -109,7 +109,16 @@ def section(graph):
 def runner(graph):
     from ai_edge_litert.interpreter import Interpreter
 
-    return Interpreter(model_content=bytes(section(graph)), num_threads=1)
+    content = bytes(section(graph))
+    if graph.external:
+        from . import outside_weights
+        from .container import Container
+        from .fields import open_graph
+
+        box = Container(graph.file.path)
+        part, = [s for s in box.sections if s.kind == "TFLiteModel" and s.model_type == graph.model_type]
+        content = outside_weights.joined(open_graph(box, part), exact=True)
+    return Interpreter(model_content=content, num_threads=1)
 
 
 def sample(encode, count, pixels, height, width):
@@ -156,9 +165,11 @@ def equivalent(before, after):
             return False
         if list(constants(joined, name)) != fixed:
             return False
+        if any(getattr(op.builtinOptions, "asymmetricQuantizeInputs", False) for op in joined.subgraph(name).operators):
+            return False  # this tool never asks for it, and a CPU would round otherwise than described
         found = matrices(joined, name)
         if shared is not None:
-            if any(x.buffer != y.buffer or x.type != y.type or not np.array_equal(x.shape, y.shape)
+            if any(joined.place(x) != joined.place(y) or x.type != y.type or not np.array_equal(x.shape, y.shape)
                    or x.type == TYPE.INT8 and not np.array_equal(x.quantization.scale, y.quantization.scale)
                    for x, y in zip(shared, found, strict=True)):
                 return False

@@ -5,6 +5,7 @@ from math import ceil, prod
 
 from . import parallel, progress, tiles
 from .check_stopped import NotFinished
+from .given import opened
 
 MIB = 1 << 20
 PROCESS = 112 * MIB   # Python, schema, arrays and allocator slack
@@ -44,17 +45,19 @@ class Plan:
         for name, shape in dimensions(c).items():
             layer, _, role = name.rpartition(".")
             if len(shape) == 3 and role.startswith("expert_"):
-                n, rows, width = shape
+                _, rows, width = shape
                 m = c.mixture
                 block = m.block_for(int(layer)) or width
                 self.expert = max(self.expert, rows * width)
                 scale = 2 * (width // block) * (2 if not m.gate and role == "expert_up" else 1)
-                self.bank = max(self.bank, rows * (n + m.inside) * (width * bits // 8 + scale))
+                self.bank = max(self.bank, rows * (m.padded + m.inside) * (width * bits // 8 + scale))
                 continue
             if len(shape) != 2 or role == "filter":
                 self.vectors += prod(shape) * 4
                 continue
             rows, width = shape
+            if role == "expert_router":
+                rows = c.mixture.padded
             self.width = max(self.width, width)
             self.matrix = max(self.matrix, rows * width)
             self.rows += rows
@@ -109,7 +112,7 @@ class Plan:
                 from .output_bits import TOKENS
                 from .check_agreement import FIRST, PLACES
 
-                t = TOKENS if self.text else min(c.cache, 2 * PLACES + FIRST + 1 if self.checking else TOKENS)
+                t = TOKENS if self.text else min(opened(c.cache), 2 * PLACES + FIRST + 1 if self.checking else TOKENS)
                 rows = min(v, tile.rows(h, RUN))
                 # The decoder can supply agreement too. It releases its layer before
                 # scoring. Three sets of logits and their sums share one row tile.
@@ -155,7 +158,7 @@ class Plan:
         errors = len(c.expert_layers) * experts * (2 * inner + h) * 16 if self.text else 0
         row_work = min(matrix, 256 * max(self.width, inner))
         peaks["weights"] = base + len(self.lengths) * expanded + errors + n * (12 * self.expert + 48 * row_work)
-        t = min(c.cache, self.prompt + 200)
+        t = min(opened(c.cache), self.prompt + 200)
         kv = c.kv_heads * c.head_dim
         states = 8 * kv * t * c.layers
         if c.linear_heads:
@@ -164,7 +167,7 @@ class Plan:
             states += 8 * len(c.conv_layers) * c.mamba_heads * c.mamba_width * c.state_size
         attention = 24 * c.heads * t**2
         scores = 4 * v * (len(self.lengths) * 2 + 6)
-        cache = 8 * kv * c.cache * (2 * len(self.lengths) + 4)
+        cache = 8 * kv * opened(c.cache) * (2 * len(self.lengths) + 4)
         peaks["logits"] = (base + CHILD + 2 * graph + len(self.lengths) * expanded + 3 * states + cache + scores + attention
                            + 64 * width * t + n * (12 * self.expert + 8 * 512 * self.width))
         held = 16 * self.rows + 16 * len(c.expert_layers) * experts * h

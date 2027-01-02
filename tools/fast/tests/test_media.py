@@ -67,6 +67,19 @@ class Beside(Folder):
         with self.assertRaisesRegex(Refused, r"eye.tflite gives vectors of \[24\] numbers"):  # as short as those for an adapter
             self.written(picture=alone)
 
+    def test_a_file_of_somebody_else_stays(self):
+        from fast.media import own_file
+
+        for other in (False, True):
+            path = self.folder / f"{other}.litertlm"
+            path.write_bytes(b"mine")
+            with self.assertRaises(ValueError), own_file(path):
+                if other:
+                    (self.folder / "other").write_bytes(b"theirs")
+                    (self.folder / "other").replace(path)
+                raise ValueError("a check")
+            self.assertEqual(path.exists(), other)
+
     def test_what_is_said_of_the_model(self):
         self.assertEqual(media.Media(self.parts()).note(wholes.TEXT_ONLY),
                          "The model also looks at pictures. The file gets its language part and the given graphs for pictures and sound.")

@@ -12,7 +12,7 @@ from contextlib import nullcontext
 from copy import copy
 from pathlib import Path
 
-from . import forms, head4, inplace, lift, mamba, pack, progress, recurrent
+from . import forms, head4, inplace, lift, mamba, pack, precision, progress, recurrent
 from .arguments import add_threads, form_name
 from .container import Container, KIND_NAMES
 from .errors import Refused, Unusable
@@ -35,9 +35,9 @@ def minutes(word):
 
 
 def add_pick_command(parsers, write_and_test):
-    p = parsers.add_parser("pick", help="time forms here and check the fastest file")
-    p.add_argument("old", metavar="OLD")
-    p.add_argument("new", metavar="NEW")
+    p = parsers.add_parser("pick", description="Time several forms of OLD on this machine. Write the fastest one that passes the checks to NEW.")
+    p.add_argument("old", metavar="OLD", help="the .litertlm file to try")
+    p.add_argument("new", metavar="NEW", help="the new .litertlm file to write")
     p.add_argument("--path", choices=forms.PATHS, default="webgpu", help="where to run the graph (default webgpu)")
     p.add_argument("--runtime", default=forms.load()["release"]["runtime"], help="target LiteRT-LM version (default %(default)s)")
     p.add_argument("--also", type=form_name, action="append", default=[], metavar="NAME", help="allow this form even if it changes precision or weights")
@@ -75,6 +75,8 @@ class Duplicate(Refused):
 
 
 class Trial(Cached):
+    compares_rooms = False  # the winner is planned once more, and compared there
+
     def __init__(self, old, names, a, seen, change):
         self.seen, self.change = seen, change
         super().__init__(old, names, a.path, a.runtime)
@@ -240,9 +242,7 @@ class Trials:
             version = pack.VERSION
             self.plans[names] = plan.asked_for
         else:
-            from .precision import requested
-
-            requested(switches, a.runtime)
+            precision.requested(switches, a.runtime)
             plan = Edit(self.container, switches, a.path, change)
             signature = (tuple(e["name"] for e in plan.edits), tuple(plan.notes.items()), head)
             if signature in self.signatures:
@@ -336,6 +336,7 @@ def finish(a, old, winners, plans=None):
     for names in winners:
         say(f"Check {label(names)}.")
         args = candidate_args(a, names, a.new)
+        printed = copy(args)
         with staging_directory(a.new, ".fast-check-") as (folder, install):
             args.new = str(Path(folder) / "result.litertlm")
             try:
@@ -346,9 +347,9 @@ def finish(a, old, winners, plans=None):
                         plan = InPlace(a.old, "Only the edits in place were available.", args.form, path=a.path, runtime=a.runtime)
                     else:
                         plan = Cached(old, plans[names], a.path, a.runtime)
-                    args.gpu = (plan.needs_gpu or plan.gpu_only) and a.path == "webgpu"
-                    printed = candidate_args(a, names, a.new)
-                    printed.gpu = args.gpu
+                    args.gpu = printed.gpu = (plan.needs_gpu or plan.gpu_only) and a.path == "webgpu"
+                    section = (plan.plan if isinstance(plan, InPlace) else plan.old).section
+                    args.keep_full = printed.keep_full = bool(precision.fact(section)) and not precision.requested(names)
                     again = command(printed)
                     report = plan.report()
                     if args.change:

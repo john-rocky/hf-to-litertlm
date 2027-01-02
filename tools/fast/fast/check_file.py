@@ -89,10 +89,12 @@ class File:
         self.copied = self.draft_note.startswith("copy ") and "verify" in self.decoder.signatures
         self.blocks = _item(section, b"nemotron_h")
         self.half_products = _item(section, b"products") == "fp16"
+        self.casts_in_place = self.half_products and _item(section, b"product_casts") == "in_place"
         self.kimi_products = _item(section, b"kimi_products")
         if self.blocks and self.activation_note not in precision.FULL:
             raise Refused("Nemotron-H needs 32-bit activations. Rebuild the file with the original settings.")
         self.rounding = _item(section, b"model_rounding") or "plain"
+        self.model_experts = _item(section, b"model_experts")
         # Each pass ends with one projection of the state, even in a layer without a cache.
         self.passes = sum((t.name or b"").endswith(b".update") for t in self.decoder.subgraph("decode").tensors) or None
         if _item(section, b"model_passes") != str(self.passes or ""):

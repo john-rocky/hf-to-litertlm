@@ -269,6 +269,8 @@ def masked_steps(flow):
 
 def check_mask(call, makers, count, update):
     """The sum cannot detect a permutation of the flags. Follow both gates back to the same rows of the mask."""
+    from .old_graph import constant
+
     def source(x, kind, i=0):
         op = makers.get(x)
         if not op or op.kind != kind or len(op.inputs) <= i:
@@ -277,8 +279,6 @@ def check_mask(call, makers, count, update):
 
     total = source(count, "CAST") if count is not None else None
     if count is None or update.kind == "gated_delta_update" and total in makers and makers[total].kind == "RESHAPE":
-        from .old_graph import constant
-
         def gate_mask(gate):
             dt = source(source(gate, "MUL"), "TRANSPOSE")
             return source(dt, "MUL", 1)
@@ -306,6 +306,12 @@ def check_mask(call, makers, count, update):
     if mask.type != "BOOL":
         rows = source(rows, "GREATER")
     for gate in update.inputs[3:5]:
+        if gate in makers and makers[gate].kind == "GATHER":
+            op = makers[gate]
+            gate, indices = op.inputs
+            if (op.option(0) != 1 or op.option(1) or not constant(call.graph, indices)
+                    or not np.array_equal(indices.values(), np.repeat(np.arange(gate.shape[1]), 5))):
+                raise Refused("Repeat each Mamba gate five times along the head axis.")
         dt = source(source(gate, "TRANSPOSE"), "MUL")
         if rows is not mask or source(dt, "MUL", 1) is not flags:
             raise Refused(f"The Mamba update in {call.name} must use the mask rows in the order counted by the convolution.")
@@ -340,7 +346,8 @@ def prefix_mask(call, c):
 
 
 def ports(call, c):
-    t, h, p, s, n = call.inputs["input_pos"].shape[0], c.mamba_heads, c.mamba_width, c.state_size, c.channels
+    t, n = call.inputs["input_pos"].shape[0], c.channels
+    h, s, p = c.mamba_state
     ops = call.graph.operators
     makers = {x: o for o in ops for x in o.outputs}
     steps = [o for o in ops if o.kind == short_conv.NAME]

@@ -1,6 +1,6 @@
 # Less memory while a file runs
 
-Two options of `model` can lower the memory that a file needs while it runs. Neither changes the size of the file by much. Run the commands in the folder `tools/fast` of the [README](README.md).
+Three options can lower the memory that a file needs while it runs. None of them changes the size of the file by much. Run the commands in the folder `tools/fast` of the [README](README.md).
 
 ## Long conversations: `--kv-cache int8`
 
@@ -18,8 +18,18 @@ It does not work with experts, Mamba layers, pictures, drafts, `tune` or `--laye
 
 The smaller Qwen3-0.6B lost some: 143 of 300 word problems against 155, and 40 of its 240 replies about the chat were cut at the limit of 80 tokens, against 23. So let both files [answer the same questions](SMALLER.md#before-the-new-file-replaces-another) before you keep the new one, and ask once more with `--sets facts`, the questions about the chat.
 
+## Let the app choose the room: `--context open`
+
+The room for prompt and answer is usually fixed in the file. With `--context open`, for `model` and `file`, the app that opens the file chooses it, and a shorter one takes less memory:
+
+```sh
+uv run fast.py file OLD.litertlm NEW.litertlm --context open
+```
+
+The app can ask for any multiple of four, from the length of the shortest prompt graph (16 in files from `model`, if you do not name others) up to the room of OLD. The command prints both numbers. OLD needs room for a multiple of 256 tokens. For `model`, `--context open:8192` sets the most that an app can ask for, give or take a few tokens.
+
 ## Large models on a phone: `--prompt-lengths 256`
 
-A file can hold several graphs that read a prompt, one for each length. With `--prompt-lengths 256`, for `model` and `file`, the new file holds one, like the phone file of [SmolSwarm-9B](https://huggingface.co/litert-community/SmolSwarm-9B). It reads 256 tokens at a time. A short question takes as long as one of 256 tokens. We did not measure the saving.
+A file can hold several graphs that read a prompt, one for each length. With `--prompt-lengths 256`, for `model` and `file`, the new file holds one, like the phone file of [SmolSwarm-9B](https://huggingface.co/litert-community/SmolSwarm-9B). It reads 256 tokens at a time. A short question takes as long as one of 256 tokens. We did not measure the saving. For a model with Mamba-2 layers, `file` also needs `--form mamba.step`, because the new graph of these layers asks a GPU for 32-bit floats.
 
 Use it before you add a draft model. A later `file` keeps the lengths. For a file with experts, `file` can only choose among the lengths that the file already has. `model` can write others that fit the context.

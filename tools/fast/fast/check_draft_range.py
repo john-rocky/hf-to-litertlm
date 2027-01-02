@@ -8,7 +8,7 @@ from threading import Lock
 import numpy as np
 
 from . import draft_samples, precision, progress, simulate
-from .check_conditions import _open
+from .check_conditions import _open, fixed_mask
 from .check_file import Line
 from .check_stopped import MEMORY, not_finished, resource_issue
 from .draft_range import Product, square_sum
@@ -126,6 +126,8 @@ class Trial:
                 draft_samples.picture_rows(given["embeddings"], at, vectors.shape[-1])
         graph = s.graph
         draft, masked = belonging(graph)
+        visible = {op.outputs[0]: keep for op in graph.operators
+                   if op.outputs[0] in draft and (keep := fixed_mask(graph, op)) is not None}
         scores = None
         if name in ("decode", "verify"):
             count = self.model.signature("verify").inputs["tokens"].shape[-1] - 1
@@ -206,6 +208,8 @@ class Trial:
                     self.norm_sum = max(self.norm_sum, total)
             if t not in draft or x.dtype.kind != "f":
                 return
+            if t in visible:
+                x = x[..., visible[t]]
             if not np.isfinite(x).all():
                 self.finite = False
                 return

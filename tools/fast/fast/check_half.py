@@ -13,12 +13,17 @@ from .check_file import TYPE, Line, Refused
 from .container import Container
 from .half_products import KIMI, ROLES, refusal
 from .pack import packed, write_sections
+from .precision import FULL
 
 F16, F32 = TYPE.FLOAT16, TYPE.FLOAT32
 
 
 def eligible(file):
     g = file.decoder
+    if getattr(file, "casts_in_place", False):  # half_places.py put them into a graph of any kind
+        if str(file.activation_note).lower() not in FULL or not file.only_on_a_gpu:
+            raise Refused("Give products.fp16 a GPU-only decoder with 32-bit activations.")
+        return True
     experts = any(is_moe(g, op) for op in g.subgraph("decode").operators)
     reason = refusal(file, experts=experts)
     variant = getattr(file, "kimi_products", "")
@@ -37,14 +42,27 @@ def fault(file):
         return
     try:
         if eligible(file):
-            for sub in file.decoder.model.subgraphs:
-                boundaries(file.decoder, sub, file.half_products)
+            casts = [boundaries(file.decoder, sub, file.half_products) for sub in file.decoder.model.subgraphs]
+            if file.half_products and getattr(file, "casts_in_place", False) and not any(casts):
+                raise Refused("The header names products in 16 bits, and no graph has one.")
+            if file.half_products and getattr(file, "casts_in_place", False):
+                from . import half_places
+                from .inplace import find_decoder
+                from .old_graph import Model
+                from .skim import Skim
+
+                container = Container(file.path)
+                section = find_decoder(container)
+                if reason := half_places.broken(container, section, Skim(Model(container.source, section.begin))):
+                    raise Refused(reason)
     except (Refused, ValueError, IndexError, AttributeError, TypeError) as error:
         return Line(False, f"Check products.fp16 in the decoder. {error}")
 
 
 def boundaries(graph, sub, mixed):
     """Match casts by their producers and all their consumers, including in truncated prompts."""
+    if mixed and getattr(graph.file, "casts_in_place", False):
+        return places(graph, sub)
     tensors = sub.tensors
     made, readers, casts, scales = {}, defaultdict(list), {}, set()
     expert_codes, expert_scales = set(), set()
@@ -154,6 +172,54 @@ def boundaries(graph, sub, mixed):
             if i not in casts:
                 require(all(id(op) in products and op.inputs[0] == i and i not in op.inputs[1:] for op in readers[i]),
                         f"only product readers of tensor {i}")
+    return casts
+
+
+def places(graph, sub):
+    """The casts that half_places.py put in: a computed 16-bit value stands only between a CAST and a product, or between a product and its CAST back."""
+    def stored(t):
+        b = graph.model.buffers[t.buffer]
+        return t.externalBuffer or t.buffer and (b.data is not None and len(b.data) or b.offset > 1)
+
+    made, readers, casts, at = {}, defaultdict(list), {}, {}
+    for n, op in enumerate(sub.operators):
+        for i in op.inputs:
+            readers[int(i)].append(op)
+        for i in op.outputs:
+            if int(i) in made:
+                raise Refused(f"Two operators of {sub.name} make one value.")
+            made[int(i)], at[int(i)] = op, n
+    if any(at.get(int(i), -1) >= n for n, op in enumerate(sub.operators) for i in op.inputs):
+        raise Refused(f"An operator of {sub.name} stands in front of one that makes its input.")
+    for i, t in enumerate(sub.tensors):
+        if t.type != F16 or i not in made and (stored(t) or all(graph.name(op) != "FULLY_CONNECTED" for op in readers[i])):  # stored scales can have 16 bits too, and a mask
+            continue
+        if stored(t):
+            raise Refused(f"A computed 16-bit value of {sub.name} has stored numbers.")
+        source = made.get(i)
+        kind = graph.name(source) if source is not None else None
+        if i in sub.inputs or i in sub.outputs or kind not in ("CAST", "FULLY_CONNECTED") or sub.tensors[source.inputs[0]].type != (F32 if kind == "CAST" else F16):
+            raise Refused(f"A 16-bit value of {sub.name} comes from something else than a CAST or a product in 16 bits.")
+        reads = [graph.name(op) for op in readers[i]]
+        if kind == "CAST":
+            if set(reads) != {"FULLY_CONNECTED"} or any(op.inputs[0] != i or i in op.inputs[1:] for op in readers[i]):
+                raise Refused(f"A CAST to 16 bits in {sub.name} has another reader than products.")
+            if any(sub.tensors[op.outputs[0]].type != F16 or sub.tensors[op.inputs[1]].type not in (TYPE.INT4, TYPE.INT8) for op in readers[i]):
+                raise Refused(f"A product in 16 bits in {sub.name} gives 32-bit floats, or its matrix has no whole numbers.")
+            if any(j >= 0 and sub.tensors[j].type != F32 for op in readers[i] for j in op.inputs[2:]):
+                raise Refused(f"A product in 16 bits in {sub.name} has a bias that is not in 32-bit floats.")
+            if int(source.inputs[0]) in casts:
+                raise Refused(f"A value of {sub.name} has two CASTs to 16 bits.")
+            casts[int(source.inputs[0])] = i
+        else:
+            if reads != ["CAST"] or sub.tensors[readers[i][0].outputs[0]].type != F32:
+                raise Refused(f"The result of a product in 16 bits in {sub.name} is not turned back once.")
+            casts[i] = int(readers[i][0].outputs[0])
+    for x, y in casts.items():
+        cast = made[y] if graph.name(made[y]) == "CAST" else None
+        options = cast and cast.builtinOptions
+        if not options or len(cast.inputs) != 1 or len(cast.outputs) != 1 or (options.inDataType, options.outDataType) != (sub.tensors[x].type, sub.tensors[y].type) or not np.array_equal(sub.tensors[x].shape, sub.tensors[y].shape):
+            raise Refused(f"A CAST of {sub.name} has another shape or other types than its ends.")
     return casts
 
 
@@ -268,7 +334,7 @@ def for_cpu(file, *, old=False):
             sub.tensors[i].type = F32
         ops, sub.operators = sub.operators, []
         for op in ops:
-            if graph.name(op) == "CAST" and op.inputs[0] in casts:
+            if graph.name(op) == "CAST" and casts.get(op.inputs[0]) == op.outputs[0]:
                 continue
             if op.outputs[0] in back:
                 op = copy(op)
@@ -296,6 +362,7 @@ def cpu_path(file):
         if section.begin == graph.begin:
             notes.pop("products")
             notes.pop("kimi_products", None)
+            notes.pop("product_casts", None)
             notes.pop("backend_constraint")
             start = min((b.offset for b in graph.model.buffers if b.offset), default=len(data))
             if len(header) > start:

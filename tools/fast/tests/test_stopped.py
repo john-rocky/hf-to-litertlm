@@ -371,7 +371,7 @@ class Stopped(unittest.TestCase):
 
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "old.litertlm"
         write_tiny_file(path)
-        plan = mock.Mock(edits=[], needs_gpu=False)
+        plan = mock.Mock(edits=[], header={}, needs_gpu=False)
         plan.check.return_value = {"what": "same"}
         plan.run.side_effect = lambda new, threads: run_inplace.run_both(path, new, threads)
         writer = plans.InPlace.__new__(plans.InPlace)

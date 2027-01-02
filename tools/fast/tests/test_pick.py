@@ -119,6 +119,22 @@ class Files(unittest.TestCase):
         self.assertEqual(self.new.read_bytes(), expected)
         self.assertEqual(set(self.folder.iterdir()), {self.old, self.new})
 
+    def test_reproduce_with_32_bits(self):
+        from tests.test_command_forms import cli as run
+        from tests.test_precision import changed
+
+        source = self.folder / "source.litertlm"
+        write_tiny_file(source, layers=1, cache=256, prompts=(8,))
+        changed(source, self.old, lambda *_: False, "fp32")
+        with (patch.object(pick, "names_from", return_value=[]), patch.object(pick.Search, "run", return_value=[()]),
+              patch("fast.plans.Whole.test", return_value=True)):
+            self.assertEqual(cli("pick", self.old, self.new), 0)
+            words = shlex.split(self.output.getvalue().strip().splitlines()[-1])
+            expected = self.new.read_bytes()
+            self.new.unlink()
+            run(*words[3:])
+            self.assertEqual(self.new.read_bytes(), expected)
+
     def test_interruption(self):
         write_tiny_file(self.old, layers=1, cache=256, prompts=(8,))
         before = self.old.read_bytes()

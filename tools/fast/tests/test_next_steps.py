@@ -52,6 +52,12 @@ class Commands(unittest.TestCase):
         model = next(s.number for s in c.sections if s.kind == "TFLiteModel")
         write_sections(self.old, parts + [(model, {"model_type": name}, lambda: [no_decoder()]) for name in more], c.system, c.version)
 
+    def test_a_file_of_8_bits_beside_it(self):
+        """Names of their own beside NEW, and the options that say what the file is for."""
+        said = list(next_steps.beside_eight("owner/model", self.new.with_name("eight.litertlm"), ["--context", "512", "--template", "my chat.jinja"]))
+        self.assertRegex(said[1], r"eight\.8bit\.litertlm --bits 8 --context 512 --template 'my chat\.jinja'$")
+        self.assertRegex(said[4], r"compare \S*eight\.8bit\.replies \S*eight\.replies$")
+
     def test_the_last_lines(self):
         write_tiny_file(self.old)
         code, text, _ = fast("file", self.old, self.new, "--threads", 2)
@@ -143,6 +149,17 @@ class Commands(unittest.TestCase):
         code, _, errors = fast("look", self.old, "--form", "linear_attention.block")  # a model without such layers
         self.assertEqual(code, 3, errors)
         self.assertIn("it stays as it is. linear_attention.block was asked for, and this file has nothing that it could change.", errors)
+
+    def test_32_bits_with_pictures_or_sound(self):
+        for kind in ("tf_lite_vision_encoder", "tf_lite_audio_encoder_hw"):
+            with self.subTest(kind=kind):
+                self.copy({"prefer_activation_type": "fp32"}, [kind])
+                code, text, errors = fast("look", self.old)
+                self.old.unlink()
+                self.assertEqual(code, 0, text + errors)
+                self.assertNotIn("sixteen", text)
+                self.assertIn("--form products.fp16", text)
+                self.assertIn("--form activations.fp32", text)
 
     def test_more_than_text(self):
         for more, words in (((), None), (("tf_lite_vision_encoder", "tf_lite_vision_adapter"), "also takes pictures. "), (("tf_lite_audio_encoder_hw",), "also takes sound. "), (("tf_lite_vision_encoder", "tf_lite_audio_adapter"), "also takes pictures and sound. ")):

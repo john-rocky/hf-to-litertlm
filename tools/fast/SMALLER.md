@@ -14,7 +14,7 @@ For each matrix, the tool looks for 4-bit weights with a small error on a sample
 
 In models of the Qwen 3.5 family, the output matrix and the token table keep 8 bits. In other models, the tool tries the output matrix in 4 bits on a short text, and keeps 8 bits where 4 would change the next word too much. With 8 bits, each reply token reads more bytes. The file can still be smaller, if the original uses one matrix for both. `--output-bits 4` or `--output-bits 8` skips the trial.
 
-`--scales fit` is for the GPU of a large Mac, such as the M5 Max: in some matrices of this model, 128 weights a scale leave part of it idle. `--scales fit` was not timed on a phone or a smaller GPU: there, leave it out (1.33 GB) or time both.
+`--scales fit` is for the GPU of a large Mac, such as the M5 Max: in some matrices of this model, 128 weights a scale leave part of it idle. `--scales fit` was not compared with the plain form on a phone or a smaller GPU: there, leave it out (1.33 GB) or time both.
 
 **This example costs right answers.** Asked for nothing but the number, `smaller.litertlm` had fewer short calculations right than `faster.litertlm` ([the whole count](#before-the-new-file-replaces-another)). Where short exact answers matter, keep `faster.litertlm`. `model` gives the original and the new file up to 120 short calculations and refuses a file that clearly loses some; that is too few to show a small loss. [`tune`](TUNE.md) can win back a part.
 
@@ -78,7 +78,7 @@ In many models a few numbers of the hidden state, which each layer hands to the 
 
 `--form attention.rows` computes the attention in another way. On the GPU of an Apple M5 Max, MiniCPM5-2B replied 1.02 times as fast with it (LiteRT-LM 0.21.0).
 
-We timed files made this way on Macs only. On a phone, time the new file and your present one first, the prompt too.
+On the GPU of a Galaxy S26, a file of Granite 4.2 3B made this way replied 1.15 times as fast as the file that its page gives for the GPU of a phone. The program's own memory peaked at 0.79 GB in place of 1.38, without what the GPU driver holds ([the numbers](README.md#how-much-faster)). We timed no other phone with it: there, time the new file and your present one first, the prompt too.
 
 **Count right answers before you use such a file**, with [`ask` and `compare`](#before-the-new-file-replaces-another). That it finds your texts as likely as before does not show that it still solves problems. Unless `compare` says `CLEAR`, keep your present file, or leave `--scales row` out and ask again: the two matrices that write into the hidden state then keep finer scales.
 

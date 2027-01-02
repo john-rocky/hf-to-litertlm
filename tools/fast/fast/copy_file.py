@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 from .container import Container
 from .errors import Refused
+from .given import opened
 
 
 def description(path, *, preview=False):
@@ -44,7 +45,7 @@ def description(path, *, preview=False):
             note not in [f"{kind} {n} {check}" for check in ("one_operator", "pairs", "rows")] or not 1 <= n <= (15 if kind == "copy" else 8)):
         raise Refused(f"The {kind} note disagrees with the number of drafts in verify.")
     return info | {"drafts": {"kind": kind, "for_each_pass": n, "check": note.split()[-1]},
-                   "context": decoder.slots(), "gpu_only": file.only_on_a_gpu}
+                   "context": opened(decoder.slots()), "gpu_only": file.only_on_a_gpu}
 
 
 def lines(old, new, gpu, threads, *, no_gpu=False):

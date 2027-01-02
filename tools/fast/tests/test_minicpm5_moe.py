@@ -223,7 +223,7 @@ class MiniCPM(Folder):
             self.assertEqual(found[1]["up"].inside, int(bits == "4"))
         self.assertIn("8 experts, 2 per token", self.command("look", path))
         changed = self.folder / "changed.litertlm"
-        log = self.command("file", path, changed, "--form", "decode:attention.one_operator", *cpu)
+        log = self.command("file", path, changed, "--form", "decode:attention.one_operator", "--form", "activations.fp32", *cpu)
         self.assertTrue(changed.is_file(), log)
         self.assertIn("weights   ok", log)
 

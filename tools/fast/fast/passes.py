@@ -117,6 +117,7 @@ def options(args, names=()):
 
 
 def plan(own, args, names, settings):
+    from . import open_length
     from .decoder import write_graph
 
     options(args, names)
@@ -128,7 +129,7 @@ def plan(own, args, names, settings):
         own.notes.append("The prompt mask counts live tokens. Token 0 is a word like any other.")
     own.form = {part: {"decoder": "looped"} for part in ("decode", "prompt")}
     own.reasons = ["The one-part layers use the published graph with three gated delta steps."]
-    own.graph = write_graph(own.config, lengths=own.lengths)
+    own.config, own.graph = open_length.written(own.config, lambda c: write_graph(c, lengths=own.lengths))
 
 
 def is_looped(path):

@@ -5,6 +5,7 @@ import json
 import os
 import sys
 from contextlib import contextmanager
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
@@ -99,6 +100,10 @@ def _staged(path):
             yield out
             out.flush()
             os.fsync(out.fileno())
+        if os.environ.get("FAST_CHOICE_OUTPUT") == str(path):
+            from .original_side import remember
+
+            remember(Path(path).parent, Path(path), Path(temporary))
         install(temporary)
 
 

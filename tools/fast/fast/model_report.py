@@ -2,6 +2,7 @@
 import itertools
 
 from . import __version__, half_products
+from .given import opened
 from .pack import ALIGN, scale_layout
 from .prove import LIMIT as COPY_LIMIT
 from .report import Clock as Clock, experts_in_words, form_in_words
@@ -17,7 +18,7 @@ class PlanReport:
 
         c = self.config
         layers = f"{len(c.parts)} layers ({c.layers} visits)" if c.parts else f"{c.layers} layers"
-        yield f"what      {self.kind}: {layers}, {c.hidden} wide, {c.vocab} tokens; {a.bits} bits, room for {c.cache} tokens of prompt and answer"
+        yield f"what      {self.kind}: {layers}, {c.hidden} wide, {c.vocab} tokens; {a.bits} bits, room for {opened(c.cache)} tokens of prompt and answer"
         if getattr(a, "kv_cache", None):
             yield "cache     8-bit keys and values, balanced on sample text"
         if c.heads_per_layer:
@@ -51,7 +52,9 @@ class PlanReport:
         if a.type != metadata.TYPES[0]:
             yield (f"type      the file calls its model {a.type}, so the runtime reads the calls of tools as it does for that family"
                    + ("" if self.chat.calls else "; this chat template offers none"))
-        yield from self.media.words() if self.media else ()
+        if self.media:
+            yield from self.media.words()
+            yield from self.media.weights_in_words(a)  # what this tool builds itself comes later
         yield from form_in_words(self.form, self.reasons, a.why)
         if half_products.requested(self.form["decode"]):
             yield "products  This file runs on a GPU only. The CPU checks a copy with 32-bit products."
@@ -74,7 +77,7 @@ class PlanReport:
             "taken": True,
             "bits": a.bits,
             "type": a.type,
-            "config": self.config.as_dict(),
+            "config": self.config.as_dict() | {"cache": opened(self.config.cache)},
             "prompt_lengths": self.lengths,
             "form": self.form,
             "reasons": self.reasons,

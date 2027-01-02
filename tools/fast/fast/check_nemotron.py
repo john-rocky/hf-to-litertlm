@@ -32,7 +32,7 @@ def original(folder, settings, blocks):
     from .check_checkpoint import tensors_of
     from .check_sources import NUMBERS, Tensor
     from .check_expert_weights import Sources
-    from .nemotron import look_ahead, schedule
+    from .nemotron import TABLES, look_ahead, schedule
     from .mixtures import read
 
     if schedule(settings) != tuple(blocks):
@@ -55,7 +55,10 @@ def original(folder, settings, blocks):
         return Tensor(mapped[path][offset:stop], kind, shape, 1.)
 
     tied = settings.get("tie_word_embeddings", False)
-    found[None, "table"] = take("backbone.embeddings.weight")
+    tables = TABLES.intersection(source)
+    if len(tables) != 1:
+        raise Refused("Use a Nemotron-H checkpoint with exactly one token table.")
+    found[None, "table"] = take(tables.pop())
     found[None, "last norm"] = take("backbone.norm_f.weight")
     found[None, "head"] = found[None, "table"] if tied else take("lm_head.weight")
     if tied:

@@ -5,6 +5,7 @@ import numpy as np
 
 from .condition import Row
 from .errors import Refused
+from .given import opened
 from .inkling_graph import query_scale, tap_order
 
 
@@ -21,6 +22,7 @@ def options(a):
 
 
 def plan(own, a, names):
+    from . import open_length
     from .decoder import write_graph
     from .prompt_lengths import COUNTED, check, of_a_new_file
 
@@ -34,8 +36,8 @@ def plan(own, a, names):
     own.notes.append(f"The {c.passes} passes through layers {c.first} to {c.end-1} give {len(c.order)} visits in all.")
     if c.output < c.vocab:
         own.notes.append(f"The input table has {c.vocab:,} rows. Only the first {c.output:,} tokens have output scores.")
-    if c.window < c.cache:
-        size = len(c.order) * 2 * c.cache * c.kv_heads * c.head_dim * 4
+    if c.window < opened(c.cache):
+        size = len(c.order) * 2 * opened(c.cache) * c.kv_heads * c.head_dim * 4
         own.notes.append(f"Keys and values take {size / 2**20:,.1f} MiB. Sliding layers mask the older slots of a full cache.")
     if a.bits == 4 and not a.no_test and not a.no_sums:
         own.notes.append("The short sums check does not support Inkling. The runtime still checks prompts and answers.")
@@ -44,7 +46,7 @@ def plan(own, a, names):
     check(own.lengths, c)
     if max(own.lengths) > COUNTED:
         raise Refused(f"Use at most {COUNTED} tokens per graph so the convolution counts are exact.")
-    own.graph = write_graph(c, lengths=own.lengths)
+    own.config, own.graph = open_length.written(c, lambda c: write_graph(c, lengths=own.lengths))
 
 
 def states(c):

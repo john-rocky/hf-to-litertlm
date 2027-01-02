@@ -28,6 +28,7 @@ from .check_scores import Scores, score
 from .check_file import Line, tables
 from .check_products import expert_answer
 from .check_stopped import NotFinished, not_finished
+from .given import opened
 from .reference import before_a_text, decoder
 
 TEXTS = Path(__file__).with_name("texts.json")  # [language, text]
@@ -253,6 +254,8 @@ def _readings(path, original, products, threads, by_text, sums, tell, ranges, tu
     if error:
         yield name, Line(False, f"the released runtime does not cut {len(inputs)} texts into tokens: {error}")
         return
+    if original and (room := opened(original.config.cache)) != original.config.cache:
+        cut[:len(samples)] = [tokens[:room] for tokens in cut[:len(samples)]]
     long = [(kind, text, tokens) for (kind, text), tokens in zip(samples, cut) if len(tokens) >= GIVEN + LEAST]
     if by_text and not long:
         yield "texts", Line(True, "not read: the tokenizer of the file makes too few tokens of these texts", {"shown": False})
@@ -260,9 +263,9 @@ def _readings(path, original, products, threads, by_text, sums, tell, ranges, tu
             return
     questions, forms, skipped = cut[len(samples):], [], None
     if sums:
-        limit = min(LONGEST, original.config.cache) if original else LONGEST
+        limit = min(LONGEST, opened(original.config.cache)) if original else LONGEST
         if hasattr(products.file, "decoder"):
-            limit = min(limit, products.file.decoder.slots())
+            limit = min(limit, opened(products.file.decoder.slots()))
         for i, form in enumerate(check_sums.FORMS):
             kept, rows, why = check_sums.bounded(cases, questions[i * len(cases) : (i + 1) * len(cases)], limit)
             skipped = skipped or why
@@ -385,8 +388,10 @@ def judge(kinds, texts, original, file, more=""):
 
 def main(path):
     import litert_lm as lm
+    from .reading import runtime_room
 
-    with tempfile.TemporaryDirectory(prefix="fast-test-") as cache, lm.Engine(path, backend=lm.Backend.CPU(), max_num_tokens=512, cache_dir=cache) as engine:
+    room = runtime_room(path, 512)
+    with tempfile.TemporaryDirectory(prefix="fast-test-") as cache, lm.Engine(path, backend=lm.Backend.CPU(), max_num_tokens=room, cache_dir=cache) as engine:
         front = [] if engine.bos_token_id is None else [engine.bos_token_id]
 
         def cut(text):

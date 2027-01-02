@@ -15,6 +15,7 @@ from litert_lm_builder.runtime.proto.llm_metadata_pb2 import LlmMetadata
 from . import ocr, chat_template, line_ends, reply_channels
 from .errors import Refused, Unusable
 from .forms import version
+from .given import opened
 from .read_hf import read_json
 from .tool_calls import MINICPM5
 
@@ -59,29 +60,44 @@ def with_line_ends(section):
     return as_section(text) if text else section
 
 
-def token_table(doc, rows):
+def token_table(doc, rows, sentence_piece=False):
     """Check both lists before an added token can hide a word or take its number."""
     ids, names = {}, {}
+    advice = (", so check the SentencePiece tokenizer.model and the settings in tokenizer_config.json."
+              if sentence_piece else ". Check tokenizer.json against the model.")
     for word, i in line_ends.entries(doc):
         if type(i) is not int or not 0 <= i < rows or not isinstance(word, str):
-            raise Refused(f"Token {word!r} has an invalid number {i!r} for a table of {rows} rows. Check tokenizer.json against the model.")
+            raise Refused(f"Token {word!r} has an invalid number {i!r} for a table of {rows} rows{advice}")
         if ids.setdefault(word, i) != i:
-            raise Refused(f"Token {word!r} has two numbers, {ids[word]} and {i}. Check tokenizer.json against the model.")
+            raise Refused(f"Token {word!r} has two numbers, {ids[word]} and {i}{advice}")
         if names.setdefault(i, word) != word:
-            raise Refused(f"Token id {i} names both {names[i]!r} and {word!r}. Check tokenizer.json against the model.")
+            raise Refused(f"Token id {i} names both {names[i]!r} and {word!r}{advice}")
     return ids, names
 
 
 class Tokenizer:
-    """tokenizer.json, and the names of the special tokens from the two files beside it."""
+    """The runtime tokenizer and the names of the special tokens from the two files beside it."""
 
     def __init__(self, folder, vocab):
         path = folder / "tokenizer.json"
-        if not path.is_file():
-            raise Refused("The model has no tokenizer.json, the only kind of tokenizer that a file can hold. The transformers library makes one: AutoTokenizer.from_pretrained(FOLDER).save_pretrained(FOLDER).")
-        self.data = path.read_bytes()
+        self.sentence_piece = not path.is_file()
+        self.rows = vocab
+        self.settings = optional(folder, "tokenizer_config.json")
         try:
-            self.read = json.loads(self.data)
+            named = {**optional(folder, "special_tokens_map.json"), **{k: v for k, v in self.settings.items() if v is not None}}
+            self.special = {k: named[k]["content"] if isinstance(named[k], dict) else named[k] for k in SPECIAL if named.get(k)}
+            if not self.sentence_piece:
+                self.data = path.read_bytes()
+                self.read = json.loads(self.data)
+            else:
+                from .find_model import SENTENCE_PIECE
+                from .sentence_piece import convert
+
+                path = next((folder / name for name in SENTENCE_PIECE if (folder / name).is_file()), None)
+                if path is None:
+                    raise Refused("The model has no tokenizer.json, tokenizer.model or spiece.model, so save its tokenizer with the transformers library.")
+                self.read = convert(path, named, self.special, optional(folder, "added_tokens.json"), vocab)
+                self.data = None
             if self.read.get("added_tokens") is None:
                 self.read["added_tokens"] = []
             if not isinstance(self.read["added_tokens"], list):
@@ -89,22 +105,20 @@ class Tokenizer:
             self.check_numbers(vocab)
         except (ValueError, KeyError, TypeError):
             raise Unusable(f"{path} is not a tokenizer. If the folder is a git clone, get the real files with `git lfs pull`.") from None
-        self.rows = vocab
-        self.settings = optional(folder, "tokenizer_config.json")
-        named = {**optional(folder, "special_tokens_map.json"), **{k: v for k, v in self.settings.items() if v is not None}}
-        self.special = {k: named[k]["content"] if isinstance(named[k], dict) else named[k] for k in SPECIAL if named.get(k)}
-        self.new = self.add_missing(vocab)
+        self.new = [] if self.data is None else self.add_missing(vocab)
         self.added = {t["content"]: t["id"] for t in self.read["added_tokens"]}
         self.markers = {t["content"] for t in self.read["added_tokens"] if t.get("special") is True}
         self.line_reason = line_ends.mend(self.read, self.ids)
-        if self.line_reason is None:
+        if self.data is None or self.line_reason is None:
             self.data = json.dumps(self.read, ensure_ascii=False).encode()
         self.check_all_there(folder)
 
     def check_numbers(self, vocab):
         if moved := line_ends.renumbered(self.read):
+            if self.sentence_piece:
+                raise Refused("Check tokenizer.model and tokenizer_config.json because {!r} has number {} but the runtime gives it {}.".format(*moved))
             raise Refused("tokenizer.json gives {!r} the number {}, but the runtime numbers it {}. Save the tokenizer again with the transformers library.".format(*moved))
-        self.ids = token_table(self.read, vocab)[0]
+        self.ids = token_table(self.read, vocab, self.sentence_piece)[0]
 
     def add_missing(self, vocab):
         """The transformers library adds the tokens that only the files beside tokenizer.json name, behind all others. The runtime reads
@@ -283,6 +297,16 @@ def describe_chat(chat, tokenizer, meta, notes):
         notes.append(f"The tokenizer puts {chat.start} in front of plain text, the chat template does not. The file follows the chat template.")
     if chat.other_switch:
         notes.append(f"The template uses {chat.other_switch} and the file does not repair thought history for that switch.")
+    if chat.kept_empty:
+        notes.append("The file keeps the prompt's empty thought before earlier answers. With thinking on or left unset, it can omit "
+                     "the thought block, even an empty one, from the answer just finished or a tool call before its result.")
+        notes.append("When changing modes, keep enable_thinking or the prompt_end or thought channel on each answer. "
+                     "Without a record the file uses the current mode.")
+        if chat.offers_tools:
+            notes.append("The file writes each tool result in a separate turn, strings as text and other results as JSON. Quotes or spacing can change.")
+        if chat.behind_mark:
+            space = "line break" if chat.behind_mark == "\n" else "white space"
+            notes.append(f"The file moves the {space} after {chat.answer_end.strip()} from the finished answer to the next prompt.")
 
     if chat.forgets:
         notes.append(FORGOTTEN)
@@ -357,7 +381,7 @@ def caches(config):
         return states(config)
     # StateBuffer describes the axes only. The graph ports carry the type and scale.
     meta = ExecutorMetadata()
-    meta.llm_executor_metadata.max_history_size = 0 if config.conv_layers and not config.parts else config.cache
+    meta.llm_executor_metadata.max_history_size = 0 if config.conv_layers and not config.parts else opened(config.cache)
     for i in range(config.layers):
         if config.parts and config.parts[config.order[i]] == "mlp":
             continue
@@ -396,7 +420,7 @@ def check_cache_ports(file):
         if not name.startswith(("kv_cache_k_", "kv_cache_v_")):
             continue
         if (expected.pop(name, None) != (state.sequence_axis, state.type)
-                or state.maximum_sequence_length != lengths.get(name)
+                or name not in lengths or state.maximum_sequence_length not in (lengths[name], opened(lengths[name]))
                 or not name == state.decode_output_name == state.prefill_input_name == state.prefill_output_name):
             raise Refused(f"The cache metadata for {name} disagrees with the graph.")
     if expected or len(sections) != 1:
@@ -408,13 +432,16 @@ def cache_of(meta, i, config):
         port = f"kv_cache_{name}_{i}"
         meta.llm_executor_metadata.state_buffers.add(
             prefill_input_name=port, prefill_output_name=port, decode_input_name=port, decode_output_name=port,
-            type=kind, sequence_axis=axis, maximum_sequence_length=config.cache,
+            type=kind, sequence_axis=axis, maximum_sequence_length=opened(config.cache),
         )  # fmt: skip
 
 
 def describe(folder, config, template=None, kind=TYPES[0], media=None, *, past="prompt"):
     notes, generation = [], optional(folder, "generation_config.json")
     tokenizer = Tokenizer(folder, config.vocab)
+    if tokenizer.sentence_piece and tokenizer.read["model"]["type"] == "Unigram":
+        if any(len(word) > 1 and not word.strip("▁") for word in tokenizer.ids):
+            notes.append("For runs of spaces, the runtime can change the order of SentencePiece tokens without changing the text.")
     if optional(folder, "config.json").get("model_type") in ocr.KINDS:
         template = template or ocr.PLAIN
         for word in tokenizer.read["added_tokens"]:
@@ -428,7 +455,7 @@ def describe(folder, config, template=None, kind=TYPES[0], media=None, *, past="
     try:
         given = {"front": media.front()} if media else {}
         chat = chat_template.Chat(template or chat_template.read(folder), tokenizer.special, kind, past=past, **given)
-        meta = LlmMetadata(max_num_tokens=config.cache)
+        meta = LlmMetadata(max_num_tokens=opened(config.cache))
         getattr(meta.llm_model_type, kind).SetInParent()
         describe_chat(chat, tokenizer, meta, notes)
         if past == "author" and not chat.prompt_end:

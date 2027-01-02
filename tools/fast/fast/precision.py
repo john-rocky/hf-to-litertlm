@@ -2,13 +2,17 @@
 
     why_not(section, skim, form)   a sentence if the decoder in `section` can not be switched, None if it can
     fact(section)            a sentence if the file asks for 32 bits, None if it does not
+    way_out(section, skim, forms, path)    what can be tried with such a file
 
 Without a note the runtime computes the text model in 16 bits. These checks
 read the constants and positions. See sixteen for the run with real weights.
 """
+from typing import NamedTuple
+
 import numpy as np
 from litert_lm_builder import tflite_schema_py_generated as tfl
 
+from .arguments import KEEP_FULL
 from .errors import Refused, Unusable
 from .forms import VERSION, version
 from .kinds import unrolled
@@ -24,7 +28,13 @@ WARNING = (
     "Whether the answers of this model stay as good in 16 bits has not been tested on a GPU, and a CPU can show only some faults: "
     "there are models that answer with nothing but \"!!!\". Score the answers of both files on a GPU before you use or share the new one."
 )
+HALF_WARNING = "No GPU has answered with these products in 16 bits yet. Score the answers of both files on a GPU before you use or share the new one."
 FACT = "This file asks the GPU to compute in 32-bit numbers."
+PRODUCTS = "--form products.fp16 --gpu runs only the large matrix products in 16 bits."
+KEEP = f"To keep the request for 32-bit numbers, use --form {KEEP_FULL}."
+STAYS = "OLD asks a GPU for 32-bit numbers. That is slower on many GPUs, most of all for prompts."
+KEPT = "OLD asks a GPU for 32-bit numbers, and so does NEW. That is slower on many GPUs, most of all for prompts."
+COMES = "NEW would ask a GPU for 32-bit numbers, and OLD does not. That is slower on many GPUs, most of all for prompts. The form mamba.step needs them for the state of the Mamba layers. To write the file so, use --form mamba.step."
 
 ROTATIONS = {"odml.rope": 1, "odml.qkv_norm_rope": 1}  # a GPU computes these angles in 32 bits always; the input with the positions
 LARGEST = 65504.0  # of the 16-bit floats
@@ -44,8 +54,8 @@ def requested(switches, runtime=None):
     if (first := oldest_runtime(form)) and runtime:
         if not VERSION.fullmatch(runtime):
             raise Unusable(f"{runtime} is not a version of LiteRT-LM; write it like 0.21.0")
-        if version(runtime) < version(first):
-            raise Unusable(f"{form} requires LiteRT-LM {first} or later.")
+        if reason := _too_early(form, runtime):
+            raise Unusable(reason)
     return form
 
 
@@ -98,6 +108,70 @@ def fact(section):
     return FACT if str(section.items.get(NOTE)).lower() in FULL else None
 
 
+def takes_half(skim):
+    """Whether most large products take 16-bit numbers already, in the graph of the replies and in every other one, whatever the note in the header says."""
+    from .largest import key_of
+
+    def values(graph, op):
+        """The input with the computed values, None for an operator that is no product with a stored matrix."""
+        if op.name == "BATCH_MATMUL":
+            x, y = (key_of(skim, graph._tensors[t]) is None for t in op.inputs[:2])
+            return None if x == y else op.inputs[0 if x else 1]
+        return op.inputs[0] if op.name in ("FULLY_CONNECTED", MOE) else None
+
+    kinds = [[call.graph.kind(t) == tfl.TensorType.FLOAT16 for op in call.graph.operators if (t := values(call.graph, op)) is not None] for call in skim.signatures.values()]
+    kinds = [half for half in kinds if half]
+    return bool(kinds) and all(2 * sum(half) >= len(half) for half in kinds)
+
+
+def on_a_gpu(section, path=None):
+    """Whether a GPU may read the note of this decoder."""
+    backends = str(section.items.get("backend_constraint", "")).lower()
+    return gpu_only(backends) or path != "cpu" and ("cpu" not in backends or "gpu" in backends)
+
+
+class WayOut(NamedTuple):
+    text: str
+    stops: bool  # there is something to choose, so nothing is written before a person has chosen
+
+
+def way_out(section, skim, forms=(), path=None, *, container=None, rewrite=False, products=None, runtime=None):
+    """What can be tried with a file that asks a GPU for 32 bits, or None where that is no question.
+
+    The note is there because answers went wrong in 16 bits, or because an exporter writes it into every file, and the file does not say which.
+    So a person decides. `skim` is the graph that would be written: one that is written anew no longer computes its angles (`rewrite`).
+    `products`: whether the tool can write this decoder with products.fp16. mamba.step asks for 32 bits itself, and its entry in forms.json says so."""
+    from . import half_places
+    from .inplace import slots_of
+    from .report import other_senses
+
+    names = {name.rpartition(":")[2] for name in forms}
+    if not fact(section) or not on_a_gpu(section, path) or "verify" in skim.signatures or "model_drafts" in section.items:
+        return None
+    if names & {*NOTES, KEEP_FULL, "products.fp16", "mamba.step"} or section.items.get("products") == HALF or takes_half(skim):
+        return None
+    best = for_slots(slots_of(skim) or 0) or FORM
+    unseen = None if "mask" in dict(skim.signatures["decode"].inputs) else "`fast.py sixteen` can not check this decoder first, because it takes no mask."
+    if container and other_senses(container):
+        unseen = "This tool checks 16-bit activations only for files without pictures or sound."
+    reasons = {form: _too_early(form, runtime) or unseen or why_not(section, skim, form, rewrite=rewrite) for form in (FORM, ACCUM)}
+    if can := [f"--form {form}" for form in (FORM, ACCUM) if not reasons[form]]:
+        text = f"Run `fast.py sixteen OLD`. If it passes and names {' or '.join(can)}, use that form with --gpu. If it does not pass, or if answers go wrong later, do not use it."
+    else:
+        reason = reasons[ACCUM] if reasons[FORM].endswith(f"use {ACCUM} to keep sums in 32 bits.") else reasons[best]
+        text = f"All numbers in 16 bits are not possible here: {reason.removesuffix(' Use --form products.fp16 instead.')}"
+    if products is None and container:
+        products = half_places.possible(skim, container, section)
+    if not can and not products:
+        return WayOut(f"{text} So there is no form to choose, and the request stays.", False)
+    return WayOut(f"{text} {PRODUCTS + ' ' if products else ''}{KEEP}", True)
+
+
+def _too_early(form, runtime):
+    first = oldest_runtime(form)
+    return f"{form} requires LiteRT-LM {first} or later." if first and runtime and version(runtime) < version(first) else None
+
+
 def plain_half(section):
     return section.items.get(NOTE) == NOTES[FORM]
 
@@ -140,7 +214,7 @@ def check_cache(call):
 
 
 def why_not(section, skim, form=FORM, *, rewrite=False):
-    from .inplace import slots_of
+    from .inplace import stored_slots
     from .kv_cache import PORTS
 
     call = skim.signatures["decode"]
@@ -169,7 +243,7 @@ def why_not(section, skim, form=FORM, *, rewrite=False):
         return "Nemotron-H needs 32-bit activations for every layer schedule."
     if reason := _note_refusal(section.items.get(NOTE), form):
         return reason
-    if form == FORM and for_slots(slots_of(skim) or 0):
+    if form == FORM and for_slots(stored_slots(skim) or 0):
         return f"With room for more than {LONG:,} tokens, use {ACCUM} to keep sums in 32 bits."
     seen = set()
     for name, call in skim.signatures.items():

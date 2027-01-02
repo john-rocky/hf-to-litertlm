@@ -1,0 +1,5 @@
+[
+  {"id": "sum", "kind": "sum", "given": "What is seven times nine?", "rest": " Seven times nine is 63."},
+  {"id": "boats", "kind": "copy", "after": 512, "given": " The red boat carried box 7215 and the blue boat carried box 3098. Which box was red?", "rest": " The red boat carried box 7215."},
+  {"id": "wind", "kind": "copy", "after": 2048, "given": " The wind dropped at noon. When did the wind drop?", "rest": " The wind dropped at noon."}
+]

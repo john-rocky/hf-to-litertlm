@@ -32,7 +32,8 @@ class Table(Folder):
         return path
 
     def compare(self, padding, bits, *forms):
-        base = self.write("tokens", bits=bits)
+        # Both files ask for the same floats, so both keep the matrices of the pictures in the graph. A CPU computes those outside another way.
+        base = self.write("tokens", *(f for f in forms if f == ACCUM), bits=bits)
         path = self.write("cpu", CPU_TABLE, TILES, *forms, bits=bits)
         file = File(path)
         result = compare_with_original(file, self.folder, 1)

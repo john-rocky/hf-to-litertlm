@@ -309,22 +309,26 @@ def round_down(job, measure=False):
     return pack(read(weight), inputs, weight.name, block, errors=errors), errors
 
 
-def arrays_for(file, bank, name, pieces, block, count, dual=False):
+def arrays_for(file, bank, name, pieces, block, mixture, dual=False):
     """Leave the first N columns for the routed weights. Down is split only after rounding."""
     rows, width = bank.each
-    stride = bank.experts + count
+    routed, count = mixture.padded, mixture.inside
+    stride = routed + count
     codes = Columns(file, rows, stride, width // 2, "i1")
     scales = Columns(file, rows, stride, width // (block or width), "<f2")
     arrays = {name + "_codes": codes, name + "_scales": scales}
     if dual:
         arrays[name.removesuffix("up") + "gate_scales"] = Columns(file, rows, stride, scales.shape[1], "<f2")
+    for e in range(bank.experts, routed):
+        for array in arrays.values():
+            array.put(e, np.full((rows, array.shape[1]), int(array is not codes), array.dtype))
     if count:
         down = name.endswith("_down")
         q, s = pieces[name.replace(".expert_", ".")][:2]
         for array, values in zip(arrays.values(), SQUARE.split(q, s) if dual else (q, s), strict=True):
             for j, piece in enumerate(np.split(values, count, axis=int(down))):
-                array.put(bank.experts + j, piece)
-    return arrays, stride
+                array.put(routed + j, piece)
+    return arrays
 
 
 def busiest_first(layer, bank):
@@ -340,7 +344,7 @@ def without_gate(layer, path, shared, block, pool, threads, file, pieces, errors
         for name, bank, work in zip(layer.names, layer.banks, (round_up, round_down), strict=True):
             front = work is round_up
             order = busiest_first(layer, bank) if front else bank.order
-            arrays, stride = arrays_for(file, bank, name, pieces, block, layer.mixture.inside, front)
+            arrays = arrays_for(file, bank, name, pieces, block, layer.mixture, front)
 
             def jobs():
                 for e in order:
@@ -419,7 +423,7 @@ def rounded(layer, total, block, pool, threads, file, pieces=None, tell=lambda p
 def with_gate(layer, path, shared, block, pool, threads, file, pieces, errors, tell):
     arrays = []
     for name, bank in zip(layer.names, layer.banks, strict=True):
-        pair, stride = arrays_for(file, bank, name, pieces, block, layer.mixture.inside)
+        pair = arrays_for(file, bank, name, pieces, block, layer.mixture)
         arrays.append(tuple(pair.values()))
     order = busiest_first(layer, layer.banks[0])
     jobs = (([b.weights[e] for b in layer.banks], *layer.selected[e], layer.path, path, shared, layer.activation, block) for e in order)

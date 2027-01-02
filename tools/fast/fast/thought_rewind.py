@@ -38,6 +38,39 @@ def output_loop(body):
     return found
 
 
+ANSWER_MODE = """{%- if fast_answer.role == 'assistant' -%}
+    {%- if fast_answer.enable_thinking is defined -%}{%- set enable_thinking = fast_answer.enable_thinking -%}
+    {%- elif fast_answer.channels and 'prompt_end' in fast_answer.channels -%}{%- set enable_thinking = false -%}
+    {%- elif fast_answer.channels and 'thought' in fast_answer.channels -%}{%- set enable_thinking = true -%}{%- endif -%}
+{%- endif %}"""
+
+
+def replay_answers(template, *, prefill=True):
+    """Let the author write the prefill on every direct reply, including its own exceptions."""
+    if not (loop := output_loop(template)):
+        return None
+    left, right, name = loop
+    body = template[left:right]
+    mode = re.search(r"\{%-? set thinking_on = [^%]+%\}", template[:left])
+    switch = ANSWER_MODE + (mode[0] if mode else "")
+    # Only the last-answer thought may depend on the mode or the last turn.
+    thought = (r"""\{%-?\s*if [^%]*loop\.last[^%]*%\}\s*(?:\{\{-?\s*['"])?<think>"""
+               r"""[^%]*?</think>(?:(?:\\n)*['"]\s*-?\}\})?\s*\{%-?\s*endif\b""")
+    rest, count = re.subn(thought, "", body)
+    if count != (2 if mode else 1) or re.search(r"loop\s*\.\s*last|enable_thinking|thinking_on", rest):
+        return None
+    if prefill:
+        direct = "not thinking_on" if mode else "enable_thinking is false"
+        body = body.replace("loop.last", f"((loop.last and add_generation_prompt) or {direct})")
+    else:
+        # In a comparison, switch to the next answer's mode only after writing its history.
+        end = template.index("%}", right) + 2
+        template = template[:end] + switch + template[end:]
+    body = body.replace("if keep_thinking and thinking_on",
+                        "if keep_thinking and thinking_on and (preserve_thinking or _has_cfm or (loop.last and add_generation_prompt))")
+    return template[:left] + switch.replace("fast_answer", name) + body + template[right:]
+
+
 def without_thoughts(front, body, ways, marks=None, always=False, repair_if="true", *, replay=False):
     """Clear reasoning in the content pass. Where needed, restore an empty thought at the start of the author's rendered turn."""
     turns = "{%- for message in messages -%}\n"
@@ -65,27 +98,36 @@ def without_thoughts(front, body, ways, marks=None, always=False, repair_if="tru
     front = setup + front.replace(turns, turns + "    " + keep, 1)  # before other lines empty the thought
     if not marks or (replay and not marks[2]):
         return front + body
+    # A tool result can still need the empty thought in front of the call.
+    when = "ITEM.fast_thought and ITEM.tool_calls" if replay else "ITEM.fast_thought and (fast_direct or ITEM.tool_calls)"
+    if marks[2]:
+        when += " or (ITEM.tool_calls and fast.turn in fast.seen)"
+    return with_empty_thought(body, marks, when, front=front)
+
+
+def with_empty_thought(body, marks, when, *, front=""):
+    """Keep the prompt's empty thought on the corresponding assistant turns."""
     loop = output_loop(body)
     if not loop:
         return None
     left, right, name = loop
-    header, empty, every = marks
+    header, empty, _ = marks
     # Capture just this message. A quoted header in content or a function argument cannot move its start.
-    before = """{%- if ITEM.role == 'user' -%}{%- set fast.turn = fast.turn + 1 -%}{%- endif -%}
-{%- set fast_piece %}"""
+    before = "{%- set fast_piece %}"
+    active = "ITEM.role == 'assistant' and (" + when + ")"
+    if front:
+        front += "{%- set fast.turn = 0 -%}"
+        before = "{%- if ITEM.role == 'user' -%}{%- set fast.turn = fast.turn + 1 -%}{%- endif -%}\n" + before
+        active = "fast.seen and " + active
     after = """{% endset -%}
-{%- if fast.seen and ITEM.role == 'assistant' and (WHEN)
+{%- if ACTIVE
        and fast_piece.startswith(HEADER) and not fast_piece.startswith(FULL) -%}
     {{- FULL + fast_piece[SIZE:] -}}
 {%- else -%}{{- fast_piece -}}{%- endif -%}"""
-    # A tool result can still need the empty thought in front of the call.
-    when = "ITEM.fast_thought and ITEM.tool_calls" if replay else "ITEM.fast_thought and (fast_direct or ITEM.tool_calls)"
-    if every:
-        when += " or (ITEM.tool_calls and fast.turn in fast.seen)"
-    after = after.replace("WHEN", when).replace("SIZE", str(len(header)))
+    after = after.replace("ACTIVE", active).replace("SIZE", str(len(header)))
     after = after.replace("HEADER", json.dumps(header, ensure_ascii=False)).replace("FULL", json.dumps(header + empty, ensure_ascii=False))
     inside = before.replace("ITEM", name) + body[left:right] + after.replace("ITEM", name)
-    return front + "{%- set fast.turn = 0 -%}" + body[:left] + inside + body[right:]
+    return front + body[:left] + inside + body[right:]
 
 
 def empty_thought(prompt, marks):

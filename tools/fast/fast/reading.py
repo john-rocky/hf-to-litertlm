@@ -23,12 +23,13 @@ import os
 import subprocess
 import sys
 import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
 
 from .passes import is_looped, needs_ynnpack
-from . import __version__, progress
+from . import __version__, given, progress
 from .errors import Refused, Unusable
 
 FORMAT = 1
@@ -142,7 +143,7 @@ class RuntimeLog:
         return said
 
 
-def read(path, pieces, cpu=False, floats32=False, threads=8, front=""):
+def read(path, pieces, cpu=False, floats32=False, threads=8, front="", *, capacity=None, folder=None):
     """The reading of a file as a dict. `front` stands in front of every piece."""
     import importlib.metadata
 
@@ -156,11 +157,13 @@ def read(path, pieces, cpu=False, floats32=False, threads=8, front=""):
         "runtime": f"LiteRT-LM {importlib.metadata.version('litert-lm-api')}", "backend": "cpu" if cpu else "gpu", "floats": floats_of(path, floats32),
         "pieces_sha256": digest(pieces), "in_front": front,
     }
-    found = {}
-    with tempfile.TemporaryDirectory(prefix="fast-read-") as folder:
+    found, picks = {}, {}
+    with nullcontext(folder) if folder else tempfile.TemporaryDirectory(prefix="fast-read-") as folder:
         given, log = Path(folder, "pieces.json"), Path(folder, "log.txt")
         given.write_text(json.dumps([p | {"given": front + p["given"]} for p in pieces]), encoding="utf-8")
-        command = [sys.executable, "-m", __name__, str(Path(path).absolute()), str(given), about["backend"], str(int(floats32)), str(threads), folder]
+        command = [sys.executable, "-m", __name__, str(Path(path).absolute()), str(given), about["backend"], str(int(floats32)), str(threads), str(folder)]
+        if capacity:
+            command.append(str(capacity))
         unchanged(path, stamp)
         diagnostics, messages = RuntimeLog(log), []
         with open(log, "wb") as errors, _own_process(command, stdout=subprocess.PIPE, stderr=errors, text=True, cwd=Path(__file__).resolve().parents[1]) as process:
@@ -175,6 +178,8 @@ def read(path, pieces, cpu=False, floats32=False, threads=8, front=""):
                         about["new_engine_for_every_piece"] = x["new_engine"]
                     else:
                         found[x["id"]] = x["front"], x["rest"], x["scores"]
+                        if "picks" in x:
+                            picks[x["id"]] = {key: x[key] for key in ("picks", "next", "missed", "reply") if key in x}
                         progress.part(f"piece {len(found)} of {len(pieces)}")
             code = process.wait()
         messages.append(diagnostics.check())
@@ -182,7 +187,11 @@ def read(path, pieces, cpu=False, floats32=False, threads=8, front=""):
         unchanged(path, stamp)
     if code or len(found) != len(pieces):
         raise Unusable(f"the runtime did not read all pieces of {path}: {error_line(said)[:300]} (exit {code}, after {len(found)} of {len(pieces)} pieces)")
-    return with_pieces(about | {"gpu": None if cpu else _adapter(said)}, pieces, found)
+    data = with_pieces(about | {"gpu": None if cpu else _adapter(said)}, pieces, found)
+    if picks:
+        for row in data["pieces"]:
+            row.update(picks[row["id"]])
+    return data
 
 
 def numbers_of(m, start, count, least=0):
@@ -281,7 +290,7 @@ def stored_experts(old, banks):
         m, part = mixtures[layer], parts[layer]
         gate = None
         if m.inside and layer in old.config.gated_shared:
-            gate = scores[:, m.experts] if part.with_gate else x @ numbers_of(old.matrices[f"{layer}.shared_gate"], 0, 1).T
+            gate = scores[:, m.padded] if part.with_gate else x @ numbers_of(old.matrices[f"{layer}.shared_gate"], 0, 1).T
         bias = banks[layer]["up"].bias if m.bias else None
         return grouped(x, scores[:, :m.experts], m, ACTIVATIONS[part.moe.attributes["activation"]],
                        lambda name, e: banks[layer][name].floats(e), pool, bias=bias, shared_gate=gate)
@@ -351,7 +360,7 @@ def read_plainly(path, pieces, model=None, threads=8, front="", numbers=False):
     if error:
         raise Unusable(f"the released runtime does not cut the pieces into tokens: {error}")
     file = File(path)
-    room = min(TOKENS, file.decoder.slots())
+    room = min(TOKENS, given.opened(file.decoder.slots()))
     for p, (own_start, before, rest) in zip(pieces, cut, strict=True):
         if own_start:
             raise Unusable(f"the piece {p['id']} {OWN_START}")
@@ -446,7 +455,61 @@ def _run(a):
     return 0
 
 
-def _main(path, pieces, backend, floats32, threads, folder):
+def runtime_room(path, limit):
+    from .check_file import File
+
+    try:
+        slots = File(path).decoder.slots()
+        return min(limit, given.opened(slots))
+    except (Refused, Unusable, KeyError, AttributeError, ValueError, OSError):
+        return limit  # the runtime also reads files whose graphs this tool does not know
+
+
+def attention_capacities(path):
+    from .check_file import File
+    from .metadata import LlmMetadata
+
+    file = File(path)
+    slots = file.decoder.slots()
+    asked = next((LlmMetadata.FromString(data.tobytes()).max_num_tokens for (kind, _), data in file.others().items() if kind == "LlmMetadataProto"), 0)
+    return sorted({given.by_itself(slots, asked), given.largest_room(slots)})
+
+
+def probe(engine, piece, room):
+    from bisect import bisect_left
+    from .prompt_graphs import text_of
+
+    bos, ends = engine.bos_token_id, engine.eos_token_ids
+    count = lambda text: len(engine.tokenize(text)) + (bos is not None)
+    after = piece.get("after", 0)
+    # Leave one slot to score a token after each greedy choice.
+    limit = min(room // 3, room - after - 2) if after + 4 <= room else room // 3
+    for front, rest in ((piece["given"], piece["rest"]), ("A", "ab"), (" 7", " 1 2 3"), ("a", "abc")):
+        try:
+            while rest and len(engine.tokenize(rest)) > limit:
+                rest = rest[:-1]
+            behind = engine.tokenize(rest)
+            high = room - len(behind)
+            if after:
+                low = min(after + 1, high - 1) if after + 4 <= room else max(2, high - 8)
+                if front == piece["given"]:
+                    front = text_of(count, low, high, tail=front) or text_of(count, low, high)
+                else:
+                    front *= bisect_left(range(high), low, lo=1, key=lambda n: count(front * n))
+            if not front or not engine.tokenize(front) or count(front) >= high or len(behind) < 2:
+                continue
+            tokens = engine.tokenize(front) + behind
+            if bos in tokens or any(tokens[i:i + len(end)] == end for end in ends for i in range(len(tokens))):
+                continue
+            prefixes = [engine.detokenize(behind[:i]) for i in range(1, len(behind))]
+            if all(engine.tokenize(t) == behind[:i] for i, t in enumerate(prefixes, 1)):
+                return front, rest, ["", *prefixes]
+        except (ValueError, RuntimeError, KeyError, TypeError, IndexError):
+            continue
+    raise SystemExit(f"error: not settled. Could not encode {piece['id']} or its alternatives at capacity {room}.")
+
+
+def _main(path, pieces, backend, floats32, threads, folder, capacity=None):
     import litert_lm as lm
 
     pieces, more = json.loads(Path(pieces).read_text(encoding="utf-8")), {"cache_dir": ":nocache"}
@@ -457,16 +520,29 @@ def _main(path, pieces, backend, floats32, threads, folder):
     if int(floats32):
         more["activation_data_type"] = lm.ActivationDataType.FLOAT32
 
-    def open_engine():
-        return lm.Engine(path, backend=where, max_num_tokens=TOKENS, enable_benchmark=True, **more)
+    room = int(capacity) if capacity else runtime_room(path, TOKENS)
 
-    def score(engine, piece):
+    def open_engine():
+        return lm.Engine(path, backend=where, max_num_tokens=room, enable_benchmark=True, **more)
+
+    replied = False
+
+    def score(engine, piece, warming=False):
+        nonlocal replied
+        if capacity:
+            prompt, target, prefixes = probe(engine, piece, room)
+            missed = []
+            if not prompt.endswith(piece["given"]) or target != piece["rest"]:
+                missed.append("original text")
+            piece = piece | {"given": prompt, "rest": target}
         own, given, rest = engine.bos_token_id, engine.tokenize(piece["given"]), engine.tokenize(piece["rest"])
         if own is not None and given[:1] == [own]:
             raise SystemExit(f"error: the piece {piece['id']} {OWN_START}")
         front = given if own is None else [own, *given]
         if not front or not rest:
             raise SystemExit(f"error: the piece {piece['id']} has {len(front)} tokens in front and {len(rest)} behind; it needs both")
+        if len(front) + len(rest) > room:
+            raise SystemExit(f"error: the piece {piece['id']} needs {len(front) + len(rest)} tokens and there is room for {room}")
         with engine.create_session(apply_prompt_template=False) as session:
             session.run_prefill([piece["given"]])
             took = session.get_benchmark_info().last_prefill_token_count
@@ -475,12 +551,53 @@ def _main(path, pieces, backend, floats32, threads, folder):
             scores = session.run_text_scoring([piece["rest"]]).token_scores[0]
         if len(scores) != len(rest):
             raise SystemExit(f"error: {piece['id']}: {len(scores)} chances for {len(rest)} tokens")
-        return {"id": piece["id"], "front": of_tokens(front), "rest": of_tokens(rest), "scores": as_scores(scores)}
+        result = {"id": piece["id"], "front": of_tokens(front), "rest": of_tokens(rest), "scores": as_scores(scores)}
+        if capacity:
+            if len(front) <= piece.get("after", 0):
+                missed.append(f"past {piece['after']} tokens")
+            greedy = lm.SamplerConfig(top_k=1, top_p=1.0, temperature=0.0, seed=1)
+            result.update(picks=[], next=[], missed=missed)
+            with engine.create_session(apply_prompt_template=False, sampler_config=greedy, max_output_tokens=1) as session:
+                session.run_prefill([prompt])
+                for i, prefix in enumerate(prefixes):
+                    with session.clone() as copy:
+                        if prefix:
+                            copy.run_prefill([prefix])
+                        answer = copy.run_decode()
+                        ids = getattr(answer, "token_ids", None)
+                        pick = ids or (answer.texts or [""])[0]
+                        result["picks"].append(pick)
+                        if not ids:
+                            # Score from the sampled state. Re-encoding the text can give a different ID.
+                            try:
+                                value, = as_scores(copy.run_text_scoring([prefixes[1]]).token_scores[0])
+                                if not pick or value is None:
+                                    raise ValueError("empty reply or missing score")
+                            except Exception as error:
+                                raise SystemExit(f"error: not settled. {piece['id']} token {i + 1} has no clear next score ({error}).")
+                            result["next"].append(value)
+            if not warming and not replied:
+                # One decode lets the reply graph continue from its own choices. A reply that ends at once says little, so the next piece answers too.
+                limit = min(24, room - len(front))
+                with engine.create_session(apply_prompt_template=False, sampler_config=greedy, max_output_tokens=limit) as session:
+                    session.run_prefill([prompt])
+                    answer = session.run_decode()
+                    ids = getattr(answer, "token_ids", None)
+                    if not ids:  # LiteRT-LM 0.21 returns only text.
+                        text = (answer.texts or [""])[0]
+                        ids = engine.tokenize(text) if text else []
+                        if text and (not ids or len(ids) > limit or "\ufffd" in text or engine.detokenize(ids) != text):
+                            raise SystemExit(f"error: not settled. Cannot tell the tokens of the reply for {piece['id']}.")
+                        ends = [0, *(len(os.path.commonprefix([text, engine.detokenize(ids[:i])])) for i in range(1, len(ids) + 1))]
+                        ids = [text[a:b] for a, b in zip(ends, ends[1:])]
+                    result["reply"] = ids
+                    replied = len(ids) >= 8
+        return result
 
     with open_engine() as engine:
         print('{"opened": true}', flush=True)
-        first, _, again = (score(engine, piece) for piece in (pieces[0], pieces[min(1, len(pieces) - 1)], pieces[0]))
-        forgets = first["scores"] == again["scores"]  # does the engine know nothing of what it has read before?
+        first, _, again = (score(engine, piece, warming=True) for piece in (pieces[0], pieces[min(1, len(pieces) - 1)], pieces[0]))
+        forgets = first == again if capacity else first["scores"] == again["scores"]  # does the engine know nothing of what it has read before?
         print(json.dumps({"new_engine": not forgets}), flush=True)
         for piece in pieces if forgets else []:
             print(json.dumps(score(engine, piece)), flush=True)
@@ -494,7 +611,7 @@ def _cut(path):
     """[does the text begin with the start token of the file, the tokens in front with that token, those of the rest] of every piece."""
     import litert_lm as lm
 
-    with tempfile.TemporaryDirectory(prefix="fast-read-") as cache, lm.Engine(path, backend=lm.Backend.CPU(), max_num_tokens=512, cache_dir=cache) as engine:
+    with tempfile.TemporaryDirectory(prefix="fast-read-") as cache, lm.Engine(path, backend=lm.Backend.CPU(), max_num_tokens=runtime_room(path, 512), cache_dir=cache) as engine:
         own = [] if engine.bos_token_id is None else [engine.bos_token_id]
         cut = [[engine.tokenize(given), engine.tokenize(rest)] for given, rest in json.load(sys.stdin)]
     print(json.dumps([[bool(own) and front[:1] == own, own + front, rest] for front, rest in cut]))

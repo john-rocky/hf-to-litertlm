@@ -373,7 +373,7 @@ class Command(unittest.TestCase):
               mock.patch("fast.model_rounding.tokens_of", return_value=[[1, *range(2, 90)]] * 6)):
             code, told = run_model(self.folder, self.path, "--bits", 8, "--threads", 1, "--kv-cache", "int8")
         self.assertEqual(code, 0, told)
-        file = File(self.path)
+        file = File(self.path)  # its metadata name the longest length that the runtime can put in that place
         program = Program(file.decoder, "decode", 512)
         self.assertEqual(set(file.decoder.cache_layout.lengths.values()), {1031})
         for name in file.decoder.cache_layout.lengths:

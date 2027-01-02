@@ -2,6 +2,7 @@
 
 weights   every matrix of the old file is in the new one, with its scales, in the same layer
 pictures  for a model that reads pictures: the operators that place a picture among the tokens are those of the old file
+media     for a file whose picture or sound graph got its weights outside: both files answer about a drawn picture or a tone on a CPU
 kernels   a GPU can open the operators of the new file, and what they tell it is what they compute on a CPU
 logits    both files compute the same on a CPU, with every prompt graph and in every part of the cache
 control   a copy of the new graph with one wrong scale is refused by the line above
@@ -193,7 +194,7 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
             lines, only_a_gpu = functools.partial(draft_file.again, *files), files[1].only_on_a_gpu
         elif verify and copy_file.description(new):
             lines, only_a_gpu = functools.partial(copy_file.lines, *files), files[1].only_on_a_gpu
-        elif not change and any(f.half_products for f in files):
+        elif not change and any(f.half_products and not f.casts_in_place for f in files):
             lines, only_a_gpu = functools.partial(_lines, *files), False
         elif change:
             from .head4 import checks_for
@@ -227,7 +228,7 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
                 tell(f"{name:9} {word:7} {line.sentence}")
             seconds, begin = round(time.monotonic() - begin, 1), time.monotonic()
             checks.append({"name": name, "passed": line.passed, "sentence": line.sentence, "seconds": seconds} | line.details)
-            if "runtime_bytes" in line.details:
+            if "runtime_bytes" in line.details or stopped and name == "media":
                 return FAILED, f"Not finished. {line.sentence}"
             if stopped and line.details.get("old_range"):
                 return FAILED, "Not finished. Compare against an old file that passes the range check."
@@ -288,7 +289,7 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
         skipped = no_gpu is True
         ran.update(finished=skipped, gpu_skipped=skipped)
         path = name_in_verdict if skipped else new
-        verdict = gpu_notice(old, path, change.original if change else None, mixed=files[-1].half_products)
+        verdict = gpu_notice(old, path, change.original if change else None, mixed=files[-1].half_products and not files[-1].casts_in_place)
         return (PASSED if skipped else NEEDS_GPU), verdict
     if only_a_gpu and not ran.get("gpu"):
         return NEEDS_GPU, f"Not finished: CPU checks cannot verify this edit on a GPU. On the target GPU, run {test_command(old, new, change.original if change else None, gpu=True)}"
@@ -339,7 +340,7 @@ def _lines(old, new, gpu, threads, original=None, *, checked_embedder=False, no_
 def _after_weights(old, new, gpu, threads, original, no_gpu):
     from . import progress
     from .check_advice import KEEP, OLD_ANGLES
-    from .check_answers import cpu_answers
+    from .check_answers import common_room, cpu_answers
     from .check_file import Graph, source_of_angles
     from .check_opens import check_opens
 
@@ -348,6 +349,8 @@ def _after_weights(old, new, gpu, threads, original, no_gpu):
     progress.step("checking the picture inputs")
     if line := _pictures(old.path, new.path):
         yield "pictures", line
+    if line := _media(old.path, new.path, threads):
+        yield "media", line
     paths = Path(old.path).absolute(), Path(new.path).absolute()
 
     def cpu_advice(line):
@@ -361,7 +364,7 @@ def _after_weights(old, new, gpu, threads, original, no_gpu):
         yield from _side_by_side(
             run_lines(__name__, *paths, graphs, beside=True),
             lambda: check_opens(old.path, new.path, gpu, no_gpu, threads=opens),
-            lambda: cpu_advice(cpu_answers(old, new, min(old.decoder.slots(), new.decoder.slots()), cpu)),
+            lambda: cpu_advice(cpu_answers(old, new, common_room(old, new), cpu)),
         )
         return
 
@@ -371,12 +374,12 @@ def _after_weights(old, new, gpu, threads, original, no_gpu):
 
 def _answer_lines(old, new, gpu, threads, original=None, *, no_gpu=False, cpu_advice=lambda line: line):
     from . import progress
-    from .check_answers import compare_answers, cpu_answers
+    from .check_answers import common_room, compare_answers, cpu_answers
     from .check_file import Line
     from .check_opens import check_opens
 
     yield "opens", check_opens(old.path if original is None else original, new.path, gpu, no_gpu)
-    slots = min(file.decoder.slots() for file in (old, new))
+    slots = common_room(old, new)
     for backend in ("cpu", "gpu") if gpu else ("cpu",):
         if backend == "cpu" and (old.half_products or new.half_products):
             from .check_half import cpu_path
@@ -463,6 +466,26 @@ def _pictures(old, new):
     return Line(True, "; ".join(said), {"operators": found, "every_position": front.looks_up})
 
 
+def _media(old, new, threads):
+    """For two files of which one holds the matrices of its picture or sound graph outside: do both say the same? None for any other file, where that graph is a copy."""
+    from .check_file import Line, Refused
+    from .check_media import compare
+    from .check_stopped import NotFinished, not_finished
+    from .outside_weights import kinds
+
+    moved = kinds(old, new)
+    for kind, rounds in kinds(new, old).items():
+        moved[kind] = moved.get(kind, False) or rounds
+    if not moved:
+        return None
+    try:
+        return Line(True, compare(old, new, threads, [kind for kind, rounds in moved.items() if rounds]).rstrip("."), {"rounded": moved})
+    except NotFinished as why:
+        return not_finished(str(why), why.again)
+    except Refused as why:
+        return Line(False, str(why).rstrip("."), {})
+
+
 @contextmanager
 def _own_process(command, **how):
     """A process that ends with this command: when the command is stopped, nobody waits for its lines any more."""
@@ -535,7 +558,7 @@ def run_lines(module, *arguments, beside=False):
             yield missing[0], Line(False, reason)
 
 
-def tell_lines(make, alone=False):
+def tell_lines(make, alone=False, *, reply=False):
     """What such a process does: it prints the lines of the Comparison that `make` returns. `alone`: there is no old file."""
     from .check_conditions import compare_conditions
     from .check_file import Line, Refused
@@ -574,7 +597,7 @@ def tell_lines(make, alone=False):
             low_scores(comparison, alone)
         tell("control", control)
         if control.passed:
-            tell("limits", low_scores(comparison, alone))
+            tell("limits", low_scores(comparison, alone, reply=reply))
     except OutOfRange as error:
         if error.old:
             tell("range", Line(False, f"{error} The comparison could not finish.", {"finished": False, "old_range": True}))
@@ -584,12 +607,12 @@ def tell_lines(make, alone=False):
         tell("refused", Line(False, str(error)))
 
 
-def _main(old, new, threads):
+def _main(old, new, threads, mode=None):
     from .check_file import File
     from .check_half import for_cpu
     from .check_logits import Comparison
 
-    tell_lines(lambda: Comparison(for_cpu(File(old), old=True), for_cpu(File(new)), int(threads)))
+    tell_lines(lambda: Comparison(for_cpu(File(old), old=True), for_cpu(File(new)), int(threads)), reply=mode == "attention")
 
 
 if __name__ == "__main__":

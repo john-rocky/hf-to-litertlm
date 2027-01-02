@@ -59,6 +59,11 @@ class Mixture:
     def block_for(self, layer):
         return dict(self.blocks).get(layer, self.block)
 
+    @property
+    def padded(self):
+        """Width of the routed part of the GPU tables, before any shared pieces."""
+        return self.experts + (-self.experts % 4)
+
     def __post_init__(self):
         if self.share_scale != 1 and (self.shares != "sigmoid" or self.total or not 0 < self.share_scale <= 3.4028234663852886e38):
             raise ValueError("use a positive share scale only for unnormalized sigmoid shares")
@@ -79,7 +84,7 @@ class Mixture:
             (min(self.experts, self.chosen, self.width) > 0, "experts, chosen and width must be 1 or more"),
             (self.chosen <= self.experts, "chosen must be at most the number of experts"),
             (self.inside >= 0, "the number of dense pieces must be zero or more"),
-            (self.experts % 4 == 0, "the GPU reads expert scores in groups of four"),
+            (self.shares != "sigmoid" or self.experts % 4 == 0, "the GPU reads sigmoid expert scores in groups of four"),
             (self.shares in ("chosen", "all", "sigmoid"), f"shares: {self.shares!r} is not one of chosen, all, sigmoid"),
             (self.bits in (4, 8), "expert weights must have 4 or 8 bits"),
             (self.block in (0, 32, 64, 128), "the expert block must be 0, 32, 64 or 128"),
@@ -488,6 +493,13 @@ class MambaConfig(Config):
     def channels(self):
         return self.mamba_heads * self.mamba_width + 2 * self.groups * self.state_size
 
+    @property
+    def mamba_state(self):
+        """gated_delta_update keeps a power of two of value columns per matrix."""
+        if self.mamba_width == 80:
+            return self.mamba_heads * 5, self.state_size, 16
+        return self.mamba_heads, self.state_size, self.mamba_width
+
     def states(self, layer):
         return tuple(f"kv_cache_m{kind}_{layer}" for kind in "cr")
 
@@ -533,8 +545,8 @@ class NemotronConfig(MambaConfig):
         if self.conv_layers:
             if min(self.mamba_heads, self.groups) < 1 or self.mamba_heads % self.groups:
                 raise ValueError("the number of Mamba heads must be a multiple of the number of groups")
-            if self.mamba_width not in (16, 32, 64, 128) or not 16 <= self.state_size <= 1024 or self.state_size & (self.state_size - 1):
-                raise ValueError("a GPU needs a mamba_head_dim of 16, 32, 64 or 128 and an ssm_state_size that is a power of two from 16 through 1024")
+            if self.mamba_width not in (16, 32, 64, 80, 128) or not 16 <= self.state_size <= 1024 or self.state_size & (self.state_size - 1):
+                raise ValueError("use a mamba_head_dim of 16, 32, 64, 80 or 128 and an ssm_state_size that is a power of two from 16 through 1024")
         if self.parallel_attention or not self.mamba_norm or self.norms_behind or self.side_by_side:
             raise ValueError("use single blocks with norms in front and gated RMS in Mamba")
 

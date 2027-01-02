@@ -303,7 +303,7 @@ def _prepare(a, original):
 def checks_for(change, original, reference, new):
     """Use the usual proofs against the adjusted reference. Ask the actual old file every answer task too."""
     from .check import _lines
-    from .check_answers import compare_answers
+    from .check_answers import common_room, compare_answers
     from .check_file import Line
     from .check_pair import edited_pair
 
@@ -331,7 +331,7 @@ def checks_for(change, original, reference, new):
                 name = "runtime"
             yield name, line
         if pair:
-            slots = min(reference.decoder.slots(), new.decoder.slots())
+            slots = common_room(reference, new)
             for backend in ("cpu", "gpu") if gpu else ("cpu",):
                 progress.step("checking answers against the old file")
                 yield "answers", compare_answers(original, new.path, slots, backend, threads, changed=True)

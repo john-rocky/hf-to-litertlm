@@ -254,7 +254,7 @@ class Beginning(Program):
         return ends + [int(b.inputs[1]) for _, b in self.independent.get(d, []) if b.inputs[1] in made and b.inputs[1] not in ends]
 
 
-def low_scores(comparison, alone=False):
+def low_scores(comparison, alone=False, *, reply=False):
     """The line limits. `comparison` has run; or there is no old file, and the new one has read its text `alone`."""
     vocabulary, old, new = Vocabulary(comparison.new), comparison.limits[comparison.old], comparison.limits[comparison.new]
     if alone:
@@ -263,7 +263,12 @@ def low_scores(comparison, alone=False):
     def read(file, limits, decode=None):
         programs = [comparison.programs[file][name] for name in sorted(comparison.counts[file], key=comparison.counts[file].get)]
         programs = [program for program in programs if any(program.attentions.values()) and not getattr(file, "kv_scales", None)]
-        return read_short_texts(programs, vocabulary, comparison.rows, limits, comparison.threads, decode, alone=alone) if programs else ""
+        if reply and limits.decode and not getattr(file, "kv_scales", None):
+            # A prompt that ends at the cache can omit the last attention.
+            _all_layers(comparison.programs[file]["decode"], comparison.rows, limits, comparison.threads)
+            if not programs:
+                return f"all {comparison.rows:,} entries through every attention layer"
+        return read_short_texts(programs, vocabulary, comparison.rows, limits, comparison.threads, decode, alone=alone, reply=reply) if programs else ""
 
     try:
         what = read(comparison.new, new)
@@ -289,7 +294,7 @@ def low_scores(comparison, alone=False):
     return line._replace(sentence=f"{line.sentence}. {DECODE_READ}", details=line.details | {"prompt_fallback": True}) if fallback else line
 
 
-def read_short_texts(programs, vocabulary, rows, limits, threads, decode=None, *, alone=False):
+def read_short_texts(programs, vocabulary, rows, limits, threads, decode=None, *, alone=False, reply=False):
     """Lets the prompt graphs of a file read them, the shortest one that has room; `limits` gets every score. `programs` begins with the
     shortest. Returns words for what was read."""
     program = programs[-1]
@@ -320,7 +325,9 @@ def read_short_texts(programs, vocabulary, rows, limits, threads, decode=None, *
         limits.reads = reads
         ask([Question(fits, 0, fits.count)], text, threads, on_cache=lambda *_: None, on_attention=limits.look)
     bound = None
-    if decode is None:
+    if reply and decode is None:
+        _all_layers(program, rows, limits, threads)
+    elif decode is None:
         bound = _read_vocabulary(beginning, rows, limits, threads, alone=alone)
     elif any(decode.attentions.values()):
         _read_vocabulary(Beginning(decode.graph, decode.signature, decode.slots), rows, limits, threads, prompt_kernels([program]))
@@ -350,19 +357,48 @@ def _read_separate(now, decode, limits, threads, kernels, common):
     read_decode(decode, texts, threads, keep, look)
 
 
+def _self_scores(question, op, values):
+    q, k = (values[int(i)] for i in op.inputs[:2])
+    if k.dtype == np.int8:
+        k = k.astype("f4") * question.program.sub.tensors[op.inputs[1]].quantization.scale[0]
+    mask = attention_mask(op, values) if op.inputs[3] in values else question.text.port(question, "mask")
+    allowed = np.broadcast_to((mask if mask.dtype == bool else mask > -1)[0], (*q.shape[1:3], mask.shape[-1]))
+    group = q.shape[1] // k.shape[1]
+    heads = [np.einsum("rn,rn->r", q[0, h], k[0, h // group, allowed[h].argmax(1)]) for h in range(q.shape[1])]
+    return np.min(heads, 0).reshape(question.count, -1).min(1)
+
+
+def _all_layers(program, rows, limits, threads):
+    """Run isolated tokens up to and including the last attention, without the output matrix."""
+    from copy import copy
+
+    run = copy(program)
+    last = max(d for d, group in run.attentions.items() if group)
+    run.depths = last + 1
+    run.products = program.products.copy()
+    run.products[last] = []
+    layers = {i: int(name.rsplit("_", 1)[1]) for name, i in run.outputs.items() if name.startswith("kv_cache_k_")}
+    scores = {op.inputs[1]: np.empty(rows, "f4") for group in run.attentions.values() for op, _ in group}
+
+    def look(question, op, causal, values, pool):
+        scores[op.inputs[1]][question.text.tokens] = _self_scores(question, op, values)
+
+    batch = max(1, min(64, 65536 // run.slots)) if run.count == 1 else 1
+    for start in range(0, rows, batch * run.count):
+        group = [Question(run, 0, run.count, text=Packed(np.arange(i, i + run.count)[:, None] % rows, run.count))
+                 for i in range(start, min(rows, start + batch * run.count), run.count)]
+        ask(group, None, threads, on_cache=lambda *_: None, on_attention=look)
+    for group in run.attentions.values():
+        for op, causal in group:
+            _record(limits, limits.kernels(run, (op, causal)), layers[op.inputs[1]], scores[op.inputs[1]])
+
+
 def own_scores(program, tokens, threads):
     """For each token the lowest score that it gives itself in the first attention. With something in front of it its best score is at least this one."""
     lowest = []
 
     def look(question, op, causal, values, pool):
-        q, k = (values[int(i)] for i in op.inputs[:2])
-        if k.dtype == np.int8:
-            k = k.astype("f4") * question.program.sub.tensors[op.inputs[1]].quantization.scale[0]
-        mask = attention_mask(op, values) if op.inputs[3] in values else question.text.port(question, "mask")
-        allowed = np.broadcast_to((mask if mask.dtype == bool else mask > -1)[0], (*q.shape[1:3], mask.shape[-1]))
-        group = q.shape[1] // k.shape[1]
-        heads = [np.einsum("rn,rn->r", q[0, h], k[0, h // group, allowed[h].argmax(1)]) for h in range(q.shape[1])]
-        lowest.append(np.min(heads, 0).reshape(question.count, -1).min(1))
+        lowest.append(_self_scores(question, op, values))
 
     # Several whole linear layers can precede the first attention, and the graph for
     # one token asks about a single entry. Unpack the matrices once for a batch of
@@ -516,14 +552,17 @@ def _read_vocabulary(program, rows, limits, threads, prompt=None, *, alone=False
             covered = None
         else:
             limits.vocabulary_bound = covered
+    _record(limits, kernels, program.layer, scores)
+    return covered
+
+
+def _record(limits, kernels, layer, scores):
     for (path, limit, cuts), part in kernels:
         entries = int((scores < limit + (0 if cuts else NEAR)).sum())
         limits.lowest[path, part] = min(limits.lowest.get((path, part), 0.0), float(scores.min()))
         if entries:
-            fault = {"path": path, "part": part, "layer": program.layer, "lowest_score": float(scores.min()), "limit": limit}
+            fault = {"path": path, "part": part, "layer": layer, "lowest_score": float(scores.min()), "limit": limit}
             limits.faults[path, part, "vocabulary"] = fault | {"entries": entries, "text": "vocabulary", "token": int(scores.argmin())}
-
-    return covered
 
 
 def conversations(file, vocabulary):

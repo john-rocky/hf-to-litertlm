@@ -7,10 +7,11 @@ import zlib
 
 import numpy as np
 
-from fast import check_pictures, metadata, picture_chat, picture_graph as graph, pictures, pixtral, read_hf, tool_calls
+from fast import check_pictures, metadata, outside_weights, picture_chat, picture_graph as graph, pictures, pixtral, read_hf, tool_calls
 from fast.check_file import File
 from fast.check_rounding import compare_with_original
 from fast.container import Container
+from fast.fields import open_graph
 from fast.errors import Refused, Unusable
 from fast.graph import OP, SIDE_BY_SIDE, tfl
 from fast.template_render import parts, render
@@ -85,6 +86,7 @@ class Written(Folder):
                     self.assertEqual(matrix.type, dtype)
                     if dtype == tfl.TensorType.INT8:
                         self.assertEqual(len(matrix.quantization.scale), matrix.shape[0])
+                        self.assertLess(np.prod(matrix.shape), outside_weights.LEAST)
                 if kind == OP.FULLY_CONNECTED:
                     self.assertEqual(list(op.inputs[2:]), [-1])
                 if kind == OP.BATCH_MATMUL:
@@ -93,10 +95,31 @@ class Written(Folder):
                     for i in op.inputs:
                         if sub.tensors[i].buffer:
                             self.assertEqual(len(sub.tensors[i].shape), len(sub.tensors[op.outputs[0]].shape))
-            self.assertEqual(count, 18 if name == pictures.ENCODER else 0)
+            # A product reads its 8 bits from the section of weights. Half precision is widened and stays with the graph, and so does a small matrix.
+            outside = [t for t in sub.tensors if t.externalBuffer]
+            self.assertEqual(count + len(outside), 18 if name == pictures.ENCODER else 0)
+            self.assertEqual({t.type for t in outside}, {dtype} if name == pictures.ENCODER and not options else set())
             if name == pictures.ADAPTER:
                 self.assertEqual([model.operatorCodes[op.opcodeIndex].builtinCode for op in sub.operators], [OP.RESHAPE])
         return dest, meta
+
+    def test_where_the_weights_lie(self):
+        checkpoint(self.folder)
+        found = {}
+        for name, more in (("usual", ()), ("cpu", ("--path", "cpu")), ("inside", ("--picture-weights", "inside")), ("both", ("--path", "cpu", "--picture-weights", "outside"))):
+            dest, report = self.folder / f"{name}.litertlm", self.folder / f"{name}.json"
+            code, text = run_model(self.folder, dest, "--pictures", "--bits", 8, "--threads", 1, "--picture-cells", 12, "--no-test", "--json", report, *more)
+            self.assertEqual(code, 0, text)
+            box = Container(dest)
+            found[name] = [s.kind for s in box.sections if s.model_type == pictures.ENCODER]
+            self.assertEqual("add --picture-weights inside" in text, len(found[name]) == 2)
+            places = json.loads(report.read_text())["media"][pictures.ENCODER]
+            self.assertEqual((places["weights_bytes"] > 0, places["cpu_rounds_more"]), (len(found[name]) == 2,) * 2)
+            self.assertEqual("--picture-weights" in box.system["made_with"], "--picture-weights" in more)
+        both = ["TFLiteModel", "TFLiteWeights"]
+        self.assertEqual(found, {"usual": both, "cpu": both[:1], "inside": both[:1], "both": both})
+        with self.assertRaisesRegex(Unusable, "needs --pictures or --media"):
+            run_model(self.folder, self.folder / "none.litertlm", "--bits", 8, "--picture-weights", "inside")
 
     def test_static_fp8_and_cpu_images(self):
         import litert_lm as lm
@@ -111,7 +134,7 @@ class Written(Folder):
         # Use the known token IDs in this vocabulary, independently of the processor reader.
         box = Container(dest)
         stored = next(s for s in box.sections if s.model_type == pictures.ENCODER)
-        encoder = Interpreter(model_content=bytes(box.data(stored)), num_threads=1)
+        encoder = Interpreter(model_content=outside_weights.joined(open_graph(box, stored)), num_threads=1)
         encoder.allocate_tensors()
         xy = np.full((1, 24, 2), -1, "i4")
         xy[0, :2] = [(0, 0), (0, 1)]

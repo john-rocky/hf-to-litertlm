@@ -448,6 +448,23 @@ with whole_or_none(sys.argv[1]) as out:
                   self.assertRaisesRegex(Unusable, "went on after an error")):
                 reading.read(__file__, [piece])
 
+    def test_open_room(self):
+        from tiny_file import write_tiny_file
+
+        with tempfile.TemporaryDirectory() as folder:
+            model, path = Path(folder, "m.litertlm"), Path(folder, "pieces.json")
+            write_tiny_file(model, cache=521, asked=512)
+            data = [dict(id="long", kind="test", given="a", rest="b")]
+            path.write_text(json.dumps(data))
+            with mock.patch("fast.check_original.in_own_process", return_value=([[False, [1] * 512, [2]]], None)), self.assertRaisesRegex(Unusable, "room for 512"):
+                reading.read_plainly(model, data)
+            with mock.patch("litert_lm.Engine") as opening, self.assertRaisesRegex(SystemExit, "room for 512"):
+                engine = opening.return_value.__enter__.return_value
+                engine.bos_token_id = 1
+                engine.tokenize.side_effect = [[2] * 511, [3]]
+                reading._main(str(model), path, "cpu", "0", "1", folder)
+            self.assertEqual(opening.call_args.kwargs["max_num_tokens"], 512)
+
     def test_worker_reports_each_real_opening(self):
         engine = mock.MagicMock(bos_token_id=None)
         engine.tokenize.return_value = [1]

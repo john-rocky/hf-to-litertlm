@@ -135,8 +135,8 @@ class Proof(unittest.TestCase):
         write = moe_layer.write
         append = plain_experts.with_dense
 
-        def weighted(*args):
-            ids, shares = append(*args)
+        def weighted(*args, **more):
+            ids, shares = append(*args, **more)
             shares[:, -2:] = [.25, .75]
             return ids, shares
 
@@ -206,11 +206,12 @@ class Numbers(Folder):
                         self.assertEqual([i for call in read.call_args_list for i in range(call.args[0], sum(call.args))], list(range(dense.shape[0])))
                         old = Tables(replace(m, inside=0), pool, 2)
                         routed = packed(old.tables(name, original))
-                        all_parts = packed(old.tables(name, bank(name, values, self.folder)))
+                        whole = Tables(replace(m, inside=0, experts=m.experts + pieces, shares="all", bias=False, total=0., direct=False), pool, 2)  # the same pieces as experts of their own, and filler behind them
+                        all_parts = packed(whole.tables(name, bank(name, values, self.folder)))
                         self.assertEqual(found.keys(), routed.keys())
                         for key, data in found.items():
                             np.testing.assert_array_equal(data[:, :m.experts], routed[key])
-                            np.testing.assert_array_equal(data, all_parts[key])
+                            np.testing.assert_array_equal(data, all_parts[key][:, :m.experts + pieces])
                         with self.assertRaises(Refused):
                             Tables(m, pool, 2).tables(name, original, matrix(part, dense.value[:-1], self.folder))
 

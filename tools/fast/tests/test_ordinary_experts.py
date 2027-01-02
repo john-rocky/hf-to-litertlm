@@ -156,6 +156,54 @@ class Proof:
 class Qwen3(Proof, Folder):
     kind = "qwen3_moe"
 
+    def test_no_shared_expert(self):
+        self.compare(shared_expert_intermediate_size=0)
+        for part in ("shared_expert.gate_proj", "shared_expert_gate", "shared_experts.down_proj"):
+            key = f"model.layers.1.mlp.{part}.weight"
+            self.weights[key] = self.weights["model.layers.1.mlp.gate.weight"]
+            self.save()
+            for read in (read_hf.read_model, check_checkpoint.original):
+                self.assertRaisesRegex(Refused, part, read, self.folder, 256)
+            del self.weights[key]
+
+    def test_five_and_eight(self):
+        for n in (5, 8):
+            for normalized in (False, True):
+                with self.subTest(experts=n, normalized=normalized):
+                    self.compare(num_experts=n, num_experts_per_tok=2, norm_topk_prob=normalized)
+        with self.assertRaisesRegex(Refused, "only 5 experts"):
+            to_config(self.settings | dict(num_experts=5, num_experts_per_tok=6))
+
+    def test_padded_file(self):
+        from fast import draft_experts, read_lm
+        from fast.check_expert_weights import tables_by_layer
+
+        self.make(num_experts=5, num_experts_per_tok=2, norm_topk_prob=True)
+        new = self.build("--scales", "fit")
+        old = read_lm.read(new)
+        self.assertEqual(old.section.items["model_experts"], "5")
+        part = old.experts.parts["decode"][1]
+        self.assertEqual(part.moe.attributes["num_experts"], 8)
+        self.assertEqual(part.weights["router"].shape, (8, 64))
+        m = draft_experts.mixture(part, old.experts.routing)
+        self.assertEqual((m.experts, m.chosen, m.shares), (5, 2, "chosen"))
+        for table in tables_by_layer(File(new).decoder, "decode")[1].values():
+            self.assertFalse(table.codes[:, 5:].any())
+            self.assertTrue((table.scales[:, 5:] == 1).all())
+        result = self.command("test", self.folder, new, "--threads", 1, "--no-gpu", "--json")
+        self.assertTrue(json.loads(result)["passed"])
+        other = self.folder / "other.litertlm"
+        self.command("file", new, other, "--form", "attention.two_products", "--threads", 1, "--no-gpu", "--no-test")
+        self.assertIn("5 experts, 2 per token", self.command("look", other))
+        self.assertTrue(compare_with_original(File(other), self.folder, 1).passed)
+
+    def test_padded_text(self):
+        self.make(num_experts=5, num_experts_per_tok=2, norm_topk_prob=False)
+        with patch.multiple(text_inputs, LONG=64, PIECES=12, FEWEST=4):
+            new = self.build("--rounding", "text", "--scales", "fit", "--output-bits", 8)
+        line = compare_with_original(File(new), self.folder, 1)
+        self.assertTrue(line.passed, line.sentence)
+
     def test_alias_and_schedule(self):
         self.compare(norm_topk_prob=True, decoder_sparse_step=1, mlp_only_layers=[0, 2], use_sliding_window=False)
         s = self.settings
@@ -263,3 +311,10 @@ class Qwen2(Proof, Folder):
         line = compare_with_original(File(path), self.folder, 1)
         self.assertTrue(line.passed, line.sentence)
         self.assertIn("router.with_gate", self.command("look", path))
+
+    def test_padding_before_dense(self):
+        self.make(shared_expert_intermediate_size=192, num_experts=17, num_experts_per_tok=8, norm_topk_prob=True)
+        path = self.build("--form", "router.with_gate", "--form", "experts.with_dense", "--form", "experts.by_rank")
+        line = compare_with_original(File(path), self.folder, 1)
+        self.assertTrue(line.passed, line.sentence)
+        self.assertIn("17 experts, 8 per token", self.command("look", path))

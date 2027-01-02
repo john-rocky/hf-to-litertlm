@@ -13,6 +13,8 @@ from .rewrite import opened
 
 
 class Language(Whole):
+    compares_rooms = False  # the drafts fix the length of OLD
+
     def __init__(self, *args, copy=False, **kwargs):
         self.copy = copy
         super().__init__(*args, **kwargs)

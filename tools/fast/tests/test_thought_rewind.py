@@ -43,6 +43,11 @@ BROKEN = SOMETIMES_MARKED.replace("{{ '<|start|>' + (", "{{ ('<|begin|>' if m.re
 AT_ONCE = {"nothing said, no thoughts": "{% set enable_thinking = enable_thinking | default(false) %}", "no switch, no thoughts": "{% set enable_thinking = false %}"}
 ENDS_ONLY = ALWAYS_MARKED.replace("'<think></think>' if enable_thinking is false else", "'</think>' if enable_thinking is false else").replace("{{ '<think></think>' }}", "{{ '</think>' }}")
 MENDED = {"always": ALWAYS_MARKED, "sometimes": SOMETIMES_MARKED, "since the last question": SINCE_MARKED, "the prompt ends a thought that nothing began": ENDS_ONLY}
+LAST_ONLY = """{{ bos_token }}{% set tag = 'continue ' %}{% for m in messages %}{{ '[' + m.role + ']' }}
+{%- if loop.last and m.role == 'assistant' %}<think>{{ '' if enable_thinking is false else m.reasoning_content or '' }}</think>{% endif -%}
+{% set text = m.content %}{% if text.endswith(tag | trim) %}{{ text[:-8] }}{% else %}{{ text }}{% endif %}
+{{- '[end]\\n' }}{% endfor -%}
+{% if add_generation_prompt %}[assistant]{% if enable_thinking is false %}<think></think>{% elif prefill_think %}<think>{% endif %}{% endif %}"""
 
 
 def as_it_was(author):
@@ -55,6 +60,38 @@ def render(chat, messages, ask, **context):
 
 
 class Rewind(unittest.TestCase):
+    def test_empty_thought_only_on_the_last_answer(self):
+        chat = chat_template.Chat(LAST_ONLY, {"bos_token": "[start]"})
+        self.assertTrue(any("empty thought before earlier answers" in note for note in metadata_notes(chat)))
+        self.assertIsNone(chat.stops)
+        self.assertIsNone(chat.difference())
+        answer = chat_template.ASSISTANT | dict(content="Here is [assistant] in a reply.")
+        for mode, system in product(chat_template.SWITCHES, ([], [chat_template.SYSTEM])):
+            messages = system + [USER]
+            prompt = render(chat, messages, True, **mode)
+            self.assertEqual("[start]" + prompt, chat.prompt(messages, **mode))
+            for reply in (answer, SAID):
+                messages.append(reply)
+                done = render(chat, messages, False, **mode)
+                self.assertEqual(done, prompt + reply["content"] + "[end]")
+                messages.append(AGAIN)
+                prompt = render(chat, messages, True, **mode)
+                self.assertTrue(prompt.startswith(done + "\n[user]" + AGAIN["content"]))
+
+    def test_judging_the_last_speaker_is_still_refused(self):
+        author = """Assess the last {{ messages[-1].role }}.
+{% for m in messages %}{{ m.role + ' ' + m.content }}{% endfor %}Verdict: <think></think>"""
+        chat = chat_template.Chat(author, {})
+        self.assertIsNone(chat.kept_empty)
+        self.assertRaisesRegex(Refused, "cannot keep the previous answer intact", metadata_notes, chat)
+
+    def test_a_working_history_keeps_its_suffix_test(self):
+        author = LAST_ONLY.replace("loop.last and ", "").replace("else m.reasoning_content or ''", "else ''")
+        chat = chat_template.Chat(author, {})
+        self.assertIn("text.endswith(tag | trim)", chat.template)
+        self.assertIsNone(chat.kept_empty)
+        self.assertFalse(any("empty thought before earlier answers" in note for note in metadata_notes(chat)))
+
     def test_the_runtime_goes_on_behind_an_answer_with_a_thought(self):
         for name, author in MENDED.items():
             with self.subTest(name):
@@ -163,6 +200,11 @@ def metadata_notes(chat):
 
 @unittest.skipUnless(importlib.util.find_spec("litert_lm"), "litert-lm is not installed")
 class Runtime(Folder):
+    def test_filtered_suffix_on_an_earlier_answer(self):
+        config = read_settings(write_original(self.folder, "llama"))[2]
+        _, _, chat = metadata.describe(self.folder, config, LAST_ONLY)
+        self.assertIn("Compatible prefixes", check_template(self.folder, config, LAST_ONLY, chat)[0])
+
     def test_the_runtime_itself_is_asked(self):
         write_original(self.folder, "llama")
         config = read_settings(self.folder)[2]

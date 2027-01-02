@@ -41,7 +41,7 @@ def plain(c, weight, p, x, stored=True):
         # One rank at a time for the unit vectors of the branch proof.
         chosen, shares = choice(router.times(x), m, bias, stored, exact=exact)
         if m.inside:
-            chosen, shares = with_dense(chosen, shares, m, gate.times(x) if gate else None)
+            chosen, shares = with_dense(chosen, shares, m, gate.times(x) if gate else None, physical=stored)
         for ids, share in zip(chosen.T, shares.T):
             hidden = act(project("gate", x, ids)) * project("up", x, ids)
             result += (share[:, None] * (m.square.weight if approximate else 1.)) * project("down", hidden, ids)
@@ -51,7 +51,7 @@ def plain(c, weight, p, x, stored=True):
         chosen, shares = choice(scores[None], m, bias, stored, exact=exact)
         if m.inside:
             score = None if gate is None else gate.times(row) if hasattr(gate, "times") else gate @ row
-            chosen, shares = with_dense(chosen, shares, m, score)
+            chosen, shares = with_dense(chosen, shares, m, score, physical=stored)
         for expert, share in zip(chosen[0], shares[0]):
             up = project("up", row, expert)
             hidden = act(project("gate", row, expert)) * up if m.gate or approximate else act(up)
@@ -65,13 +65,13 @@ def stand_ins(c, weights):
     if m is None:
         return
     n, h, f = m.experts, c.hidden, m.width
-    count = n + m.inside
+    count = m.padded + m.inside
     for layer in c.expert_layers:
         p = f"{layer}."
         prefix = p + "expert_"
         name = prefix + "router"
-        router = router_stand_in(name, (n, h), m.chosen)
-        shapes, made = {name: (n, h)}, {name: router}
+        router = router_stand_in(name, (m.padded, h), m.chosen)
+        shapes, made = {name: (m.padded, h)}, {name: router}
         if m.bias:
             shapes[prefix + "bias"] = (1, 1, n)
             made[prefix + "bias"] = correction(name, n)[None, None]
@@ -372,7 +372,7 @@ def prove_choices(model, c, weights, stand_in, limit):
 
         def substitute(t):
             key = t.name.removeprefix(WEIGHT)
-            if key == router and t.shape[0] == n + 4:
+            if key == router and t.shape[0] == m.padded + 4:
                 return Joined(probes[key], weight(p + "shared_gate"))
             return probes[key] if key in probes else stand_in(t)
 
@@ -383,13 +383,14 @@ def prove_choices(model, c, weights, stand_in, limit):
         for scores, offsets, _ in chain(probes_by_rank, [tie]):
             count = len(scores)
             x = np.eye(count, h)
-            probes = {router: Columns(scores, h)}
+            projected = np.pad(scores, ((0, 0), (0, m.padded - n))) if n != m.padded else scores
+            probes = {router: Columns(projected, h)}
             if m.bias:
                 probes[bias] = offsets[None, None]
             ids_wanted, wanted = choice(scores, m, probes.get(bias), stored=True, exact=bool(c.blocks))
             if m.inside:
                 gate = weight(p + "shared_gate").times(x) if layer in c.gated_shared else None
-                ids_wanted, wanted = with_dense(ids_wanted, wanted, m, gate)
+                ids_wanted, wanted = with_dense(ids_wanted, wanted, m, gate, physical=True)
             expected = plain(c, weight, p, x)
             earlier = None
             for name, layers in parts.items():

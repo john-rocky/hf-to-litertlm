@@ -65,7 +65,7 @@ class Early(unittest.TestCase):
         reference, _ = self.ask("reference")
         real = self.reply
         self.reply = lambda index: real(index) | ({"text": "", "error": "no reply"} if index >= 100 else {})
-        with mock.patch.dict(os.environ, FAST_ASK_DAY="2027-01-01"):
+        with mock.patch.dict(os.environ, FAST_ASK_DAY="2027-01-01", FAST_ASK_AUTOMATIC="1"):
             path, rows = self.ask("new", against=reference)
             self.assertEqual(len(rows), asking.BREAKS + 1)
             self.assertIn("The runtime failed on 4 of 4 replies", json.loads(path.read_text().splitlines()[-1])["why"])
@@ -177,6 +177,51 @@ class Rule(unittest.TestCase):
             watch = stop_early.Against("x", sets, 6)
         for row in old:
             self.assertIsNone(watch.sees(row | {"right": not row["right"]}))
+
+    def test_loss_before_the_first_problem_is_checked_again(self):
+        names = questions.DEFAULTS
+        rows = [questions.question(name, i, name, answer) for name in names
+                for i, answer in enumerate(questions.answers(name, 10), 1)]
+        plan = [asking.for_replies(row) | test_asking.ask_prompt.record(row["question"], 20) for row in rows]
+        header = dict(sets=list(names), first=10, backend="cpu", runtime="same", sha256=None, template=None,
+                      floats=32, day="today", tokens=1024, dated=False, **questions.digests(rows))
+        old = [row | dict(right=True, text=row["answer"], tokens=1, cut=False) for row in plan]
+        watch = stop_early.Against(None, names, 10, (header, old))
+        watch.check(header, plan)
+        for row in old[:30]:
+            self.assertIsNone(watch.sees(row | {"right": row["set"] != "sums"}))
+        self.assertIn("sums lost 10", watch.sees(old[30]))
+
+    def test_problems_use_the_same_best_possible_rest(self):
+        sets = ["problems"]
+        old = [dict(id=f"problems-{i}", set="problems", right=i < 15) for i in range(20)]
+        header = dict(sets=sets, first=20)
+        watch = stop_early.Against(None, sets, 20, (header, old))
+        for row in old[:14]:
+            self.assertIsNone(watch.sees(row | {"right": False}))
+        self.assertIn("problems lost 15", watch.sees(old[14] | {"right": False}))
+        self.assertLess(by_signs([-1] * 15 + [1] * 5), right.CHANCE)
+        self.assertGreaterEqual(by_signs([-1] * 14 + [1] * 5), right.CHANCE)
+
+    def test_problems_lost_by_points(self):
+        sets = ["problems"]
+        rows = [dict(id=i, set="problems", right=i >= 6) for i in range(300)]
+        watch = stop_early.Against(None, sets, None, (dict(sets=sets, first=None), rows))
+        for row in rows[:21]:
+            self.assertIsNone(watch.sees(row | {"right": not row["right"]}))
+        self.assertGreater(by_signs([-1]*16 + [1]*6), right.CHANCE)
+        self.assertIn("BELOW", watch.sees(rows[21] | {"right": False}))
+
+    def test_only_matching_copies_can_lose_by_points(self):
+        rows = [dict(id=i, set="copies", right=True, text="1", cut=False, answer="1", tokens=1,
+                     prompt_tokens=1, prompt_sha256=str(i)) for i in range(57)]
+        header = dict(sets=["copies"], first=None, backend="cpu", runtime="same", sha256=None, template=None,
+                      floats=32, day="today", tokens=64, set_sha256={"copies": "a"})
+        for digest in ("a", "b"):
+            watch = stop_early.Against(None, ["copies"], None, (header, rows))
+            watch.check(header | {"set_sha256": {"copies": digest}}, rows)
+            stop = next((i for i, row in enumerate(rows, 1) if watch.sees(row | {"right": False})), None)
+            self.assertEqual(stop, 3 if digest == "a" else None)
 
     def test_three_digits_first(self):
         plan = questions.questions(["sums", "only"])

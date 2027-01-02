@@ -5,6 +5,9 @@
     Fold(new, old)     a composite whose body holds old operators, in their order; behind them it may lay a result in another way
     Shape(new)         a RESHAPE that gives such a result of a composite the shape back that it had in the old graph
     Lay(new, of)       a RESHAPE that gives a tensor of the old graph another shape for a composite, whose body gives it the old one back
+    Enter(new, of)     a CAST that gives a tensor of the old graph in 16-bit floats, for products only
+    Half(new, old)     an old matrix product between such a CAST and one back
+    Leave(new, of)     the CAST back to the 32-bit floats of the old graph
     Turned(new, old)   an old composite with a state that lies the other way: its body is the old operator between two TRANSPOSEs
 
 A product with a RELU behind it may stand in a body as a RELU of its own, where another product is the same but for that and its result is there.
@@ -30,7 +33,7 @@ from .fields import blank, chosen, content, nameless, numbers, without
 MEANINGS = {gated_delta.NAME: gated_delta.check, rms_norm.NAME: rms_norm.check, short_conv.NAME: short_conv.check}
 AGAIN = {"ADD", "SUB", "MUL", "SUM", "RESHAPE", "CAST"}  # what a body may compute once more, for operators that work for several layers
 SIZES = "shape", "shapeSignature"
-FLOAT, HALF_BYTES = tfl.TensorType.FLOAT32, tfl.TensorType.INT4
+FLOAT, FLOAT16, HALF_BYTES = tfl.TensorType.FLOAT32, tfl.TensorType.FLOAT16, tfl.TensorType.INT4
 TURN, WEIGHT = [0, 2, 1], [1, 2, 0]  # the axes of a state that lies the other way, and those of the weights that go with it
 
 
@@ -59,6 +62,23 @@ class Turned(NamedTuple):
     new: int  # the number of a composite in the new graph
     old: tuple  # the number of the same one in the old graph, alone. A state goes in and comes out, [1, a, b] there and [1, b, a] here
     weight: object = None  # its weights, for the edit that turns them; the proof reads its own
+
+
+class Enter(NamedTuple):
+    new: int  # the number of a CAST in the new graph
+    of: int  # the tensor of the old graph that it turns into 16-bit floats
+    old = ()  # it stands for no operator
+
+
+class Half(NamedTuple):
+    new: int  # the number of the product in the new graph
+    old: tuple  # the number of the same one in the old graph, alone
+
+
+class Leave(NamedTuple):
+    new: int  # the number of a CAST in the new graph
+    of: int  # the tensor of the old graph that it makes, which was the result of the product
+    old = ()  # it stands for no operator
 
 
 class Row(NamedTuple):
@@ -93,10 +113,12 @@ class Parts:
         self.shaped = {}  # {a result of a composite: the old tensor with the same numbers in another shape}
         self.laid = {}  # {an input of a composite, or of a Row: the same}
         self.results = set()  # all tensors of both kinds
+        self.entered, self.halved = {}, {}  # {a tensor of 16-bit floats in the new graph: the old one of 32-bit floats}, in front of products and behind them
 
     def prove(self, proofs):
         for p in proofs:
-            {Join: self.join, Row: self.row, Shape: self.old_shape, Lay: self.lay, Turned: self.turned}.get(type(p), self.fold)(p)
+            {Join: self.join, Row: self.row, Shape: self.old_shape, Lay: self.lay, Turned: self.turned,
+             Enter: self.enter, Half: self.half, Leave: self.leave}.get(type(p), self.fold)(p)
         ends = Counter(t for op in self.before for get in ("Inputs", "Outputs") for t in numbers(op, get) if t in self.states)
         own = [t for p in proofs if isinstance(p, Turned) for get in ("Inputs", "Outputs") for t in numbers(self.before[p.old[0]], get) if t in self.states]
         if sorted(own) != sorted(self.states) or ends != Counter(own):
@@ -104,6 +126,8 @@ class Parts:
         for t, parts in self.joined.items():
             if parts:
                 self.differ(f"nothing cuts {tensor_name(self.new_tensors, t)} into its old parts")
+        if self.halved:
+            self.differ("nothing turns the result of a product back into 32-bit floats")
         return self.values
 
     def differ(self, what):
@@ -288,6 +312,48 @@ class Parts:
             self.differ(f"{what} is not complete")
         self.joined[out] = parts
         self.results.add(out)
+
+    # A product computes in 16 bits
+
+    def enter(self, p):
+        source, target = self._cast(p, FLOAT, FLOAT16)
+        if not self.pair(p.of, source) or not self._halves(p.of, target):
+            self.differ(f"the CAST {p.new} does not give {tensor_name(self.old_tensors, p.of)} in 16 bits")
+        self.entered[target] = p.of
+
+    def half(self, p):
+        old, new, what = self.before[p.old[0]], self.after[p.new], f"the product {p.new}"
+        ins, outs = ((numbers(old, get), numbers(new, get)) for get in ("Inputs", "Outputs"))
+        if self.c.old.codes[old.OpcodeIndex()] != "FULLY_CONNECTED" or self.c.operator(self.c.old, old) != self.c.operator(self.c.new, new):
+            self.differ(f"{what} is another operator")
+        if len(ins[0]) != len(ins[1]) or self.entered.get(ins[1][0]) != ins[0][0] or not all(self.pair(a, b) for a, b in zip(ins[0][1:], ins[1][1:])):
+            self.differ(f"{what} reads something else")
+        if [len(ts) for ts in outs] != [1, 1] or not self._halves(outs[0][0], outs[1][0]):
+            self.differ(f"{what} has another result")
+        self.halved[outs[1][0]] = outs[0][0]
+
+    def leave(self, p):
+        source, target = self._cast(p, FLOAT16, FLOAT)
+        if self.halved.pop(source, None) != p.of or not self.pair(p.of, target):
+            self.differ(f"the CAST {p.new} does not give {tensor_name(self.old_tensors, p.of)} back")
+        self.values[target] = p.of
+
+    def _cast(self, p, before, after):
+        op = self.after[p.new]
+        ins, outs, options = numbers(op, "Inputs"), numbers(op, "Outputs"), chosen(op, "builtinOptions", "BuiltinOptions")
+        if self.c.new.codes[op.OpcodeIndex()] != "CAST" or len(ins) != 1 or len(outs) != 1 or options is None:
+            self.differ(f"operator {p.new} is no CAST")
+        kinds = self.new_tensors[ins[0]].Type(), self.new_tensors[outs[0]].Type()
+        if kinds != (before, after) or (options.InDataType(), options.OutDataType()) != kinds:
+            self.differ(f"the CAST {p.new} is between other types")
+        if (code := op.OpcodeIndex()) >= self.c.old.model.OperatorCodesLength() and self.c.new.model.OperatorCodes(code).Version() != 1:
+            self.differ(f"the CAST {p.new} has a version that no runtime may know")
+        return ins[0], outs[0]
+
+    def _halves(self, old, new):
+        """Whether a computed tensor of the new graph is an old one but for its type."""
+        a, b = self.old_tensors[old], self.new_tensors[new]
+        return (a.Type(), b.Type()) == (FLOAT, FLOAT16) and nameless(a, "type") == nameless(b, "type") and new not in self.back and not b.Buffer() and not b.ExternalBuffer() and not b.IsVariable()
 
     # A result gets its old shape back
 

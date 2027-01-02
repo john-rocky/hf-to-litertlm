@@ -16,6 +16,7 @@ from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from threading import Event
 
 from . import progress, tiles
+from .arguments import KEEP_FULL
 from .loops import running
 from .errors import Refused, Unusable
 from .pack import GRAPH, ORIGIN, RUN, digest_of
@@ -49,6 +50,16 @@ def graph_words(system):
 
 def chose_lengths(system):
     return "--prompt-lengths" in graph_words(system).split()
+
+
+def copied(system, origin):
+    """The notes of a file that is written again around the same graphs of its language model."""
+    kept = system | (origin or {})
+    if origin and (named := named_model(system)):
+        kept[NAME] = "@".join(filter(None, named))
+    if words := graph_words(system):
+        kept[GRAPH] = words
+    return kept
 
 
 def new_graph(system, origin):
@@ -171,6 +182,8 @@ def of_a_model(a, source):
         if mode := getattr(a, "picture_mode", None):
             words += ["--picture-mode", mode]
         words += ["--picture-default", usual] if (usual := getattr(a, "picture_default", None)) else []
+    if where := getattr(a, "picture_weights", None):
+        words += ["--picture-weights", where]
     if getattr(a, "kv_cache", None):
         words += ["--kv-cache", a.kv_cache]
         if a.rounding == "plain":
@@ -207,9 +220,11 @@ def of_a_model(a, source):
 
 def choices(a):
     """The words that both commands know."""
-    words = [word for name in a.form for word in ("--form", name)]
+    words = [word for name in (*a.form, *([KEEP_FULL] if getattr(a, "keep_full", False) else [])) for word in ("--form", name)]
     if getattr(a, "past", None) == "author":
         words += ["--past", "author"]
     if lengths := getattr(a, "prompt_lengths", None):
         words += ["--prompt-lengths", ",".join(map(str, lengths))]
+    if getattr(a, "context", None) == "open":
+        words += ["--context", "open"]
     return words + [word for name in ("path", "runtime") if getattr(a, name) for word in (f"--{name}", getattr(a, name))]

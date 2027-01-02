@@ -63,8 +63,18 @@ def _agree(scores, correction, ranked, order, actual):
     return changed
 
 
+def softmax_choice(scores, mixture, order=None):
+    scores = scores[:, :mixture.experts]
+    scores = np.where(np.isfinite(scores), scores, -65504.)
+    if order is None:
+        order = np.argsort(-scores, axis=-1, kind="stable")[:, :mixture.chosen]
+    return order, fractions(scores, order, mixture, stored=False, exact=False)
+
+
 def choice(scores, mixture, bias=None, stored=False, *, exact=False):
     """The experts of each token, the best first, and their shares, both [tokens, chosen]."""
+    if mixture.experts != mixture.padded:
+        return softmax_choice(scores, mixture)
     logits = raw = ranked = scores
     if mixture.shares == "sigmoid":
         if mixture.direct and scores.dtype == np.float16:
@@ -119,6 +129,8 @@ def direct_shares(raw, order, mixture):
 
 def fixed_shares(logits, order, mixture, bias, exact):
     """Use the same router arithmetic in both readings. Only the first reading decides the indices."""
+    if mixture.experts != mixture.padded:
+        return softmax_choice(logits, mixture, order)[1]
     if exact:
         picked, shares = choice(logits, mixture, bias, stored=True, exact=True)
     else:
@@ -154,10 +166,11 @@ def fractions(scores, order, mixture, stored, exact):
     return shares
 
 
-def with_dense(order, shares, mixture, gate):
+def with_dense(order, shares, mixture, gate, *, physical=False):
     """All pieces have the same share, independent of how many pieces there are."""
     shape = len(order), mixture.inside
-    ids = np.broadcast_to(mixture.experts + np.arange(mixture.inside), shape)
+    first = mixture.padded if physical else mixture.experts
+    ids = np.broadcast_to(first + np.arange(mixture.inside), shape)
     extra = np.ones(shape, shares.dtype)
     if gate is not None:
         extra /= 1 + np.exp(-np.reshape(gate, (-1, 1)))

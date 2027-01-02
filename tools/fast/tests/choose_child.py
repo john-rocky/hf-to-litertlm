@@ -22,6 +22,48 @@ if kind == "ask" and (root / "resuming").exists():
     assert Path(str(out) + ".part").read_text() == '{"incomplete":true}'
 with (root / "log").open("a") as stream:
     print(key, file=stream)
+if case.startswith("pair"):
+    import atexit
+
+    def event(what):
+        with (root / "events").open("a") as stream:
+            print(what, key, file=stream)
+
+    event("start")
+    atexit.register(event, "end")
+    paired = os.environ.get("FAST_CHOICE_STEP")
+    if paired:
+        assert paired == key and kind in ("ask", "read")
+        other = key.replace("careful", "row") if "careful" in key else key.replace("row", "careful")
+        (root / key).touch()
+        deadline = time.monotonic() + 5
+        while not (root / other).exists():
+            assert time.monotonic() < deadline
+            time.sleep(.01)
+        if kind == "ask":
+            side, reader, writer = os.environ["FAST_ASK_PAIR"].split()
+            os.write(int(writer), b"x")
+            assert os.read(int(reader), 1) == b"x"
+            assert (side == "careful") == ("careful" in key)
+        if kind == "ask" and case in ("pair cut", "pair cut " + key):
+            Path(str(out) + ".part").write_text(json.dumps({"saved": key}))
+            (root / (key + ".saved")).touch()
+            time.sleep(60)
+        if kind == "ask" and case == "pair timeout":
+            time.sleep(60)
+        if case == "pair retry" and key == "ask-row-1":
+            sys.exit(4)
+        if case == "pair fail" and key == "ask-row-1":
+            time.sleep(60)
+    if kind == "ask" and case == "pair resume":
+        part = Path(str(out) + ".part")
+        assert json.loads(part.read_text()) == {"saved": key}
+        part.unlink()
+    if case == "pair fail" and key == "ask-careful-1":
+        sys.exit(4)
+    if case == "pair lost":
+        case = "lost"
+
 if case == "grandchild" and kind == "ask":
     import subprocess
     worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
@@ -82,12 +124,28 @@ elif kind == "benchmark":
     if case == "bad " + key:
         sys.exit(4)
     report = {"prompt": 500, "reply": 100}
+    if case == "pairs":
+        if key == "time-fit-3-fit":
+            report.update(reply=300)  # fit has the highest mean but a lower median
+        elif key.startswith("time-down-"):
+            report.update(reply=150 if key.endswith("-careful") else 140, prompt=600)
+        elif key.endswith("-row"):
+            report.update(reply=101, prompt=510)
     if case == "slow turn" and key.endswith("-row"):
         report.update(prompt=50, reply=101)
     if case in ("faster", "noise") and key.endswith("-row"):
         report["reply"] = 100 if case == "noise" and "-3-" in key else 120
     if case in ("slow reply", "slow prompt") and key.endswith("-row"):
         report[case[5:]] *= 0.9
+elif kind == "ask" and case == "joint":
+    part = Path(str(out) + ".part")
+    if key in ("ask-row-1", "ask-careful-1") and not part.exists():
+        assert os.environ.get("FAST_ASK_PAIR")
+        out.write_text('{"ok": true}\n{"stopped": 40, "of": 80, "why": "problems lost 6 answers"}\n')
+        sys.exit(0)
+    if key == "ask-careful-1":
+        assert json.loads(part.read_text().splitlines()[-1])["stopped"] == 40
+        part.unlink()
 elif kind == "ask" and case == "pinned day":
     assert os.environ["FAST_ASK_DAY"] == "2000-01-01"
     report = {"dated": True, "day": os.environ["FAST_ASK_DAY"]}
@@ -130,6 +188,18 @@ elif kind == "compare":
             report["sets"]["sums"].update(errors={"NEW": int(case.split()[1]), "REFERENCE": 0})
     code = {"CLEAR": 0, "OPEN": 3, "BELOW": 1, "LOST": 1, "VOID": 2}[word]
     report["word"] = word
+if case == "switch":
+    if kind == "ask":
+        card = "B" if "ask-down-1" in (root / "log").read_text() else "A"
+        report.update(gpu={"name": card, "software": False}, dated=True, day=os.environ["FAST_ASK_DAY"])
+    if key == "questions-down-1":
+        report["sets"]["sums"]["reference_right"] = 999
+if kind == "ask" and case in ("folder", "none", "faster", "a little smaller"):
+    report["gpu"] = {"name": "Server GPU", "software": False}
+if case == "software " + kind:
+    report["gpu"] = {"name": "llvmpipe", "software": True}
+if kind == "compare" and key.startswith("text-") and case == "folder":
+    report["coverage"] = {"pieces": 42}
 report["exit"] = code
 out.write_text(json.dumps(report))
 sys.exit(code)

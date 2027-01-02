@@ -66,7 +66,13 @@ def time_step(g, c, name, time):
 
 def recurrence(g, inputs, previous):
     """gated_delta_update on q, k, v, the step, the fade and the matrices. Returns the answers and the new matrices."""
-    y = g.op(OP.CUSTOM, [*inputs, previous], g.shapes[inputs[2]])
+    q, k, v, take, fade = inputs
+    h = g.shapes[take][1]
+    if g.shapes[v][1] != h:
+        # The five parts of one head share its step and decay (modeling_nemotron_h.py:395-402).
+        rows = g.integers(np.repeat(np.arange(h), 5))
+        take, fade = (g.gather(x, rows, 1) for x in (take, fade))
+    y = g.op(OP.CUSTOM, [q, k, v, take, fade, previous], g.shapes[v])
     op = g.sub.operators[-1]
     g.model.schema.operatorCodes[op.opcodeIndex].customCode = b"gated_delta_update"
     op.customOptions = np.frombuffer(bytes(flexbuffers.Dumps(gated_delta.PLAIN)), "u1")
@@ -135,21 +141,27 @@ def layer(call, index, x, last):
         k, q = (g.slice(rows, [0, offset, 0, 0], [1, c.groups, 1, s]) for offset in (h * d // s, h * d // s + c.groups))
     else:
         q, k = (heads(a, [c.groups, s]) for a in (q, k))
-    if short and not same:
+    matrices, _, columns = c.mamba_state
+    if short and not same and matrices == h:
         # The update already needs scaled values. Undo that power of two only for the skip.
         v = heads(g.multiply(u, up), [h, d])
         values = g.multiply(v, down)
     else:
-        values = heads(u, [h, d])
+        values = heads(u, [matrices, columns])
         v = g.multiply(values, up)
-    previous = call.port(state, [1, h, s, d])
+    previous = call.port(state, [1, *c.mamba_state])
     y, new = recurrence(g, [q, k, v, take, fade], previous)
     call.result(state, new)
     if last:
         return
-    y = g.add(y, g.multiply(values, g.weight(name + "skip", [1, h, 1, 1])))
+    if matrices == h:
+        y = g.add(y, g.multiply(values, g.weight(name + "skip", [1, h, 1, 1])))
     if t > 1:
         y = g.transpose(y, [0, 2, 1, 3])
+    if matrices != h:
+        shape = [1, t, h, d]
+        skip = g.multiply(g.reshape(u, shape), g.weight(name + "skip", [1, 1, h, 1]))
+        y = g.add(g.reshape(y, shape), skip)
     return gated(call, name, g.reshape(y, g.shapes[z]), z)
 
 
@@ -186,6 +198,11 @@ def plain(c, weight, x, name, initial, epsilon, ends=None, in_32_bits=False):
     if initial is None:
         return _scan(c, w, z, channels, time, None, None, epsilon, ends, in_32_bits)
     previous, matrix = initial
+    if c.mamba_width == 80:
+        # Keep the plain recurrence on whole heads. Only the cache uses five matrices.
+        heads = (*matrix.shape[:-3], c.mamba_heads)
+        parts = matrix.reshape(*heads, 5, c.state_size, 16)
+        matrix = parts.swapaxes(-3, -2).reshape(*heads, c.state_size, 80)
     rows = xp.concatenate((previous, channels), axis=-2)
     start = previous.shape[-2] - 3
     if xp is np and x.ndim == 3:
@@ -200,6 +217,10 @@ def plain(c, weight, x, name, initial, epsilon, ends=None, in_32_bits=False):
                 saved[end][i] = value
     else:
         saved, output = _scan(c, w, z, rows, time, start, matrix, epsilon, ends, in_32_bits)
+    if c.mamba_width == 80:
+        for end, state in saved.items():
+            parts = state.reshape(*heads, c.state_size, 5, 16)
+            saved[end] = parts.swapaxes(-3, -2).reshape(*state.shape[:-3], *c.mamba_state)
     t = x.shape[-2]
     return ((rows, saved[t-1], saved[t]) if ends is None else (rows, saved)), output
 

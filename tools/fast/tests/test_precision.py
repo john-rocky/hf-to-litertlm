@@ -17,6 +17,7 @@ from test_inplace import OddDecoder, no_angles, weights_inside
 from test_original import write_original
 
 from fast import check, lift, precision
+from fast.arguments import KEEP_FULL
 from fast.check_file import File, TYPE
 from fast.check_inplace import compare_graphs
 from fast.check_lift import Restored
@@ -309,7 +310,7 @@ class Precision(unittest.TestCase):
         tiny_file.write_tiny_file(self.source, cache=2048, prompts=(256, 16))
         plain, fp32 = self.old, self.old.with_name("fast.litertlm")
         changed(self.source, plain, lambda *_: False, "fp32")
-        code, words = fast("file", plain, fp32, "--threads", 2, "--no-gpu")
+        code, words = fast("file", plain, fp32, "--form", KEEP_FULL, "--threads", 2, "--no-gpu")
         self.assertEqual(code, 0, words)
         for old, edited in ((plain, False), (fp32, True)):  # the second pair differs in this one edit, and has checks of its own
             with self.subTest(edited=edited):

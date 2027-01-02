@@ -11,6 +11,9 @@ RUN, THREADS = 4096, 8  # tokens in one set of products, and experts read from t
 
 def route(scores, mixture, bias):
     """Stable ties and the same normalization as grouped_experts.choice."""
+    if mixture.experts != mixture.padded:
+        scores = scores[:, :mixture.experts]
+        scores = torch.where(torch.isfinite(scores), scores, -65504.)
     ranked = scores
     if mixture.shares == "sigmoid":
         scores = torch.sigmoid(scores)
@@ -130,9 +133,9 @@ def numbers_of(bank, dtype, device):
     return x
 
 
-def tables_of(codes, scales, device):
+def tables_of(codes, scales, device, real):
     """The two constants of a file, [rows, experts, 1, width] and [rows, experts, 1, blocks], with the experts in front."""
     rows, experts = codes.tensor.shape[:2]
     raw = torch.from_numpy(np.frombuffer(codes.codes(0, codes.shape[0]), "u1").copy())
     scale = torch.from_numpy(np.asarray(scales.tensor.values(), "f4").copy())
-    return Packed(*(x.view(rows, experts, -1).to(device).transpose(0, 1).contiguous() for x in (raw, scale)), codes.bits)
+    return Packed(*(x.view(rows, experts, -1)[:, :real].to(device).transpose(0, 1).contiguous() for x in (raw, scale)), codes.bits)

@@ -10,6 +10,7 @@ from . import ocr, check_corrected, check_laguna, check_latent, check_rotation, 
 from .check_expert_weights import Sources
 from .errors import Refused, Unusable
 from .expert_weights import Bank
+from .given import context_for, largest_room, opened
 from .hf_rotation import read_rotation
 from .read_hf import Original, Vector, Weight
 from .record import Config, ExpertConfig, ExpertMixedConfig, Mixture
@@ -91,6 +92,14 @@ def validate(s):
         keys.update(("mlp_only_layers", "decoder_sparse_step"))
         if kind == "qwen2_moe":
             keys.update(("qkv_bias", "shared_expert_intermediate_size"))
+        if kind == "qwen3_moe":
+            if s.get("use_qk_norm") is True:
+                keys.add("use_qk_norm")
+            shared = s.get("shared_expert_intermediate_size")
+            if shared is not None:
+                if type(shared) is not int or shared != 0:
+                    raise Refused("The original Qwen3 MoE needs an integer zero for shared_expert_intermediate_size.")
+                keys.add("shared_expert_intermediate_size")
     for key in s.keys() - keys:
         value = s[key]
         if value is None or key in ALIASES and value == s.get(ALIASES[key]):
@@ -99,7 +108,7 @@ def validate(s):
             continue
         if key in OFF and value is False:
             continue
-        if key not in OFF | {"scoring_func", "router_score_func", "mlp_hidden_act", "topk_method", "clip_qkv"}:
+        if key not in OFF | {"scoring_func", "router_score_func", "router_score_function", "capacity_policy", "mlp_hidden_act", "topk_method", "clip_qkv"}:
             if value is False or isinstance(value, str):
                 continue
         raise Refused(f"The original uses an unsupported setting for {key}.")
@@ -233,7 +242,7 @@ def dimensions(settings, context, text=None):
         raise Refused("Check model_type for a supported original expert decoder.")
     if text["model_type"] == ocr.TEXT:
         ocr.configuration(text, None)
-        if context > text["max_position_embeddings"]:
+        if opened(context) > text["max_position_embeddings"]:
             raise Refused("The context exceeds max_position_embeddings.")
         layers = tuple(range(text["first_k_dense_replace"], text["num_hidden_layers"]))
         width = text["moe_intermediate_size"]
@@ -262,7 +271,7 @@ def dimensions(settings, context, text=None):
     eps = s["norm_eps"] if s["model_type"] == "lfm2_moe" else s["rms_norm_eps"]
     if type(eps) not in (int, float) or not math.isfinite(eps) or eps <= 0:
         raise Refused("The original needs a positive finite rms_norm_eps.")
-    if context > s["max_position_embeddings"]:
+    if opened(context) > s["max_position_embeddings"]:
         raise Refused("The requested context exceeds max_position_embeddings in the original.")
     if olmoe and d * heads != h:
         raise Refused("The original needs head_dim times num_attention_heads to equal hidden_size.")
@@ -292,7 +301,7 @@ def dimensions(settings, context, text=None):
         window = s.get("sliding_window")
     if window is not None and (type(window) is not int or window <= 0) or qwen2 and s.get("use_sliding_window") and not window:
         raise Refused(f"Check sliding_window = {window} in the original.")
-    local = tuple(range(layers)) if window and window < context else ()
+    local = tuple(range(layers)) if window and window < largest_room(context) else ()
     shared = {}
     if qwen2:
         if s.get("layer_types") is None:
@@ -312,7 +321,7 @@ def dimensions(settings, context, text=None):
         if len(s["layer_types"]) != layers or set(s["layer_types"]) - wanted:
             raise Refused(f"Check layer_types = {s['layer_types']} in the original.")
     rotation = rotation_for(s, d)
-    if rotation.longest and context > rotation.longest:
+    if rotation.longest and opened(context) > rotation.longest:
         raise Refused("The requested context exceeds original_max_position_embeddings in the original.")
     if mix:
         shared.update(expert_layers=sparse, mixture=mix)
@@ -537,7 +546,7 @@ def original(folder, context, count=None):
     settings = read_hf.read_json(folder, "config.json")
     text = decoder(settings)
     if text["model_type"] not in KINDS:
-        return read_hf.read_model(folder, context, count)
+        return read_hf.read_model(folder, context_for(context), count)
     c, tensors, banks = read(folder, settings, context, text)
     weights, vectors = {}, {}
     for i, role, _, name, (path, start, dtype, shape) in tensors:

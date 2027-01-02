@@ -4,7 +4,7 @@
     uv run fast.py draft OLD.litertlm auto [NEW.litertlm]   list matching drafts or add the first compatible one
 
 OLD      A decoder with token replies or a separate token lookup, a packaged Hugging Face or
-         SentencePiece tokenizer and a Jinja chat template. Drafts with short convolutions as in LFM2.5 need a GPU.
+         SentencePiece tokenizer and a chat template. Drafts with short convolutions as in LFM2.5 need a GPU.
          Build pictures first with model --pictures. For experts use a text-only file with a fixed context.
          Verification can require unpacking or converting state weights.
 DRAFTER  copy uses earlier text for edits and quotations. Free writing can be slower. Copy needs a file without an 8-bit cache.
@@ -25,7 +25,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import check_drafts, container, cpu_budget, draft_lengths, draft_parent, draft_range, draft_samples, draft_settings, eagle_settings, empty_places
+from . import chat_template, check_drafts, container, cpu_budget, draft_lengths, draft_parent, draft_range, draft_samples, draft_settings, eagle_settings, empty_places
 from . import interrupted, lift, look_ahead_weights, metadata, origin, precision, progress, prove_hand_out, small_table, spread, whole_groups
 from .draft_command import DRAFTS, RUNTIME, add_draft_command, add_forms, decoder_options, draft_form, language_name
 from .draft_command import next_lines, opened_on_gpu, ours, table_lines, verification
@@ -186,6 +186,20 @@ def write_and_test(a, both, report):
     return passed
 
 
+def fixed_context(c, asked, lengths, experts, out=None):
+    """The verifier stores a row of slot numbers. Freeze the runtime default before making that row."""
+    fixed = by_itself(c.cache, asked)
+    if fixed == c.cache:
+        return c
+    most = opened(c.cache)
+    if experts or c.tables or max(lengths) > fixed:
+        raise Refused(f"This tool has no form for the file with a draft model: its context is variable (up to {most:,} tokens), and the drafts need a fixed one. "
+                      "A file that the command `model` writes from the original without `--context open` has that.")
+    more = f" OLD can take up to {most:,} where an app asks for them." if fixed < most else ""
+    print(f"cache     The draft graph fixes the context at {fixed:,} tokens.{more}", file=out, flush=True)
+    return replace(c, cache=fixed)
+
+
 class Both:
     """The language model of the old file and a draft model, and the graphs of the two together."""
     scales = None  # a sentence, when the old file holds raised scales
@@ -234,9 +248,9 @@ class Both:
         old = self.plan.old
         parts = {s.kind: s for s in old.container.sections}
         if parts.keys().isdisjoint(TOKENIZERS) or "LlmMetadataProto" not in parts:
-            raise Refused("Calibration needs a packaged tokenizer and a Jinja chat template.")
-        if not metadata.LlmMetadata.FromString(bytes(old.container.data(parts["LlmMetadataProto"]))).jinja_prompt_template:
-            raise Refused("Calibration needs a Jinja chat template in OLD.")
+            raise Refused("Calibration needs a packaged tokenizer and a chat template.")
+        if not chat_template.stored(metadata.LlmMetadata.FromString(bytes(old.container.data(parts["LlmMetadataProto"])))):
+            raise Refused("Calibration needs a chat template in OLD.")
         return parts
 
     def _check_parent(self, settings, source, parts, look):
@@ -353,12 +367,7 @@ class Both:
             raise Refused("Copy cannot use a file that keeps keys and values in 8 bits.")
         regroup = not old.experts and repacked(old)
         self.original_cache = c.cache
-        fixed = by_itself(c.cache, asked)
-        if not old.experts and fixed != c.cache and not c.tables and max(plan.lengths) <= fixed:
-            # The verifier stores a row of slot numbers. Freeze the runtime default before making that row.
-            more = f" OLD can take up to {opened(c.cache):,} where an app asks for them." if fixed < opened(c.cache) else ""
-            old.config = c = replace(c, cache=fixed)
-            print(f"cache     The draft graph fixes the context at {c.cache:,} tokens.{more}", file=out, flush=True)
+        old.config = c = fixed_context(c, asked, plan.lengths, old.experts, out)
         if text := c.linear_heads and empty_places.unnamed(box, old.model.signature("decode")):
             print(f"look at   {text}", file=out, flush=True)
         for ok, what in (
@@ -371,7 +380,6 @@ class Both:
             (c.decode_input == "tokens", "the reply graph must take tokens"),
             (all(getattr(m, "inside", False) or m.bits <= 8 or m.shape[0] == 1 or c.linear_heads and name.endswith((".a", ".b"))
                  or c.tables and name in ("cos", "sin") and m.bits == 32 for name, m in old.matrices.items()), "some of its matrices are kept in 16 or 32 bits"),
-            (opened(c.cache) == c.cache, f"its context is variable (its cache of {c.cache:,} slots stands for any length), and the drafts need a fixed one. A file that the command `model` writes from the original has that"),
         ):
             if not ok:
                 raise Refused(f"This tool has no form for the file with a draft model: {what}.")
@@ -603,10 +611,10 @@ class Both:
         if self.scales:
             yield "scales    " + self.scales
         if precision.fact(old.section):
-            from .inplace import slots_of
+            from .inplace import stored_slots
 
             skim = Skim(old.model)
-            form = precision.for_slots(slots_of(skim) or 0) or precision.FORM
+            form = precision.for_slots(stored_slots(skim) or 0) or precision.FORM
             if not precision.why_not(old.section, skim, form):
                 yield (f"look at   OLD asks the GPU for 32-bit numbers, which is slower on many GPUs, and the new file keeps that. Where OLD answers as well in 16 bits, "
                        f"change it first: `uv run fast.py file OLD BASE.litertlm --form {form} --gpu`. Then give BASE.litertlm to this command.")

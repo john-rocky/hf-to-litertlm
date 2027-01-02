@@ -6,6 +6,7 @@ import numpy as np
 
 from .drafted import CHECKS
 from .errors import Refused
+from .given import opened
 
 
 def details(d):
@@ -59,7 +60,7 @@ def description(model, file, n, words):
     if not any(t.name == b"d0.hidden_norm" for t in graph.tensors):
         raise Refused("The EAGLE 3 file lacks the draft hidden norm.")
     return dict(taken=True, changed=False, drafts=dict(kind=d.kind, for_each_pass=n, check=words.split()[-1],
-                reads_layers=list(d.taps), tokens_known=d.short, **details(d)), context=file.decoder.slots(), gpu_only=file.only_on_a_gpu)
+                reads_layers=list(d.taps), tokens_known=d.short, **details(d)), context=opened(file.decoder.slots()), gpu_only=file.only_on_a_gpu)
 
 
 def packed(new, d):

@@ -21,6 +21,7 @@ from test_original import write_original
 import hybrid_fixture
 
 from fast.check_agreement import next_scores
+from fast.hf_config import TYPES
 from fast.hf_types import DECODERS, HYBRIDS
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -96,7 +97,7 @@ class Fixtures(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("VK_DRIVER_FILES"), "name a Vulkan driver with VK_DRIVER_FILES")
 class Path_on_a_GPU(unittest.TestCase):
     def test_every_kind(self):
-        kinds = os.environ.get("FAST_KINDS", "").split() or list(DECODERS)
+        kinds = os.environ.get("FAST_KINDS", "").split() or [x for x in DECODERS if x in TYPES or x in HYBRIDS or x == "nemotron_h"]  # a text part that only a picture model has is tried with that model
         with tempfile.TemporaryDirectory() as root, ThreadPoolExecutor(max(1, (os.cpu_count() or 2) // 3)) as pool:
             jobs = {kind: pool.submit(written, kind, Path(root) / kind) for kind in kinds}
             for kind, job in jobs.items():

@@ -1,6 +1,7 @@
 """Read the four corrected routers and their attention settings from the checkpoint."""
 from . import check_fp8, check_rotation
 from .errors import Refused
+from .given import largest_room
 from .record import ExpertConfig, Mixture
 
 
@@ -106,7 +107,7 @@ def windows(c, layers, context):
         active = tuple(i for i, name in enumerate(types) if name == "sliding_attention")
         if active and not window:
             raise Refused("Give sliding_window for the original layer_types.")
-    return (window, active) if active and window < context else (0, ())
+    return (window, active) if active and window < largest_room(context) else (0, ())
 
 
 def routing(c, layers):

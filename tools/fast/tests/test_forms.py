@@ -130,9 +130,10 @@ class Forms(unittest.TestCase):
         fused = entry(FUSED, "default", [line([FUSED], "webgpu", 100, 120)])
         written = entry("rotation.written", "switch", cache_places=[1, 2048])
         ledger = self.load([fused, written])
-        form, _ = forms.choose(replace(EIGHT, cache=2048), "", 4, switches=["rotation.written"], ledger=ledger)
-        self.assertEqual(form["decode"]["rotation"], "written")
-        with self.assertRaisesRegex(forms.LedgerError, "rotation.written is only for up to 2,048 places in the cache, and this model has 4,099"):
+        for cache in (2048, 2053):
+            form, _ = forms.choose(replace(EIGHT, cache=cache), "", 4, switches=["rotation.written"], ledger=ledger)
+            self.assertEqual(form["decode"]["rotation"], "written")
+        with self.assertRaisesRegex(forms.LedgerError, "rotation.written is only for up to 2,048 places in the cache, and this model has 4,096"):
             forms.choose(EIGHT, "", 4, switches=["rotation.written"], ledger=ledger)
         for wrong in ([2048], [0, 2048], [2048, 1], [1, None], "2048"):
             with self.subTest(wrong):

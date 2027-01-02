@@ -7,7 +7,11 @@ from tempfile import TemporaryDirectory
 from .errors import Unusable
 
 
-def exclusive_move(old, new, remember=None):
+class CannotReserve(Unusable):
+    """Neither kind of reservation worked."""
+
+
+def exclusive_move(old, new, marker=None):
     """Use the system's move that fails if the destination exists."""
     import ctypes
     import sys
@@ -23,33 +27,49 @@ def exclusive_move(old, new, remember=None):
     elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
         result = libc.renamex_np(source, target, 4)  # RENAME_EXCL
     elif sys.platform in ("linux", "darwin"):
-        return claimed_move(old, new, remember)
+        return claimed_move(old, new, marker)
     else:
         raise Unusable("This system cannot give the finished file a new name safely. Use a disk with hard links.")
     if result:
         error = ctypes.get_errno()
         if error in (errno.ENOSYS, errno.ENOTSUP, errno.EINVAL):
-            return claimed_move(old, new, remember)
+            return claimed_move(old, new, marker)
         raise OSError(error, os.strerror(error), new)
 
 
-def claimed_move(old, new, remember=None):
-    """For a disk with neither hard links nor such a move, exFAT for example. An empty file that only
-    this call can have made takes the name first. The finished file then replaces that one."""
+def claimed_move(old, new, marker=None):
+    """Reserve the name exclusively, then replace only our own reservation."""
+    if marker:
+        # A chooser can record the link text before the name becomes visible.
+        try:
+            os.symlink(marker, new)
+        except (OSError, NotImplementedError, AttributeError):
+            pass
+        else:
+            mine = os.lstat(new)
+            if os.readlink(new) != marker or not is_still(mine, new):
+                raise Unusable(f"{new} changed before the move. Choose another name.")
+            os.replace(old, new)
+            return
     mine = None
-    claim = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    try:
+        claim = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    except FileExistsError:
+        raise
+    except OSError as why:
+        if marker:
+            raise CannotReserve(f"Cannot reserve {new} safely ({why}).") from None
+        raise
     try:
         try:
             mine = os.fstat(claim)
-            if remember:
-                remember(mine)
         finally:
             os.close(claim)
-        if not is_still(mine, new):
+        if mine.st_size or not is_still(mine, new):
             raise Unusable(f"{new} changed before the move. Choose another name.")
         os.replace(old, new)
     except BaseException:
-        if mine and os.path.lexists(old) and is_still(mine, new):
+        if mine and not mine.st_size and os.path.lexists(old) and is_still(mine, new):
             os.remove(new)
         raise
 
@@ -69,7 +89,7 @@ def cleanup_warning(new):
     print(f"Warning   {new} is complete. Only temporary file cleanup failed.", file=sys.stderr)
 
 
-def give_name(old, new, remember=None):
+def give_name(old, new, marker=None):
     """Publish a complete file without replacing any existing name."""
     source = os.lstat(old)
     try:
@@ -78,7 +98,7 @@ def give_name(old, new, remember=None):
         except FileExistsError:
             raise
         except (OSError, NotImplementedError, AttributeError):
-            exclusive_move(old, new, remember) if remember else exclusive_move(old, new)
+            exclusive_move(old, new, marker) if marker else exclusive_move(old, new)
             return
     except FileExistsError:
         raise Unusable(f"{new} is there already. Choose another name.") from None
@@ -108,10 +128,10 @@ def staging_directory(target, prefix=None):
     folder = TemporaryDirectory(dir=os.path.dirname(target) or ".", prefix=prefix)
     published = False
 
-    def install(source, remember=None):
+    def install(source, marker=None):
         nonlocal published
-        if remember:
-            give_name(source, target, remember)
+        if marker:
+            give_name(source, target, marker)
         else:
             give_name(source, target)
         published = True

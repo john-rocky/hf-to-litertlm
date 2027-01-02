@@ -342,6 +342,23 @@ class Command(unittest.TestCase):
         for command in ("look", "file", "model", "test", "ask", "choose"):
             self.ends(0, f"{command} [-h]", command, "--help")
 
+    def test_pick_help(self):
+        text = " ".join(self.call("pick", "--help").stdout.split())
+        self.assertIn("fastest", text)
+        self.assertIn("OLD the .litertlm file", text)
+        self.assertIn("NEW the new .litertlm file", text)
+
+    def test_describe_help(self):
+        text = " ".join(self.call("describe", "--help").stdout.split())
+        self.assertIn("fast.py describe FOLDER", text)
+        self.assertIn("FOLDER the local folder with the model's config.json", text)
+        self.assertNotIn("python -m fast.describe", text)
+
+    def test_file_help(self):
+        text = " ".join(self.call("file", "--help").stdout.split())
+        self.assertIn("activations.fp16 and --form activations.fp16_fp32_accum run sixteen OLD", text)
+        self.assertIn("unless you give --no-test", text)
+
     def test_draft_and_reuse_help(self):
         for command, words in ((["--help"], "language model accepts proposals"),
                                (["model", "--help"], "same checkpoint, rounding and calibration tokens")):

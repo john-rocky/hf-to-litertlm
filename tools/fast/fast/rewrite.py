@@ -2,11 +2,12 @@
 from collections import Counter
 from dataclasses import replace
 from functools import cached_property
-from . import (contract, embedder, empty_places, expert_bias, forms, gate, half_products, lift, linear, linear_counts, mamba, parallel, precision, progress,
+from . import (contract, embedder, empty_places, expert_bias, forms, gate, half_products, lift, linear, linear_counts, mamba, open_length, parallel, precision, progress,
                places, prompt_lengths, recurrent, table_lift)
 from .container import Container, Source
 from .decoder import stretched_layers, write_graph
 from .embedder import equal, for_a_graph, same_scales, table_of
+from .given import largest_room, place_holder
 from .errors import Refused, Unusable
 from .fields import Graph as Tables, open_graph
 from .inplace import unread_scores
@@ -15,7 +16,7 @@ from .line_ends import LineEnds
 from .lists import each_once
 from .model_report import matrix_bytes
 from .old_graph import OUTSIDE, GraphNotes, Model
-from .origin import chose_lengths, new_graph
+from .origin import chose_lengths, named_model, new_graph
 from .pack import ALIGN, PAGE, RUN, file_parts, write_sections
 from .prove import LIMIT, PASSING
 from .prove_new import prove_graph, stand_in_by_name  # noqa: F401
@@ -96,10 +97,12 @@ def opened(where, switches=None, before_layers=None, *, for_check=False, for_dra
 class Rewrite:
     """All that is known about a file, and the graph that would take the place of the old one."""
 
-    def __init__(self, where, switches=(), path=None, runtime=None, anyway=False, preview=False, *, lengths=None, for_check=False):
-        self.for_check = for_check
+    compares_rooms = True  # shows that a graph with an open length fits every room; not where the graph only serves a trial, or gets a fixed length later
+
+    def __init__(self, where, switches=(), path=None, runtime=None, anyway=False, preview=False, *, lengths=None, for_check=False, open_context=False):
+        self.for_check, self.open_context = for_check, open_context
         self.preview = preview
-        self.requested_lengths = lengths
+        self.requested_lengths, self.names_lengths = lengths, bool(lengths)
         self.path, self.runtime, self.asked_for = path, runtime, list(switches)
         self.automatic_block, self.activation_form = False, precision.requested(switches, runtime)
         try:
@@ -176,7 +179,9 @@ class Rewrite:
         else:
             self.lengths = prompt_lengths.defaults(old, self.form, self.reasons, COUNTED)
         try:
-            self.graph = write_graph(old.config, self._graph_form(), self.lengths, old.front, old.experts)
+            self.graph = self._write(old.config)
+            if self.compares_rooms and contract.opened(old.config.cache) != old.config.cache and not self.for_check and (self.names_lengths or not self.preview):
+                self._stays_open()
         except ValueError as e:
             raise Refused(f"This tool has no form for the model: {e}") from None
         self.new = Model(Source(self.graph))
@@ -196,20 +201,58 @@ class Rewrite:
         self.before, self.after = kinds(old.model), kinds(self.new)
         self._same_ports()
         same_scales(self.old)
+        if self.open_context:
+            self._let_the_app_choose()
         self.lifts = None
         if self.notes and (lift.inspect(old.container, old.section) or looks_up):
             self._prepare_lifts()
         elif looks_up and not precision.fact(old.section) and not measured:
             self._table_fits_16_bits()
 
+    def _write(self, config):
+        return write_graph(config, self._graph_form(), self.lengths, self.old.front, self.old.experts)
+
+    def _stays_open(self):
+        """An app already chooses the length of OLD. The new graph has sides that OLD had not, such as those of other prompt lengths, and has to fit every length too."""
+        copied = open_length.tensors_of(self.graph, self.old.front.operators) if self.old.front else set()
+        if found := open_length.fault(self.old.config, self.graph, self._write, copied):
+            raise Refused(f"OLD lets the app choose the room, and the released runtime would not open the new graph rightly for every room ({found}). "
+                          "Name other prompt lengths with --prompt-lengths, or write the file anew from the original model.")
+
+    def _let_the_app_choose(self):
+        """Write the proved graph once more with a place holder for the length of its cache, and prove that one too."""
+        old, length = self.old, self.old.config.cache
+        if contract.opened(length) != length:
+            raise Refused(f"An app can already choose the room with this file. {open_length.room(length, old.lengths)}")
+        name = "@".join(filter(None, named_model(old.container.system) or ("MODEL",)))
+        command = f"uv run fast.py model {name} NEW.litertlm --bits 8 --context open"
+        if length % 256:
+            raise Refused(f"--context open needs a cache whose length is a multiple of 256, and this file has room for {length:,} tokens. Run `{command}`.")
+        if old.front:
+            raise Refused("This file has operators in front of its layers that are copied with the length of the old cache, so --context open cannot change it.")
+        progress.step("writing the graph with an open length")
+        config = replace(old.config, cache=place_holder(length))
+        try:
+            config, self.graph = open_length.written(config, self._write, "Leave --context open out")
+        except ValueError as e:
+            raise Refused(f"This tool has no form with an open length for the model: {e}") from None
+        # A place holder leaves room for a few tokens more than OLD had. Without the word of `model` nobody knows whether the model allows them, so they are not offered.
+        known = old.container.system.get("open_room") == str(largest_room(config.cache))
+        self.open_room = open_length.room(config.cache if known else length, self.lengths)
+        if not known and (more := largest_room(config.cache)) > length:
+            self.open_room += f" The runtime also takes up to {more:,}, which OLD had no room for. This tool did not check whether the model allows that."
+        self.new = Model(Source(self.graph))
+        if not self.for_check:
+            self._prove_new(old, config)
+
     def _open(self, where, switches, before_layers):
         return opened(where, switches, before_layers, for_check=self.for_check)
 
-    def _prove_new(self, old):
+    def _prove_new(self, old, config=None):
         weights, _ = old.stand_ins()
         expert_bias.stand_ins(weights, self.graph, self.biases)
         try:
-            self.proved_new = prove_graph(self.graph, old.config, weights, self.limit, old.front, rounded=bool(self.notes) or not precision.fact(old.section))
+            self.proved_new = prove_graph(self.graph, config or old.config, weights, self.limit, old.front, rounded=bool(self.notes) or not precision.fact(old.section))
             if old.experts:
                 self.routers = old.experts.compare(self.new, Tables(Source(self.graph), 0, len(self.graph)), named=True, short=self.form["decode"].get("steps") == "short", names=self.signatures)
             self.copied = old.front.compare(self.new, Tables(Source(self.graph), 0, len(self.graph)), self.signatures) if old.front else {}
@@ -245,7 +288,7 @@ class Rewrite:
             form, reasons = forms.choose(c, "", self.bits, path, runtime, switches, ledger=ledger, without=without,
                                           exact_lengths=bool(self.requested_lengths))
         except forms.LedgerError as e:
-            refusal = recurrent.ProofError if self.automatic_block and isinstance(e, forms.Unavailable) else Unusable
+            refusal = recurrent.ProofError if self.automatic_block and isinstance(e, forms.Unavailable) else Refused if isinstance(e, forms.NotAnew) else Unusable
             raise refusal(str(e)) from None
         if stays and {parts["attention"] for parts in form.values()} == {"one_operator"}:
             reasons = [text for text in reasons if not text.startswith(f"asked for: {ONE_OPERATOR}")]
@@ -325,7 +368,8 @@ class Rewrite:
     def facts(self):
         mixed = self.old.section.items.get("products") == "fp16"
         note = "products.fp16 runs the large layer products in 16 bits on a GPU and keeps 32-bit activations." if mixed else precision.fact(self.old.section)
-        found = [other_senses(self.old.container), note, None if self.gpu_only else self._on_a_cpu() or self._slower_somewhere(), empty_places.unnamed(self.old.container, self.old.decode)]
+        open_note = self.open_room if self.open_context else None
+        found = [open_note, other_senses(self.old.container), note, None if self.gpu_only else self._on_a_cpu() or self._slower_somewhere(), empty_places.unnamed(self.old.container, self.old.decode)]
         if self.old.config.mamba_heads and mamba.prefix_mask(self.old.decode, self.old.config):
             found.append("The old decode reads up to the live end in param_tensor and ignores the mask. The new decode obeys the mask.")
         if self.old.config.token_lift and not self.takes_tokens_now("decode"):
@@ -404,6 +448,11 @@ class Rewrite:
 
     @property
     def is_fast(self):
+        """Nothing would change: the old graphs have all that the new ones would have, and their length stays as it is."""
+        return not self.open_context and self.has_the_form
+
+    @property
+    def has_the_form(self):
         """The old graphs have the input port and the operators that the new ones would have, and the same notes."""
         if self.automatic_table is not None or self.notes or set(self.old.lengths) - set(self.lengths):
             return self.automatic_table is None and not self.notes and self.looks_like([*self.kept, *self.asked_for])
@@ -412,7 +461,7 @@ class Rewrite:
     @property
     def stays(self):
         """Nothing is left to do: the old graphs are fast, and none is added."""
-        return not self.biases and self.lengths == self.old.lengths and self.is_fast and not any(m.block and m.block == m.shape[1] for m in self.old.matrices.values())
+        return not self.open_context and not self.biases and self.lengths == self.old.lengths and self.is_fast and not any(m.block and m.block == m.shape[1] for m in self.old.matrices.values())
 
     def _slower_somewhere(self):
         kind = model_type(self.old.container)
@@ -486,6 +535,11 @@ class Rewrite:
         gone = {own.begin} | {m.section.begin for m in self.old.matrices.values() if m.section is not None and m.section.model_type == own.model_type}
         return [s for s in self.old.container.sections if s.begin not in gone], gone
 
+    @property
+    def activation_note(self):
+        """What the new file asks a GPU for. The Mamba layers need 32 bits."""
+        return "fp32" if self.old.config.mamba_heads else (self.notes or self.old.section.items).get(precision.NOTE)
+
     def output_bytes(self):
         """The size of the new file, or a little more."""
         if self.lifts:
@@ -542,7 +596,7 @@ class Rewrite:
             self.graph,
             matrices,
             sections,
-            items={k: v for k, v in own.items.items() if k != "sha256"} | self.notes | ({precision.NOTE: "fp32"} if old.config.mamba_heads else {})
+            items={k: v for k, v in own.items.items() if k != "sha256"} | ({precision.NOTE: note} if (note := self.activation_note) else {})
             | (dict(products="fp16", backend_constraint="gpu") if self.form["decode"].get("products") == "fp16" else {}) or None,
             at=sum(s.begin < own.begin for s in kept),
             elsewhere=elsewhere,

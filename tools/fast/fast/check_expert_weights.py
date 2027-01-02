@@ -137,6 +137,7 @@ class Table:
     common = False
     bias = None
     with_gate = False
+    filling = 0
 
     @property
     def minimum(self):
@@ -185,15 +186,18 @@ class Table:
         if file.map is not None:
             file.release(self.codes, self.scales)
 
+    def slot(self, expert):
+        return expert + self.filling if self.filling and expert >= self.real else expert
+
     def steps(self, expert, start=0, stop=None):
-        scales = self.scales[start:stop, expert].astype("f4")
+        scales = self.scales[start:stop, self.slot(expert)].astype("f4")
         # Only the comparison with the checkpoint wants the common scale.
         if self.common:
             scales /= self.square.up
         return scales
 
     def floats(self, expert, start=0, stop=None):
-        codes = self.codes[start:stop, expert]
+        codes = self.codes[start:stop, self.slot(expert)]
         scales = self.steps(expert, start, stop)
         if self.bits == 4:
             wide = np.empty((len(codes), self.width), "i1")
@@ -259,6 +263,15 @@ def _tables(graph, signature, rebuild, mixture, decoded=None):
         product = router(graph, sub, op, made)
         try:
             choice, up.inside, up.gated = routing(graph, sub, op, made, attrs, gates, product)
+            note = getattr(graph.file, "model_experts", "")
+            if (note or choice.real != choice.n) and note != str(choice.real):
+                raise Refused("The expert count in the file notes disagrees with the router.")
+            if choice.real != choice.n:
+                fill = slice(choice.real, choice.n)
+                for table in found[layer].values():
+                    table.real, table.filling = choice.real, choice.n - choice.real
+                    if table.codes[:, fill].any() or not np.all(table.scales[:, fill] == 1):
+                        raise Refused("Use zero codes and unit scales for the unused experts.")
             up.with_gate, up.rank_steps = choice.cut is not None, choice.steps
             if choice.correction is not None:
                 up.bias = graph.constant(sub.tensors[choice.correction])
@@ -287,7 +300,9 @@ def placement(c, tables):
         up = parts["up"]
         if c.blocks and not up.matches_total(float(np.float32(m.total))):
             raise Refused("The routing factor differs from the original or is applied twice.")
-        if (up.inside != count or up.n != m.experts + count or count and
+        if up.filling != m.padded - m.experts:
+            raise Refused("The number of routed experts differs from the original.")
+        if (up.inside != count or up.n != m.padded + count or count and
                 (layer not in c.shared_layers or (c.shared_width or c.ffn) != count * m.width or up.gated != (layer in c.gated_shared))):
             raise Refused("Give each expert layer the dense pieces and gate of the original.")
     if not m.gate:
@@ -361,7 +376,7 @@ def compare(graph, sources, count, own, pool, threads, statistics=None, decoded=
             for part in bank.parts:
                 table = parts[part]
                 table.validate()
-                if (table.n, table.rows, table.width) != (bank.n, *bank.sizes[part]):
+                if (table.n - table.filling, table.rows, table.width) != (bank.n, *bank.sizes[part]):
                     return [f"{signature} has another shape for the expert {part} table of layer {layer}"], []
                 jobs[layer % own, part].setdefault(table.identity, (signature, layer, table))
 

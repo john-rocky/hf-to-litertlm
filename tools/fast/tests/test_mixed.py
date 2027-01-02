@@ -323,6 +323,20 @@ class MixedSettings(Folder):
             with self.subTest(base=base), self.assertRaisesRegex(Refused, "rope_local_base_freq"):
                 read_settings(write_original(self.folder, "relic", rope_local_base_freq=base))
 
+    def test_repeated_rotation_settings(self):
+        rope = OWN["lfm3"]["rope_parameters"]
+        full = rope["full_attention"]
+        repeated = rope | dict(rope_type=full["rope_type"], rope_theta=full["rope_theta"])
+        plain = read_settings(write_original(self.folder, "lfm3"))[2]
+        self.assertEqual(read_settings(write_original(self.folder, "lfm3", rope_parameters=repeated))[2], plain)
+        whole = full | dict(rope_type="default", partial_rotary_factor=1.)
+        both = repeated | dict(rope_type="default", full_attention=whole)
+        self.assertTrue(all(read_settings(write_original(self.folder, "lfm3", rope_parameters=both))[2].frequencies))
+        for change, reason in ((dict(rope_theta=100.), "rope_theta"), (dict(unknown=1), "both kinds of layers"),
+                               (dict(full_attention=full | dict(partial_rotary_factor=2.)), "partial_rotary_factor"),
+                               (dict(rope_type="default", full_attention=full | dict(rope_type="default")), "whole head")):
+            self.assertRaisesRegex(Refused, reason, read_settings, write_original(self.folder, "lfm3", rope_parameters=repeated | change))
+
     def test_two_names_for_heads_that_turn_in_part(self):
         found = []
         for name in ("default", "proportional"):
@@ -345,6 +359,14 @@ class Parts(Folder):
         inner = {**inner, "text_model_type": inner["model_type"]} if WHOLES[whole].flat else {"text_config": inner}
         path.write_text(json.dumps(inner | {"model_type": whole, "architectures": [WHOLES[whole].name], "vision_config": {"depth": 2}} | outside))
         return self.folder
+
+    def test_text_only_and_training_flags(self):
+        for whole, flag in (("qwen3_5_moe", "language_model_only"), ("qwen3_5", "unsloth_fixed_mtp")):
+            kind = whole + "_text"
+            plain = read_settings(self.write(whole, kind))
+            self.assertEqual(read_settings(self.write(whole, kind, **{flag: True})), plain)
+            self.assertRaisesRegex(Refused, flag, read_settings, self.write(whole, kind, **{flag: 1}))
+            self.assertRaisesRegex(Refused, flag, read_settings, self.write("qwen3_vl", "qwen3_vl_text", **{flag: True}))
 
     def test_the_language_part_of_every_whole(self):
         inside = {"qwen3_5": "qwen3_5_text", "qwen3_5_moe": "qwen3_5_moe_text", "qwen3_vl": "qwen3_vl_text", "minicpmv4_7": "qwen3_5_text", "minicpm_ocr": "qwen3_5_text", "minicpmo": "qwen3_5_moe_text", "lfm2_vl": "lfm2", "lfm3_vl": "lfm3", "mistral3": "ministral3"}

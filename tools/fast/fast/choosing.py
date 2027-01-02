@@ -2,7 +2,10 @@
 import json
 import math
 import os
+import platform
+import re
 import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -11,8 +14,8 @@ from statistics import median
 from . import pieces, progress, questions
 from .choose_steps import NoComparison, read_json, reply_header, too_large_to_check, working
 from .container import Container
-from .errors import Unusable
-from .find_model import TEXT_FILES, find_model
+from .errors import Refused, Unusable
+from .find_model import SENTENCE_PIECE, TEXT_FILES, find_model
 from .read_hf import INDEX
 from .text_inputs import SAMPLE
 
@@ -57,14 +60,24 @@ def settings(a, name):
     elif name != "careful":
         words += ["--rounding", "text", "--scales", SCALES[name]]
         if name != "fit":
-            words += ["--spread"]
+            changes = []
+            if getattr(a, "turns", True):
+                words.append("--spread")
+            else:
+                changes.append("without --spread")
             if not a.cpu:
-                words += ["--form", "attention.rows"]
+                if getattr(a, "rows", True):
+                    words += ["--form", "attention.rows"]
+                else:
+                    changes.append("with one operator instead of rows")
+            if changes:
+                progress.say(f"Writing {name} {' and '.join(changes)} for this model.")
     return words
 
 
 def arguments(a):
-    if a.new.suffix != ".litertlm" or a.old and (a.old.suffix != ".litertlm" or not a.old.is_file()):
+    folder = getattr(a, "for_another_gpu", False)
+    if not folder and a.new.suffix != ".litertlm" or a.old and (a.old.suffix != ".litertlm" or not a.old.is_file()):
         raise Unusable("Give a new .litertlm name and, with --from, an existing .litertlm file.")
     if a.hours is not None and (not math.isfinite(a.hours) or a.hours < 0):
         raise Unusable("Give a finite number of hours, at least zero.")
@@ -83,6 +96,43 @@ def arguments(a):
         if a.json.resolve() == a.new.resolve():
             raise Unusable("Give the report and the model different names.")
     return {k: str(v) if isinstance(v, Path) else v for k, v in vars(a).items() if k != "run"} | {"cwd": os.getcwd()}
+
+
+def free_gpu():
+    """Bytes free on the card. The runtime can pick a different card from CUDA."""
+    try:
+        if sys.platform == "darwin":
+            if platform.machine() != "arm64":
+                return None
+            stats = subprocess.check_output(["vm_stat"], text=True, timeout=5, stderr=subprocess.DEVNULL)
+            size = re.search(r"page size of (\d+) bytes", stats)
+            pages = re.search(r"Pages free:\s+(\d+)\.", stats)
+            return int(size[1]) * int(pages[1]) if size and pages else None
+        if not shutil.which("nvidia-smi"):
+            from .optional_torch import torch
+
+            if torch is None or not torch.cuda.is_available():
+                return None
+            return min(torch.cuda.mem_get_info(i)[0] for i in range(torch.cuda.device_count()))
+        command = ["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"]
+        cards = subprocess.check_output(command, text=True, timeout=5, stderr=subprocess.DEVNULL)
+        return min(map(int, cards.splitlines())) * (1 << 20)
+    except (AttributeError, OSError, TypeError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def both_fit(files):
+    from . import parallel
+    from .report import FOR_TEST
+
+    if os.name != "posix":
+        return False
+    free = free_gpu()
+    need = 2 * (sum(file.stat().st_size for file in files) + FOR_TEST)
+    if free is None or free < need:
+        return False
+    host = parallel.available() if sys.platform == "linux" else None
+    return host is None or host >= need
 
 
 def room(needs):
@@ -113,14 +163,16 @@ class Cost:
         self.texts = len(a.kinds or pieces.names(pieces.DEFAULT_KINDS)) * pieces.PIECES
         self.left = recipes(a).copy()
         self.careful = None if a.old else "careful"  # the yardstick that is still to be written
-        self.copies = len(recipes(a)) + (not a.old) if a.keep_all else 1
+        self.saving = getattr(a, "for_another_gpu", False)
+        self.copies = len(recipes(a)) + (not a.old) if a.keep_all or self.saving else 1
+        self.deliver = len(recipes(a)) + 1 if self.saving else 1
         self.show()
         self.tight = False
         if not work.steps:
             builds = self.copies if self.fits() or not a.old else 0
             download = self.download if builds or not a.old else 0
             try:
-                room([(source.folder, download), (work.folder, self.file * (builds + (not a.old))), (a.new.parent, self.file)])
+                room([(source.folder, download), (work.folder, self.file * (builds + (not a.old))), (a.new if self.saving else a.new.parent, self.file * self.deliver)])
             except Unusable:
                 if not work.automatic:
                     raise
@@ -128,7 +180,8 @@ class Cost:
         work.after = self.show
 
     def estimate(self):
-        done = [s for s in self.work.latest.values() if s["done"] and not s["exit"]]
+        complete = {k: s for k, s in self.work.latest.items() if s["done"] and not s["exit"]}
+        done = [s for s in complete.values() if s["seconds"] is not None]
         timed = {s["key"]: s["seconds"] for s in done}
         base = timed.get("careful", max(1, self.size / 1e9 * 100))
         gpu = getattr(self.a, "device", "cpu") != "cpu"  # rounds in about the time of the careful file
@@ -139,6 +192,8 @@ class Cost:
         prompt = median(x["prompt"] for x in speeds) if speeds else reply * 10
         launch = [s["seconds"] for s in done if s["words"][0] == "benchmark"]
         timing = median(launch) if launch else 2 + PROMPT / prompt + REPLY / reply
+        if self.saving:
+            timing = 0
         read = timed.get("read-careful-1", self.texts * 250 / prompt)
         each = timed.get("ask-careful-1", self.count * (100 / prompt + (THINK if self.a.think else 80) / reply)) / self.count
         form = write + 2 * (LAUNCHES * timing + pieces.SETS * read + self.questions * each)
@@ -148,8 +203,8 @@ class Cost:
             if name not in self.work.data["dropped"]:
                 pending.update(self.plan(name, write, timing, read, each))
                 soon = soon or first | dict(self.plan(name, write, timing, read, each, short=True))
-        self.soon = sum(seconds for key, seconds in (soon or first).items() if key not in timed)
-        return sum(seconds for key, seconds in pending.items() if key not in timed), form
+        self.soon = sum(seconds for key, seconds in (soon or first).items() if key not in complete)
+        return sum(seconds for key, seconds in pending.items() if key not in complete), form
 
     def plan(self, name, write, timing, read, each, short=False):
         """Price each remaining child once, even when forms share the same reference work. Short: every first set decides."""
@@ -176,9 +231,10 @@ class Cost:
 
     def show(self):
         remaining, form = self.estimate()
-        disk = self.download + self.file * (2 + self.copies)
+        disk = self.download + self.file * (1 + self.copies + self.deliver)
+        soon = "" if self.saving else f"about {max(0, self.soon) / 3600:.2f} h left if the first form passes, "
         progress.say(f"estimate  download {self.download / 1e9:.2f} GB, disk {disk / 1e9:.2f} GB, memory {self.memory / 1e9:.2f} GB, "
-                     f"about {max(0, self.soon) / 3600:.2f} h left if the first form passes, {max(0, remaining) / 3600:.2f} h if all forms run ({form / 3600:.2f} h per form, "
+                     f"without overlap, {soon}{max(0, remaining) / 3600:.2f} h if all forms run ({form / 3600:.2f} h per form, "
                      f"up to {self.texts * pieces.SETS} pieces and {self.questions} questions per file)")
 
     def fits(self):
@@ -202,6 +258,20 @@ def stopped(path):
     return last if "stopped" in last else None
 
 
+def check_stops(reference, new):
+    """Only a matching pair may reuse a joint stop. Otherwise replay its replies through ask's checks."""
+    old_stop = reference.done and stopped(Path(reference.last["report"]))
+    new_stop = new.done and stopped(Path(new.last["report"]))
+    if new_stop and reference.done and new.last.get("reference") == reference.last["report"]:
+        digest = reference.last["outputs"][reference.last["report"]]["sha256"]
+        if new.last.get("reference_sha256", digest) == digest and (not old_stop or old_stop == new_stop):
+            return
+    if old_stop:
+        reference.resume()
+    if new_stop:
+        new.resume()
+
+
 def partial(a):
     return a.first is not None and a.first < max(questions.SIZES.values())
 
@@ -217,12 +287,91 @@ def quality(row, comparison, side):
         row["sets"] = sets
 
 
-class Choice:
+class Timing:
+    slowest = 0.97  # three launches each can differ by a few percent without a cause
+
+    def __init__(self, a, work):
+        self.a, self.work = a, work
+        self.backend = "cpu" if a.cpu else "gpu"
+
+    def gpu_refused(self, why):
+        raise Unusable(why)
+
+    def timing(self, key, file):
+        step = self.work.step(key, ["benchmark", file, "OUTPUT", self.backend, self.a.threads], [file])
+        if step["done"]:
+            return numbers(step)
+        if file == self.base:
+            if getattr(self.a, "from_folder", False):
+                detail = "timed out" if step.get("timeout") else f"exit {step['exit']}, no usable rates"
+                raise Unusable(f"The careful file failed its GPU benchmark twice ({detail}).")
+            why = f"The careful file failed its {self.backend.upper()} benchmark twice. See {step['folder']}."
+            if not self.a.cpu:
+                self.gpu_refused(why)
+            raise Unusable(why)
+
+    def time_pair(self, name, path, row):
+        runs = [[], []]
+        for index in range(LAUNCHES):
+            for group, file, role in zip(runs, (self.base, path), ("careful", name)):
+                key = f"time-{name}-{index + 1}-{role}"
+                result = self.timing(key, file)
+                if not result:
+                    row["reason"] = f"{self.backend.upper()} benchmark failed twice"
+                    return False
+                group.append(result)
+        counts = {(x.get("prompt_tokens"), x.get("reply_tokens")) for group in runs for x in group}
+        if len(counts) != 1:
+            raise Unusable(f"The benchmarks for {name} and the careful file used different token counts.")
+        for group, item in zip(runs, (self.reference, row)):
+            item.update({k: median(x[k] for x in group) for k in ("reply", "prompt")})
+        row["launches"] = dict(zip(("careful", "new"), runs))
+        row["reference"] = {k: self.reference[k] for k in ("reply", "prompt")}
+        faster = min(x["reply"] for x in runs[1]) > max(x["reply"] for x in runs[0])
+        smaller = row["bytes"] < self.reference["bytes"] if self.slowest else row["bytes"] * 100 <= self.reference["bytes"] * 95
+        if smaller and not faster and self.slowest:
+            slower = {k: row[k] / self.reference[k] for k in ("reply", "prompt") if row[k] < self.slowest * self.reference[k]}
+            if slower:
+                row["reason"] = "smaller, but slower: " + " and ".join(f"{WORDS[k]} at {v:.2f} of the careful file's speed" for k, v in slower.items())
+                return False
+        if self.slowest:
+            def seconds(item):
+                return PROMPT / item["prompt"] + REPLY / item["reply"]
+
+            if seconds(row) > 1.03 * seconds(self.reference):
+                row["reason"] = "the full turn took over 3% longer than the careful file"
+                return False
+        if faster or smaller:
+            row["gain"] = "faster replies" if faster else "smaller and about as fast" if self.slowest else "at least 5% smaller"
+            return True
+        row["reason"] = "reply speeds overlap or are lower and " + ("it is not smaller" if self.slowest else "saving is under 5%")
+        return False
+
+    def timed(self, file, digest):
+        return any(s["done"] and s["words"][0] == "benchmark" and s["inputs"].get(str(file)) == digest
+                   for s in self.work.latest.values())
+
+
+def turns(folder, a):
+    """Whether the forms can have --spread. What `model` refuses for another reason, it says itself."""
+    from .read_hf import read_settings
+    from .spread import fits
+
+    try:
+        config = read_settings(folder, getattr(a, "context", None), getattr(a, "passes", None))[2]
+        if hasattr(config, "repeats"):
+            a.rows = config.kv_heads > 1 and not config.latent and all(2 <= n <= 1024 for n in config.repeats)
+        return not fits(config)
+    except Refused:
+        return True
+
+
+class Choice(Timing):
+    saving = False
     slowest = None  # the share of the careful file's speeds that a smaller form has to reach, if any
 
     def __init__(self, a, work, source=None):
-        self.a, self.work = a, work
-        self.backend = "cpu" if a.cpu else "gpu"
+        super().__init__(a, work)
         self.runtime = ["--threads", a.threads] + (["--cpu"] if a.cpu else [])
         self.reference = {"form": "careful", "reason": "trusted file" if a.old else "yardstick"}
         self.rows = [self.reference]
@@ -234,17 +383,21 @@ class Choice:
 
             if no_questions_for(read_json(self.source.folder, "config.json")):
                 raise Unusable("choose does not take this kind of checkpoint. Use model, with --pictures for a file that reads pictures.")
+            a.turns = turns(self.source.folder, a)
         revision = self.source.revision
         if "revision" in work.data and revision != work.data["revision"]:
             raise Unusable("The model revision changed, so use the earlier revision or another work folder.")
         work.data["revision"] = revision
         self.model = a.model.split("@")[0] + "@" + revision if revision else str(self.source.folder.absolute())
+        self.saving = getattr(a, "for_another_gpu", False)
         self.cost = Cost(a, work, self.source)
 
     def inputs(self, name):
         folder = self.source.folder.absolute()
         paths = [folder / f for f in self.source.read]
         paths += sorted(p for p in folder.iterdir() if p.name in (*TEXT_FILES, INDEX, "README.md", "vocab.json") or p.suffix == ".jinja")
+        if not (folder / "tokenizer.json").is_file():
+            paths.extend(folder / name for name in SENTENCE_PIECE if (folder / name).is_file())
         named = [Path(p) for p in getattr(self.a, "files", ())]
         self.work.sums(named)
         paths.extend(named)
@@ -260,6 +413,8 @@ class Choice:
             words.insert(-2, "--sums-first")
         step = self.work.step(name, words, paths)
         report = numbers(step)
+        if self.saving and any(c.get("software") for c in report.get("test", {}).get("checks", [])):
+            raise Unusable(f"The runtime used a software driver. Use a hardware GPU, and start again with an empty --work folder: {self.work.folder} keeps this run.")
         for key in ("output_bits", "output_choice", "table", "table_shared", "kv_cache", "coverage", "cpu_memory"):
             if key in report:
                 row[key] = report[key]
@@ -297,103 +452,99 @@ class Choice:
         return self.write(AGAIN, self.reference)
 
     def gpu_refused(self, why):
+        if self.saving:
+            raise Unusable(f"The GPU could not run the careful file at {self.base}. {why}")
         self.work.data["gpu_refused"] = True
         self.work.save()
         raise Unusable(f"The GPU could not run the careful file at {self.base}. {why} "
                        f"Repeat the command with --cpu or use --from {self.base} on another machine.")
 
-    def timing(self, key, file):
-        step = self.work.step(key, ["benchmark", file, "OUTPUT", self.backend, self.a.threads], [file])
-        if step["done"]:
-            return numbers(step)
-        if file == self.base:
-            why = f"The careful file failed its {self.backend.upper()} benchmark twice. See {step['folder']}."
-            if not self.a.cpu:
-                self.gpu_refused(why)
-            raise Unusable(why)
-
-    def time_pair(self, name, path, row):
-        runs = [[], []]
-        for index in range(LAUNCHES):
-            for group, file, role in zip(runs, (self.base, path), ("careful", name)):
-                key = f"time-{name}-{index + 1}-{role}"
-                result = self.timing(key, file)
-                if not result:
-                    row["reason"] = f"{self.backend.upper()} benchmark failed twice"
-                    return False
-                group.append(result)
-        counts = {(x.get("prompt_tokens"), x.get("reply_tokens")) for group in runs for x in group}
-        if len(counts) != 1:
-            raise Unusable(f"The benchmarks for {name} and the careful file used different token counts.")
-        for group, item in zip(runs, (self.reference, row)):
-            item.update({k: median(x[k] for x in group) for k in ("reply", "prompt")})
-        row["launches"] = dict(zip(("careful", "new"), runs))
-        faster = min(x["reply"] for x in runs[1]) > max(x["reply"] for x in runs[0])
-        smaller = row["bytes"] < self.reference["bytes"] if self.slowest else row["bytes"] * 100 <= self.reference["bytes"] * 95
-        if smaller and not faster and self.slowest:
-            slower = {k: row[k] / self.reference[k] for k in ("reply", "prompt") if row[k] < self.slowest * self.reference[k]}
-            if slower:
-                row["reason"] = "smaller, but slower: " + " and ".join(f"{WORDS[k]} at {v:.2f} of the careful file's speed" for k, v in slower.items())
-                return False
-        if self.work.automatic:
-            def seconds(item):
-                return PROMPT / item["prompt"] + REPLY / item["reply"]
-
-            if seconds(row) > 1.03 * seconds(self.reference):
-                row["reason"] = "the full turn took over 3% longer than the careful file"
-                return False
-        if faster or smaller:
-            row["gain"] = "faster replies" if faster else "smaller and about as fast" if self.slowest else "at least 5% smaller"
-            return True
-        row["reason"] = "reply speeds overlap or are lower and " + ("it is not smaller" if self.slowest else "saving is under 5%")
-        return False
-
-    def reading(self, number, role, file):
+    def texts(self, number):
         if self.work.automatic and not getattr(self, "announced", False) and not pieces.offline():
             print("Each test set downloads about 30 MB of text and code from GitHub and WMT24++ from Hugging Face, plus about 1 MB per GSM8K download from GitHub.", flush=True)
             self.announced = True
         words = ["pieces", "OUTPUT", "--set", number]
         if self.a.kinds:
             words += ["--kinds", ",".join(self.a.kinds)]
-        given = Path(self.work.step(f"pieces-{number}", words, [pieces.SOURCES])["report"])
-        return self.work.step(f"read-{role}-{number}", ["read", file, given, "OUTPUT", *self.runtime], [file, given])
+        return Path(self.work.step(f"pieces-{number}", words, [pieces.SOURCES])["report"])
 
-    def asking(self, number, role, file, sets, against=None):
+    def reading(self, number, role, file, given):
+        return self.work.plan(f"read-{role}-{number}", ["read", file, given, "OUTPUT", *self.runtime], [file, given])
+
+    def asking(self, number, role, file, sets):
         words = ["ask", file, "OUTPUT", *self.runtime]
-        if against:
-            words += ["--against", against]
         if self.a.think:
             words += ["--think", "--tokens", THINK]
         if self.a.first:
             words += ["--first", self.a.first]
         if sets:
             words += ["--sets", ",".join(sets)]
-        return self.work.step(f"ask-{role}-{number}", words, [file, *filter(None, [against])], "answers.replies")
+        return self.work.plan(f"ask-{role}-{number}", words, [file], "answers.replies")
+
+    def batch(self, name, path, text, number, sets):
+        files = (("careful", self.base), (name, path))
+        live = not text and number == 1
+        if text:
+            given = self.texts(number)
+            jobs = [self.reading(number, role, file, given) for role, file in files]
+        else:
+            jobs = [self.asking(number, role, file, sets) for role, file in files]
+        reference, new = jobs
+        if self.saving and new.done:
+            # A later form may have run careful again on another GPU.
+            label = "text" if text else "questions"
+            pair = self.work.latest.get(f"{label}-{name}-{number}")
+            if pair and pair["done"] and new.last["report"] in pair["inputs"]:
+                for step in reversed(self.work.steps):
+                    if step["report"] in pair["inputs"] and reference.spec.items() <= step.items() and self.work.outputs(step, starting=True):
+                        reference.last = step
+                        break
+        if live:
+            check_stops(reference, new)
+        if not self.a.cpu and all(not job.last or job.last.get("interrupted") for job in jobs) and both_fit((self.base, path)):
+            self.work.pair(jobs, live)
+            if live:
+                check_stops(reference, new)
+        old = self.work.run(reference)
+        yield old
+        if live and not new.done:
+            new.words = [*new.words, "--against", old["report"]]
+        yield self.work.run(new)
+
+    def stale(self, headers):
+        latest = next(s["key"] for s in reversed(self.work.steps) if s["key"] in headers)
+        gpu = headers[latest].get("gpu")
+        dates = any(h.get("dated") for h in headers.values()) and len({h.get("day") for h in headers.values()}) > 1
+        return [key for key, h in headers.items() if h.get("gpu") != gpu or dates and h.get("day") != self.work.day]
 
     def compare(self, name, path, row, text):
         label, number, sets, inputs = "text" if text else "questions", 1, None, []
         headers, retried = {}, False
         while True:
-            for role, file in (("careful", self.base), (name, path)):
-                step = self.reading(number, role, file) if text else self.asking(number, role, file, sets, inputs[0] if inputs and number == 1 else None)
+            for role, step in zip(("careful", name), self.batch(name, path, text, number, sets)):
                 inputs.append(Path(step["report"]))
-                if not text:
-                    headers[step["key"]] = reply_header(inputs[-1])
-                elif self.work.automatic and isinstance(gpu := read_json(inputs[-1]).get("gpu"), dict):
+                header = {"gpu": numbers(step).get("gpu")} if text else reply_header(inputs[-1])
+                headers[step["key"]] = header
+                if (self.saving or text and self.work.automatic) and isinstance(gpu := header.get("gpu"), dict):
                     if gpu.get("software"):  # the check that looks for one is left out for a large file
                         raise NoComparison("The GPU of this computer is a software driver, which says nothing about speed.")
                     (self.reference if role == "careful" else row)["ran_on_gpu"] = True
-            if any(h.get("dated") for h in headers.values()) and len({h.get("day") for h in headers.values()}) > 1:
+            if stale := self.stale(headers):
                 if retried:
-                    raise NoComparison("The questions used different dates, so the answers could not be compared.")
+                    if text:
+                        raise NoComparison("The files were read on different GPUs, so the readings could not be compared.")
+                    raise NoComparison("The questions used different dates or GPUs, so the answers could not be compared.")
                 retried = True
-                today = self.work.day
-                for key, header in headers.items():
-                    if header.get("day") != today:
-                        self.work.latest.pop(key)
+                for key in stale:
+                    self.work.latest.pop(key)
                 number, sets, inputs, headers = 1, None, [], {}
-                row.pop("questions_history", None)
+                row.pop(label + "_history", None)
                 continue
+            if self.saving and headers:
+                row.pop("sets", None)
+                row.pop("reference_sets", None)
+                row["gpu"] = next(iter(headers.values())).get("gpu")
+                row["day"] = next((h["day"] for h in headers.values() if h.get("dated")), None)
             if not text and (stop := stopped(inputs[-1])):
                 row.update(questions="BELOW", stopped=stop, reason=f"questions BELOW after {stop['stopped']} of {stop['of']}. {stop['why']}")
                 row.setdefault("questions_history", []).append("BELOW")
@@ -404,15 +555,18 @@ class Choice:
             word = row[label] = result["word"]
             row.setdefault(label + "_history", []).append(word)
             if not text:
-                quality(self.reference, result, "reference")
+                reference = {} if self.saving else self.reference
+                quality(reference, result, "reference")
                 quality(row, result, "new")
-                row["reference_sets"] = self.reference.get("sets", {})
+                row["reference_sets"] = reference.get("sets", {})
                 if self.work.automatic and (loss := self.question_loss(result, row)):
                     row.update(questions="BELOW", reason=loss)
                     row["questions_history"][-1] = "BELOW"
                     return False
             if word == "CLEAR":
                 if not text and partial(self.a):
+                    if self.saving:
+                        row["questions"] = row["questions_history"][-1] = "OPEN"
                     row["reason"] = "short question run only"
                     return False
                 return True
@@ -430,8 +584,10 @@ class Choice:
     def attempt(self, name, row):
         if not (path := self.write(name, row)):
             return None
-        if self.time_pair(name, path, row) and self.compare(name, path, row, True) and self.compare(name, path, row, False):
-            row["reason"] = row["gain"] + ", both comparisons CLEAR"
+        if not self.saving and not self.time_pair(name, path, row):
+            return None
+        if self.compare(name, path, row, True) and self.compare(name, path, row, False):
+            row["reason"] = "both comparisons CLEAR" if self.saving else row["gain"] + ", both comparisons CLEAR"
             return path
 
     def choose(self):
@@ -440,12 +596,13 @@ class Choice:
             progress.say("The checks of the careful file need more memory than this computer has free, so no faster form is tried."
                          if self.reference.get("unchecked") else f"The careful file did not pass: {self.reference['reason']}")
             return self.reference["model_exit"]
-        opened = self.a.cpu
+        opened, opens = self.a.cpu, {}
         if not self.a.cpu and not self.a.old:
             step = self.work.latest[AGAIN if "rounding" in self.reference else "careful"]
             report = numbers(step)
             if self.work.automatic:
                 context = report.get("config", {}).get("cache") or self.a.context
+                context = getattr(context, "most", context)
                 if context and context < 400:
                     raise NoComparison("The context is too short for the copy questions.")
                 if self.cost.tight or shutil.disk_usage(self.work.folder).free < self.base.stat().st_size:
@@ -459,19 +616,26 @@ class Choice:
         self.reference.update(bytes=self.base.stat().st_size, sha256=self.work.digest(self.base))
         self.work.sums([self.base])
         self.cost.file, self.cost.careful = self.reference["bytes"], None
+        kept = {"careful": self.base}
         for name in recipes(self.a):
             self.cost.show()
             row = {"form": name}
             self.rows.append(row)
             if best := self.try_form(name, row):
-                return self.result(best, row)
-            progress.say(f"dropped   {name} {row['reason']}")
+                if not self.saving:
+                    return self.result(best, row)
+                kept[name] = best
+            else:
+                progress.say(f"dropped   {name} {row['reason']}")
             self.cost.left.remove(name)
+        if self.saving:
+            from .form_folder import save
+
+            self.check_inputs()
+            return save(self, kept)
         self.reference["reason"] = "no light form qualified"
         if not opened:  # a file from elsewhere, or a check that was left out
-            timed = any(s["done"] and s["words"][0] == "benchmark" and s["inputs"].get(str(self.base)) == self.reference["sha256"]
-                        for s in self.work.latest.values())
-            if not timed:
+            if not self.timed(self.base, self.reference["sha256"]):
                 self.timing("time-careful", self.base)
         if self.a.old and not any("text" in row for row in self.rows):
             self.reference["reason"] = "no comparison ran"
@@ -510,11 +674,16 @@ class Choice:
         if not self.a.keep_all and "model" in step and not step.get("removed"):
             self.work.remove(step, Path(step["model"]))
 
+    def check_inputs(self):
+        self.work.sums([self.a.old] if self.a.old else self.inputs(AGAIN if "rounding" in self.reference else "careful"))
+
     def result(self, file, row):
         report = {"exit": 0, "first": self.a.first, "think": self.a.think, "selected": row["form"], "reason": row["reason"],
                   "file": str(self.a.new), "sha256": row["sha256"],
                   "backend": self.backend, "files": self.rows, "steps": str(self.work.path), **self.work.versions}
-        self.work.sums([self.a.old] if self.a.old else self.inputs(AGAIN if "rounding" in self.reference else "careful"))
+        if any("together" in step for step in self.work.steps):
+            report["seconds_by_part"] = self.work.seconds_by_part()
+        self.check_inputs()
         if self.work.digest(file) != row["sha256"] or self.work.digest(self.base) != self.reference["sha256"]:
             raise Unusable("One of the models changed during the comparisons, so no result was delivered.")
         progress.step("copying the selected file")
@@ -524,11 +693,22 @@ class Choice:
         if not self.work.automatic:
             self.work.save()
         progress.say(f"finished  {self.work.elapsed() / 3600:.2f} h of work")
-        table(self.rows)
+        table(paired(self.rows))
         if not self.work.automatic:
-            chosen = "the file you gave" if row is self.reference and self.a.old else row["form"]
+            chosen = "the file you gave" if file == self.a.old else row["form"]
             print(f"Chose {chosen} for {self.a.new} ({row['reason']}).")
         return 0
+
+
+def paired(rows):
+    if sum("reference" in r for r in rows) < 2:
+        return rows
+    result = []
+    for row in rows[1:]:
+        if "reference" in row:
+            result.append(rows[0] | row["reference"] | {"sets": row.get("reference_sets", {}), "reason": "paired with " + row["form"]})
+        result.append(row)
+    return result
 
 
 def table(rows):
@@ -549,13 +729,32 @@ def table(rows):
 def run(a):
     from .new_file import check_names, report_path
 
+    saving = getattr(a, "for_another_gpu", False)
+    timing = getattr(a, "from_folder", False)
+    if (saving or timing) and a.cpu:
+        raise Unusable("Both folder commands need a GPU, so leave out --cpu.")
+    if timing:
+        from .form_folder import from_folder
+
+        return from_folder(a)
+    if getattr(a, "same_weights", False):
+        from .attention_way import run
+
+        return run(a)
     words = arguments(a)
+    if saving:
+        from .form_folder import check_paths, prepare
+
+        check_paths(a)
     with working(a.work, words) as work:
-        work.check_target(a.new)
+        if saving:
+            prepare(a, work)
+        else:
+            work.check_target(a.new)
         if a.json:
             work.check_target(a.json)
             if not a.json.exists():
-                report_path(a.json, a.new)
+                report_path(a.json, a.new / "careful.litertlm" if saving else a.new)
         if not a.new.exists():
             check_names(a.new, a.json)
         return Choice(a, work).choose()

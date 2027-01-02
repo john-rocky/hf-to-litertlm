@@ -88,7 +88,7 @@ def rotations(c, weight, positions, in_32_bits=False, stored=True):
 def before_a_text(c):
     """What the layers without an ordinary attention hold before the first token, as `history` of decoder() wants it."""
     if c.mamba_heads:
-        return lambda layer: (np.zeros((3, c.channels), "f4"), np.zeros((c.mamba_heads, c.state_size, c.mamba_width), "f4"))
+        return lambda layer: (np.zeros((3, c.channels), "f4"), np.zeros(c.mamba_state, "f4"))
     if not c.linear_heads:
         return lambda layer: np.zeros((c.conv_length - 1, c.hidden), "f4")
     state = c.linear_heads, c.linear_width if c.parts else c.key_width, c.linear_value

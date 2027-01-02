@@ -43,7 +43,8 @@ def top(o, x, k):
     # must not exchange the last expert taken with the first one left out.
     order = np.argsort(-x, axis=-1, stable=True)
     values = np.take_along_axis(x, order, -1)
-    close = np.diff(values, axis=-1) >= -1e-12 * np.maximum(1., np.abs(values[..., :-1]))
+    with np.errstate(invalid="ignore"):  # adjacent filling rows both have score -inf
+        close = np.diff(values, axis=-1) >= -1e-12 * np.maximum(1., np.abs(values[..., :-1]))
     # A tie entirely below the cut cannot change any returned index.
     if close[..., :count].any():
         groups = np.cumsum(~close, axis=-1)
