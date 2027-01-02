@@ -58,11 +58,11 @@ class Files(unittest.TestCase):
 
     def test_empty_claim(self):
         folder = self.root / "work"
-        replace, link = os.replace, os.link
+        replace = os.replace
 
         def stop(source, target):
             if target == self.file:
-                link(target, self.root / "claim")
+                (self.root / "claim").symlink_to(os.readlink(target))
                 raise KeyboardInterrupt
             replace(source, target)
 

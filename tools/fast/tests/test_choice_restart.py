@@ -362,7 +362,7 @@ class Restart(unittest.TestCase):
         log.rename(self.root / "aside")
         log.touch()
         with choose_steps.working(self.work, {}) as work:
-            self.assertEqual(work.originals(inputs, self.root), folder)
+            self.assertEqual(work.originals(inputs, self.root), folder.resolve())
             self.assertEqual(json.loads(log.read_bytes()), choose_steps.identity(log))
             work.cleanup()
         self.assertFalse(folder.exists())
@@ -383,7 +383,7 @@ class Restart(unittest.TestCase):
         with redirect_stdout(StringIO()) as lines, choose_steps.working(self.work, {}):
             self.assertEqual((stage / "record").read_text(), "{")
             for folder in (stage, other, foreign):
-                self.assertEqual(lines.getvalue().count(str(folder)), 1)
+                self.assertEqual(lines.getvalue().count(str(folder.resolve())), 1)
             self.assertTrue(record.is_file())
             self.assertEqual((other / "record").read_text(), "{")
 
