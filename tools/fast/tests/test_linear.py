@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -18,7 +19,8 @@ sys.path[:0] = [str(HERE.parent), str(HERE)]
 import tiny_file  # noqa: E402
 from test_inplace import OP, TYPE, OddDecoder, write_sections  # noqa: E402
 
-from fast import inplace, linear  # noqa: E402
+from fast import check_weights, inplace, linear  # noqa: E402
+from fast.check_file import File  # noqa: E402
 from fast.container import Container  # noqa: E402
 from fast.errors import Refused  # noqa: E402
 from fast.inplace import NothingToEdit, find_decoder, plan_edits  # noqa: E402
@@ -108,7 +110,15 @@ class SpelledOut(OddDecoder):
         b = one(OP.LOGISTIC, self.small(x, f"{n}.b"))
         q, k, v = (g.slice(conv, [0, 0, sum(WIDTHS[:i])], [1, t, WIDTHS[i]]) for i in self.how("cuts", (0, 1, 2)))
         q, k, v = g.reshape(q, 1, t, 1, KEY), g.reshape(k, 1, t, 1, KEY), g.reshape(v, 1, t, HEADS, VALUE)
-        a = self.small(x, f"{n}.a", g.floats(w[f"{n}.bias"], [HEADS]))
+        alone = self.how("bias_by_itself", False) and t == 1
+        if alone or t > 1 and (moved := self.how("bias_behind_the_mask", None)) is not None:
+            # A prompt graph of an exporter: the padding goes out of the product first, and the bias has an ADD of its own.
+            a = self.small(x, f"{n}.a")
+            if not alone:
+                a = g.plus(g.mul(a, self.real_tokens(1, t, 1)), g.mul(self.real_tokens(1, t, 1), g.floats(0, [])))
+            a = g.plus(a, g.floats(w[f"{n}.bias"] + np.float32(moved if n == 1 and not alone else 0), [1, 1, HEADS]))
+        else:
+            a = self.small(x, f"{n}.a", g.floats(w[f"{n}.bias"], [HEADS]))
         if self.how("softplus", "limited") == "limited":
             a = one(OP.EXP, g.add(OP.MINIMUM, [a, g.floats(self.how("limit", 50), [])], g.shapes[a]))
             a = one(OP.LOG, g.plus(a, g.floats(self.how("one", 1), [])))
@@ -232,6 +242,49 @@ class LinearLayers(unittest.TestCase):
             product = next(op for op in call.graph.operators if product.inputs[1] in op.outputs)
         bias = product.inputs[2].values()
         self.assertEqual((np.count_nonzero(bias[:-HEADS]), np.count_nonzero(bias[-HEADS:])), (0, HEADS))
+
+    def test_bias_behind_the_mask(self):
+        """The prompt graphs add the bias after the mask, and the graph for one token holds it in the product or adds it by itself: the same weights,
+        unless a number differs."""
+        def differences(moved, alone=False):
+            graph = File(self.file(f"bias behind the mask {moved} {alone}", {"bias_behind_the_mask": moved, "bias_by_itself": alone})).decoder
+            own, found = check_weights._by_place(graph, "decode"), []
+            for signature in graph.signatures:
+                for place, stack in check_weights._by_place(graph, signature).items():
+                    if place != check_weights.TABLE:
+                        found.append(check_weights._match(own[place], stack, False, True)[0])
+            return [reason for reason in found if reason]
+
+        self.assertEqual(differences(0), [])
+        self.assertEqual(differences(0, alone=True), [])
+        for alone in (False, True):
+            self.assertEqual(differences(1, alone), ["2 of 2 rows have other bias"] * 2)  # the second layer of both prompt graphs
+
+    def test_whose_bias_it_is(self):
+        """A stored vector behind a product is its bias only where nothing else comes in between and every product of this matrix gets the same one.
+        Two of them add up, and so do one in the product and one behind it."""
+        add, other, short = (np.arange(n, dtype="<f4") + k for n, k in ((4, 1), (4, 2), (2, 1)))
+        product, relu = ("FULLY_CONNECTED", "w", None), SimpleNamespace(fusedActivationFunction=1)
+        for name, steps, bias in (
+            ("right behind it", [product, ("ADD", add)], add), ("another length", [product, ("ADD", short)], None), ("a factor", [product, ("MUL", add)], None),
+            ("an activation first", [("FULLY_CONNECTED", "w", relu), ("ADD", add)], None),
+            ("the same twice", [product, ("ADD", add), product, ("ADD", add)], add), ("two vectors", [product, ("ADD", add), product, ("ADD", other)], None),
+            ("one product without", [product, ("ADD", add), product, ("TANH",)], None), ("the product read elsewhere", [product, ("ADD", add), ("TANH", 0)], None),
+            ("one behind the other", [product, ("ADD", add), ("ADD", other)], add + other), ("a factor behind it", [product, ("ADD", add), ("MUL", other)], add),
+            ("a bias in the product too", [("FULLY_CONNECTED", "own", None), ("ADD", add)], add + 3), ("only in the product", [("FULLY_CONNECTED", "own", None), ("TANH",)], None),
+        ):
+            operators, tensors, last = [], [], None
+            tensor = lambda data=None: tensors.append(SimpleNamespace(type=TYPE.FLOAT32, shape=(1, 4) if data is None else data.shape, data=data)) or len(tensors) - 1
+            tensor(), tensor()
+            for kind, *more in steps:
+                inputs = [0, 1] if kind == "FULLY_CONNECTED" else [operators[more[0]].outputs[0]] if kind == "TANH" and more else [last, *map(tensor, more)]
+                last = tensor()
+                operators.append(SimpleNamespace(kind=kind, inputs=inputs, outputs=[last], builtinOptions=more[1] if kind == "FULLY_CONNECTED" else None))
+            graph = mock.Mock(**{"name.side_effect": lambda op: op.kind, "stored.side_effect": lambda t: t.data, "constant.side_effect": lambda t: t.data})
+            graph.matrix.return_value = mock.Mock(rows=4, bias=np.full((4, 1), 3, "<f4") if steps[0][1] == "own" else None)
+            with self.subTest(name):
+                found = check_weights._added_behind(graph, SimpleNamespace(operators=operators, tensors=tensors, outputs=[last]))
+                self.assertEqual([x.tolist() for _, x in found], [] if bias is None else [bias.tolist()])
 
     def test_with_the_end_of_the_prompt(self):
         plan, _, _ = self.edited("one matrix", {}, inplace.EDITS[0])

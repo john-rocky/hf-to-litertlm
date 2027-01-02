@@ -99,7 +99,7 @@ if mode == "killed while writing":
     temp.mkdir()
     made(temp)
 (staging / "part").write_bytes(b"tuned")
-made(staging / "part", out)
+made(staging / "part", out, finished=mode != "wrong")
 if mode == "killed while writing":
     os.kill(os.getpid(), signal.SIGKILL)
 os.link(staging / "part", out)
@@ -112,7 +112,7 @@ if mode == "killed behind the report":
 if mode == "killed before the report":
     os.kill(os.getpid(), signal.SIGKILL)
 report.write_text(json.dumps({"exit": 0, "output": dict(path=new, bytes=5, sha256=hashlib.sha256(b"tuned").hexdigest())}))
-made(report)
+made(report, finished=True)
 if mode == "killed behind the report":
     os.kill(os.getpid(), signal.SIGKILL)
 state.unlink()

@@ -1,9 +1,9 @@
 """Publish a finished file in a single step."""
 import errno
 import os
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from tempfile import TemporaryDirectory, mkdtemp
+from tempfile import mkdtemp
 
 from .errors import Unusable
 
@@ -123,6 +123,29 @@ def give_name(old, new, marker=None):
         raise
 
 
+def remove_folder(folder):
+    """Remove a folder that this process has made, with everything in it. shutil.rmtree compares the number of the folder before and after it opens it. On an
+    overlay file system that number can change in between, and rmtree then takes the folder for a link and stops."""
+    folder = Path(folder)
+    for path in folder.iterdir() if folder.is_dir() else ():
+        if path.is_dir() and not path.is_symlink():
+            remove_folder(path)
+        else:
+            with suppress(FileNotFoundError):
+                os.unlink(path)
+    with suppress(FileNotFoundError):
+        os.rmdir(folder)
+
+
+@contextmanager
+def private_folder(where, prefix=None):
+    folder = mkdtemp(dir=where, prefix=prefix)
+    try:
+        yield folder
+    finally:
+        remove_folder(folder)
+
+
 @contextmanager
 def staging_directory(target, prefix=None):
     """Report cleanup errors separately once the finished file has its name."""
@@ -139,7 +162,7 @@ def staging_directory(target, prefix=None):
         yield str(stage), finish
         return
 
-    folder = TemporaryDirectory(dir=os.path.dirname(target) or ".", prefix=prefix)
+    folder = mkdtemp(dir=os.path.dirname(target) or ".", prefix=prefix)
     published = False
 
     def install(source, marker=None):
@@ -151,10 +174,10 @@ def staging_directory(target, prefix=None):
         published = True
 
     try:
-        yield folder.name, install
+        yield folder, install
     finally:
         try:
-            folder.cleanup()
+            remove_folder(folder)
         except OSError:
             if not published:
                 raise

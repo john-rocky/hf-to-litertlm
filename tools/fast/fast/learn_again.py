@@ -21,9 +21,10 @@ from .asking import _lock
 from .check import _own_process
 from .check_stopped import resource_issue
 from .errors import Refused, Unusable
+from .own_folder import marker as new_key
 from .pack import digest_of
 from .publish import give_name
-from .tune_round import MARKER, inventory, record
+from .tune_round import MARKER, Unknown, inventory, not_ours, record
 
 ENDED = "The tune command ended"
 NO_CUDA = "Tuning needs PyTorch with CUDA on an NVIDIA GPU."
@@ -115,16 +116,32 @@ def round_report(step):
     """Return the report of this round once its child has let go of the lock."""
     folder = Path(step["report"] + ".learn")
     path = folder / MARKER
-    if not folder.is_symlink() and path.is_file() and not path.is_symlink() and choose_steps.journal_id(path) == step["round"]:
+    if not folder.is_symlink() and path.is_file() and not path.is_symlink():
         with path.open("r+") as marker:
             lock(marker, folder)
-            if folder / REPORT in inventory(folder):
+            if (header_of(marker, step["round"]) or {}).get("id") == step["round"] and folder / REPORT in inventory(folder):
                 return folder / REPORT
+
+
+def header_of(marker, expected=None):
+    """The first line of learn.json, or None where this is no such file. Its id is a random word, and the record of `model` holds it too.
+    An earlier version wrote the numbers of the folder and of this file. The one of the file stays, or the record holds the same numbers."""
+    marker.seek(0)
+    try:
+        header = json.loads(marker.readline())
+        key = header["id"]
+        return header if key and (isinstance(key, str) or key == expected or key[1][1] == os.fstat(marker.fileno()).st_ino) else None
+    except (ValueError, KeyError, TypeError, IndexError):
+        return None
+
+
+def same_round(saved, facts):
+    return saved == facts or isinstance(saved, dict) and saved.get("tool") in choose_steps.GOES_ON and saved | {"tool": facts["tool"]} == facts
 
 
 @contextmanager
 def private(folder, facts=None, work=None, expected=None):
-    """Lock the marker and check the identities of the marker and its folder."""
+    """Lock the marker and check that the folder is the one of this round."""
     other = f"{folder} is not a folder of this step. Move it away."
     path = folder / MARKER
     created = False
@@ -135,27 +152,22 @@ def private(folder, facts=None, work=None, expected=None):
         except FileExistsError:
             pass
     if folder.is_symlink() or not folder.is_dir() or (expected or any(folder.iterdir())) and not plain(path):
-        raise Unusable(other)
+        raise Unknown(other)
     fresh = not os.path.lexists(path)
     with path.open("x+" if fresh else "r+", encoding="utf-8") as marker:
         lock(marker, folder)
-        key = choose_steps.journal_id(path)
-        if not os.path.samestat(os.fstat(marker.fileno()), path.lstat()) or expected and expected != key:
-            raise Unusable(other)
-        try:
-            if fresh:
-                marker.write(json.dumps(dict(id=key, facts=facts, created=created)))
-                choose_steps.flush(marker)
-                marker.seek(0)
-            header = json.loads(marker.readline())
-        except ValueError:
-            raise Unusable(other) from None
-        if not isinstance(header, dict) or header.get("id") != key:
-            raise Unusable(other)
-        if facts and header.get("facts") != facts:
-            raise Unusable(f"{folder} keeps a round of another file, other options or another version of this tool. Remove it to start again.")
+        if not os.path.samestat(os.fstat(marker.fileno()), path.lstat()):
+            raise Unknown(other)
+        if fresh:
+            marker.write(json.dumps(dict(id=new_key(), file=os.fstat(marker.fileno()).st_ino, facts=facts, created=created)))
+            choose_steps.flush(marker)
+        header = header_of(marker, expected)
+        if not header or expected and header["id"] != expected:
+            raise Unknown(other)
+        if facts and not same_round(header.get("facts"), facts):
+            raise Unknown(f"{folder} keeps a round of another file, other options or another version of this tool. Remove it to start again.")
         if work and not expected:
-            work.latest["learned"]["round"] = key
+            work.latest["learned"]["round"] = header["id"]
             work.save()
         yield marker
         if os.name != "nt":
@@ -166,7 +178,9 @@ def private(folder, facts=None, work=None, expected=None):
 
 def take_down(path, header):
     with suppress(OSError):
-        if list(path.parent.iterdir()) == [path] and choose_steps.journal_id(path) == header["id"]:
+        with path.open(encoding="utf-8") as marker:
+            ours = header_of(marker, header["id"]) == header
+        if ours and list(path.parent.iterdir()) == [path]:
             path.unlink()
             if header["created"]:
                 path.parent.rmdir()
@@ -191,8 +205,12 @@ def drop(folder):
 
 
 def clear(folder, *, retry):
-    """On a retry keep the saved state. Leave unrecorded names in place."""
+    """On a retry keep the saved state, and stop over an unrecorded file before anything is deleted. Leave unrecorded names in place."""
     owned = inventory(folder)
+    names = LOG, TUNED, REPORT, *STATE
+    for path in folder.iterdir():
+        if retry and path.name in names and path not in owned:
+            raise not_ours(path)
     state, texts = (folder / name for name in STATE)
     keep = set()
     if retry and texts in owned and texts.stat().st_size:
@@ -212,8 +230,8 @@ def clear(folder, *, retry):
             path.unlink()
     for path in folder.iterdir():
         if path.name != MARKER and path not in keep:
-            if retry and path.name in (LOG, TUNED, REPORT, *STATE):
-                raise Unusable(f"Move {path} away before tuning.")
+            if retry and path.name in names:
+                raise not_ours(path)
             if not retry:
                 print(f"Left {path} in place.", flush=True)
 
@@ -228,7 +246,7 @@ def finish_round(step):
         with private(folder, expected=step["round"]):
             if not step["done"] and os.path.lexists(out):
                 owned = inventory(folder)
-                if folder / REPORT in owned and owned.get("output") == choose_steps.identity(out) and is_made(out, folder / REPORT):
+                if folder / REPORT in owned and owned.get("output") and is_made(out, folder / REPORT):
                     out.unlink()
                 else:
                     print(f"Left {out} in place.", flush=True)
@@ -280,7 +298,7 @@ def train(words, folder, marker):
     share = {} if os.name == "nt" else {"pass_fds": (marker.fileno(),)}
     share["env"] = os.environ | {"FAST_TUNE_ROUND": str(folder)}
     with stopping() as running, open(log, "xb") as kept, progress.during("tune"):
-        record(marker, names=[LOG], id=choose_steps.identity(log))
+        record(marker, names=[LOG], id=log.lstat().st_ino)
         with _own_process([*choose_steps.program("tune"), *words], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, **share) as child:
             running(child)
             for line in child.stdout:
@@ -316,9 +334,8 @@ def round_for(file, original, folder, a):
 
 def learned(file, original, out, a):
     """The tuned file at out, or the reason why there is none. A stop passes through, and the same call goes on from there."""
-    steps = []
+    steps, work = [], getattr(a, "selection", None)
     try:
-        work = getattr(a, "selection", None)
         step = work.latest["learned"] if work else {}
         if not step.get("round") and (why := possible()):
             return Learned(None, why, steps)
@@ -334,7 +351,9 @@ def learned(file, original, out, a):
                 return Learned(None, **failure)
             moved = os.path.lexists(out)
             if moved:
-                if report not in owned or owned.get("output") != choose_steps.identity(out) or not is_made(out, report):
+                if report not in owned or not owned.get("output") or not is_made(out, report):
+                    if work:
+                        raise not_ours(out)
                     return Learned(None, taken, steps)
             elif tuned not in owned or report not in owned or not is_made(tuned, report):
                 clear(folder, retry=True)
@@ -366,12 +385,14 @@ def learned(file, original, out, a):
             if digest_of(file) != facts["sha256"]:
                 raise Unusable(f"{file} changed while tune worked on it. The tuned file stays in {folder}.")
             if not moved:
-                record(marker, output=choose_steps.identity(tuned))
+                record(marker, output=True)
                 give_name(tuned, out)
             if not work:
                 drop(folder)
             return Learned(out, None, steps)
     except (Refused, Unusable, OSError) as error:
+        if work and isinstance(error, Unknown):
+            raise
         if issue := resource_issue(error):
             raise Unusable(f"Tuning stopped because {issue}. Repeat the same command.") from error
         return Learned(None, " ".join(str(error).split()), steps)

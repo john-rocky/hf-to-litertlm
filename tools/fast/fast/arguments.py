@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 from .line_ends import FORM
+from .message_text import FORM as MESSAGES
 from .stop_list import FORM as STOPS
 from .thought_marks import FORM as THOUGHTS
 
@@ -47,7 +48,7 @@ def form_name(text):
 def file_form(text):
     if text.endswith(":" + TEXT):
         raise argparse.ArgumentTypeError(f"Give --form {TEXT} without a graph name because it updates the whole file.")
-    return text if text in (FORM, STOPS, THOUGHTS, TEXT, KEEP_FULL, OUTSIDE) else form_name(text)
+    return text if text in (FORM, STOPS, THOUGHTS, MESSAGES, TEXT, KEEP_FULL, OUTSIDE) else form_name(text)
 
 
 def keep_full(a):
@@ -57,7 +58,7 @@ def keep_full(a):
     a.keep_full = KEEP_FULL in a.form
     if a.keep_full:
         a.form = [name for name in a.form if name != KEEP_FULL]
-        if other := next((name for name in a.form if name.startswith("activations.") or name in (FORM, STOPS, THOUGHTS, TEXT)), None):
+        if other := next((name for name in a.form if name.startswith("activations.") or name in (FORM, STOPS, THOUGHTS, MESSAGES, TEXT)), None):
             raise Unusable(f"{KEEP_FULL} keeps the numbers of the graph as they are. Give it without --form {other}.")
 
 
@@ -91,6 +92,7 @@ def add_forms(parser, parse=form_name, finished=False, *, order=True):
         help_text += f" Use {FORM} alone to fix line ends without changing the graph."
         help_text += f" Use {THOUGHTS} alone to separate thoughts at different strengths of thinking."
         help_text += f" Use {STOPS} alone to keep the last mark of a reply without changing the graph."
+        help_text += f" Use {MESSAGES} alone to mend a chat template that loses the text of a message."
         help_text += f" Use {OUTSIDE} alone to put the matrices of picture and sound graphs into sections of their own."
         help_text += f" Use {TEXT} alone with --original MODEL to update the chat settings and tokenizer."
         help_text += f" Use {KEEP_FULL} for a file that has to go on asking a GPU for 32-bit numbers."

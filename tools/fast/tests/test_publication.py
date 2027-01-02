@@ -63,13 +63,13 @@ publish.give_name(*sys.argv[1:])
         self.assertEqual(list(self.folder.iterdir()), [self.source])
 
     def test_directory_cleanup(self):
-        cleanup = tempfile.TemporaryDirectory.cleanup
+        remove = publish.remove_folder
 
         def fail(folder):
-            cleanup(folder)
+            remove(folder)
             raise PermissionError()
 
-        with patch.object(tempfile.TemporaryDirectory, "cleanup", fail), redirect_stderr(io.StringIO()) as errors:
+        with patch.object(publish, "remove_folder", fail), redirect_stderr(io.StringIO()) as errors:
             new_file.write_report(self.target, {"ok": True})
         self.assertEqual(json.loads(self.target.read_bytes()), {"ok": True})
         self.assertIn("is complete", errors.getvalue())

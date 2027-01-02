@@ -172,7 +172,7 @@ class Head(unittest.TestCase):
                 line = Line(passed, "CPU result", {"finished": passed is not None})
                 report, output = {}, {}
                 waiting.touch()
-                with (mock.patch("fast.check_file.File", return_value=SimpleNamespace(only_on_a_gpu=False, passes=None, activation_note=None, mamba_fault=lambda: None, decoder=SimpleNamespace(signatures={}))),
+                with (mock.patch("fast.check_file.File", return_value=SimpleNamespace(sections=(), only_on_a_gpu=False, passes=None, activation_note=None, mamba_fault=lambda: None, decoder=SimpleNamespace(signatures={}))),
                       mock.patch.object(head4, "checks_for", return_value=(lambda *_, **__: [("answers", line)], True)),
                       mock.patch("builtins.print") as printed, named_by_result(new, output)):
                     output["passed"] = test_written(old, waiting, new, False, 1, report, change)

@@ -52,7 +52,7 @@ import time
 import traceback
 from contextlib import nullcontext
 
-from fast.arguments import OUTSIDE, STOPS, TEXT, THOUGHTS, add_forms, add_in_place, add_open_context, add_original, add_threads
+from fast.arguments import MESSAGES, OUTSIDE, STOPS, TEXT, THOUGHTS, add_forms, add_in_place, add_open_context, add_original, add_threads
 from fast.errors import Refused, Unusable
 from fast.coverage import finish, remember
 from fast.line_ends import FORM, WHAT
@@ -101,7 +101,7 @@ def plan_of(a, path, forms=(), preview=False):
     more = {"open_context": True} if getattr(a, "context", None) else {}
     if more and STOPS in a.form:
         raise Unusable(f"--context open writes the decoder again. Give it without --form {STOPS}.")
-    if more and (TEXT in a.form or FORM in a.form or THOUGHTS in a.form or a.past or a.in_place):
+    if more and ({TEXT, FORM, THOUGHTS, MESSAGES}.intersection(a.form) or a.past or a.in_place):
         raise Unusable("--context open writes the decoder again. Give it without --in-place, --past and the forms that only change the tokenizer.")
     if TEXT in a.form or a.past:
         if TEXT in a.form and a.keep_table:
@@ -110,8 +110,9 @@ def plan_of(a, path, forms=(), preview=False):
             raise Unusable("Give --past author without --keep-table or --gpu. Only the chat metadata changes.")
         return plan_for(path, a.form, a.path, a.runtime, in_place=a.in_place, original=a.original, template=a.template, lengths=lengths, past=a.past, threads=threads)
     names = [name for name in (*a.form, *forms) if name != "order"]
-    if THOUGHTS in names and getattr(a, "gpu", False):
-        raise Unusable(f"Give --form {THOUGHTS} without --gpu because the graph stays as it is.")
+    for form in (THOUGHTS, MESSAGES):
+        if form in names and getattr(a, "gpu", False):
+            raise Unusable(f"Give --form {form} without --gpu because the graph stays as it is.")
     if OUTSIDE in names and getattr(a, "gpu", False):
         raise Unusable(f"Give --form {OUTSIDE} without --gpu, because it compares the two files on a CPU only.")
     if a.change:
@@ -126,6 +127,8 @@ def reading(a):
         return "reading   the chat template and channels"
     if STOPS in a.form:
         return "reading   the stop list and tokenizer"
+    if MESSAGES in a.form:
+        return "reading   the chat template"
     if OUTSIDE in a.form:
         return "reading   the graphs for pictures and sound"
     return "reading   the tokenizer" if FORM in a.form else BEFORE
@@ -141,7 +144,7 @@ def check_decoder(path, args):
         return
     container = Container(path)
     stream = sys.stderr if args.command == "look" and args.json else None
-    if args.form not in ([TEXT], [FORM], [STOPS], [THOUGHTS], [OUTSIDE]):  # these keep the decoder as it is
+    if args.form not in ([TEXT], [FORM], [STOPS], [THOUGHTS], [MESSAGES], [OUTSIDE]):  # these keep the decoder as it is
         args.texture_notice = check_input(container, args.path, stream=stream)
     if args.command == "file" and not (args.form or args.change or args.prompt_lengths or args.in_place or args.context):
         if any(s.items.get("model_drafts", "").startswith("eagle3 ") for s in container.sections):
@@ -157,7 +160,7 @@ def check_decoder(path, args):
         if args.command == "file" and args.context:
             return no_change("--context open cannot be used with Dory 2. For another room, run model on the original checkpoint with --context N.", FAILED)
         message = warning(container)
-        if args.form in ([TEXT], [FORM], [STOPS], [THOUGHTS], [OUTSIDE]) or section(container) and not args.prompt_lengths:
+        if args.form in ([TEXT], [FORM], [STOPS], [THOUGHTS], [MESSAGES], [OUTSIDE]) or section(container) and not args.prompt_lengths:
             if message:
                 print("look at   " + message, file=sys.stderr)
             return
@@ -240,8 +243,9 @@ def look(a):
         print(json.dumps({"decode": pair, **report}) if a.json else f"steps     decode {pair[0]} -> {pair[1]}")
         if not a.json and (marks := report.get("thought_marks")):
             print(f"thoughts  {marks}")
-        if not a.json and (stops := report.get("stop_list")):
-            print(f"stops     {stops['what']} {stops['command']}")
+        for key, label in (("stop_list", "stops"), ("message_text", "template")):
+            if not a.json and (mend := report.get(key)):
+                print(f"{label:9} {mend['what']} {mend['command']}")
         return DONE
     if not a.form and not a.change and not a.prompt_lengths and not a.context and not a.file.startswith("https://"):
         from fast.copy_file import description
@@ -307,7 +311,9 @@ def look(a):
         print(f"thoughts  {marks}")
     if notice := report.get("tokenizer_notice"):
         print(f"tokenizer {notice}")
-    for key, label in (("tokenizer", "tokenizer"), ("stop_list", "stops")):
+    if notice := report.get("message_text_notice"):
+        print(f"look at   {notice}")
+    for key, label in (("tokenizer", "tokenizer"), ("stop_list", "stops"), ("message_text", "template")):
         if mend := report.get(key):
             print(f"{label:9} {mend['what']} {mend.get('command', '')}".rstrip())
     if "order" in a.form:
@@ -381,6 +387,7 @@ def rewrite(a, report):
         from fast.order_file import write
         return write(a, report)
     from fast import lift, progress
+    from fast.message_text import told
     from fast.names import gpu_result, test_command
     from fast.new_file import need_runtime
     from fast.next_steps import try_it
@@ -413,6 +420,8 @@ def rewrite(a, report):
         print(f"thoughts  {marks}")
     if notice := report.get("tokenizer_notice"):
         print(f"tokenizer {notice}", flush=True)
+    for line in told(report):
+        print(line, flush=True)
     progress.step("hashing the old file")
     report["input"] = {"path": a.old, "bytes": os.path.getsize(a.old), "sha256": digest_of(a.old)}
     if "order" in a.form and not report["changed"]:
@@ -797,7 +806,7 @@ def _main():
                 return a.run(a)
             if a.command in ("look", "file") and a.template:
                 raise Unusable(f"Give --template together with --form {TEXT}, because only that form changes the chat template.")
-            for form in (FORM, STOPS, THOUGHTS):
+            for form in (FORM, STOPS, THOUGHTS, MESSAGES):
                 if form in getattr(a, "form", ()) and len(a.form) > 1:
                     raise Unusable(f"Give --form {form} alone to keep the graph as it is.")
             if getattr(a, "original", None) is not None or getattr(a, "keep_table", False) or "head.int4" in getattr(a, "form", ()):
@@ -808,8 +817,11 @@ def _main():
                 with prepared(a):
                     return a.run(a)
             code = a.run(a)
-            if a.command in ("draft", "tune", "pick") and code == DONE and getattr(a, "new", None) and (line := inherited(a)):
-                print(f"look at   {line}")
+            if a.command in ("draft", "tune", "pick") and code == DONE and getattr(a, "new", None):
+                from fast.message_text import copied
+
+                for line in filter(None, (inherited(a), copied(a.new))):
+                    print(f"look at   {line}")
             if a.command == "model" and code == DONE:
                 from fast.second_file import write
 

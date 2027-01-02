@@ -486,6 +486,9 @@ def _score(name, matches, most_lost, notes):
     else:
         word = "CLEAR" if n >= enough else "OPEN"
     found["word"] = word
+    if found["reference_cut"] or found["new_cut"]:
+        whole = tally(*zip(*pairs)) if (pairs := [(a, b) for a, b in matches if not any(row["cut"] or failed(row) for row in (a, b))]) else None
+        found["finished"] = {"questions": len(pairs)} | ({key: whole[key] for key in ("reference_right", "new_right", "p")} if whole else {})
     if name in ARITHMETIC:
         kinds = found["kinds"] = {}
         for kind in KINDS:
@@ -731,6 +734,10 @@ def compare(paths, out=None, show=None, most_lost=None):
         else:
             for rule in s["rules"]:
                 print(f"          BELOW on {rule}")
+            if "right" in {rule.split()[0] for rule in s["rules"]} and (both := s.get("finished", {})).get("questions"):
+                # A reply that is cut counts as wrong: a file can lose because it writes more, or because it goes wrong where replies are long.
+                print("          both replies were finished on {questions} questions: right {reference_right} and {new_right} there, p {p:.6g}.".format(**both)
+                      + " That leaves out replies that were cut or failed, and is no verdict. If --tokens cut them, ask both files again with more.")
         if "kinds" in s:
             kinds = ", ".join(f"{kind} {row['reference_right']} and {row['new_right']}" + (" *" if row["look"] else "")
                               for kind, row in s["kinds"].items())

@@ -168,7 +168,8 @@ def window_order(g, c, x, y, width, height):
     across = divide(g.add(width, integer(g, side - 1)), step)
     window = g.constant(np.arange(count), [count, 1], INT32)
     top = divide(window, across)
-    left = g.subtract(window, g.multiply(top, across))
+    # A GPU exchanges the sides of `constant - computed` in whole numbers, so the constant is added to the negative product.
+    left = g.add(g.multiply(top, g.multiply(across, integer(g, -1))), window)
     shape = [count, 4*side**2]
 
     def coordinate(start, offsets):

@@ -82,6 +82,29 @@ def command(old, new=None, report=None, **kwargs):
 
 
 class Comparison(unittest.TestCase):
+    def test_finished_replies_by_themselves(self):
+        """A cut reply counts as wrong. The line tells a file that writes more from one that answers worse."""
+        (old_head, old), (head, new) = sample("problems", 300), sample("problems", 300)
+        for row in new[:20]:
+            row.update(cut=True, right=False, said=None, tokens=1024, text="and so on")
+        code, said = command((old_head, old), (head, new))
+        self.assertIn("BELOW on right -20", said)
+        self.assertIn("both replies were finished on 280 questions: right 280 and 280 there, p 1. That leaves out replies that were cut or failed, and is no verdict", said)
+        for row in new[20:40]:
+            row.update(right=False, said="0", text="0")
+        self.assertIn("both replies were finished on 280 questions: right 280 and 260 there, p 1.90735e-06. That leaves out", command((old_head, old), (head, new))[1])
+        for row in new:
+            row.update(cut=False)
+        code, said = command((old_head, old), (head, new))
+        self.assertIn("BELOW on right -40", said)
+        self.assertNotIn("both replies were finished", said)
+        for row in new[:20]:
+            row.update(cut=True)
+        for row in new[40], new[41], old[42]:  # a runtime error ended these
+            row.update(right=False, said=None, tokens=None, text="", error="INTERNAL")
+        self.assertIn("both replies were finished on 277 questions: right 277 and 257 there, p 1.90735e-06. That leaves out", command((old_head, old), (head, new))[1])
+        self.assertEqual(self.compare_pairs([(old_head, old), (head, new)])[0]["sets"]["problems"]["finished"]["questions"], 277)
+
     def test_examples_from_the_scored_pair(self):
         archive, matched = pair(1), pair(1)
         for (head, rows), sets in zip(archive, (questions.DEFAULTS, questions.SHORT)):

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from . import choosing, progress, questions
 from .beside import EXIT
-from .choose_steps import MARKER, identity, marker, read_json, working
+from .choose_steps import MARKER, marker, read_json, working
 from .errors import Unusable
 from .new_file import check_names, report_path
 
@@ -31,8 +31,8 @@ def prepare(a, work):
     for path in a.new.iterdir():
         if prefix and path.name.startswith(prefix) and not path.is_symlink() and path.is_dir():
             stage = work.data.get("stage", [])
-            if stage[:2] == [path.name, identity(path)] and MARKER.fullmatch(stage[2]):
-                copy = path / stage[2]
+            if stage[:1] == [path.name] and MARKER.fullmatch(stage[-1]):  # both names are random and stand in the record
+                copy = path / stage[-1]
                 if copy.is_file() and not copy.is_symlink():
                     copy.unlink()
             if not any(path.iterdir()):

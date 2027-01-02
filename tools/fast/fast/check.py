@@ -158,6 +158,13 @@ def _test(old, new, gpu, threads, tell, checks, change=None, *, output_name=None
             raise Unusable("Use --example when comparing a checkpoint folder with a finished file.")
         # A matching edit can copy the very same fault of a gate into both files.
         files = tuple(File(path, check_gates=True) for path in ((new,) if from_checkpoint else (change.reference if change else old, new)))
+        from .check_sums import template_of
+        from .message_text import fault, way_out
+        if why := fault(template_of(files[-1])):
+            now = way_out(files[-1].path)
+            tell(f"template  FAILED  {why}")
+            checks.append({"name": "template", "passed": False, "sentence": why, "seconds": 0, "now": now})
+            return FAILED, f'Refused by the line "template". {now}'
         from .pass_file import warning
         if any(f.passes and warning(Container(f.path)) for f in files):
             from .pass_file import LEGACY

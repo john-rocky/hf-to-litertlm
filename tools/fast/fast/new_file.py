@@ -6,7 +6,6 @@ import os
 import sys
 from contextlib import contextmanager
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 import numpy as np
 
@@ -14,7 +13,7 @@ from . import interrupted, progress
 from .check_stopped import NotFinished, resource_issue
 from .errors import Unusable
 from .names import failed_name, waiting_name
-from .publish import give_name, is_still, staging_directory
+from .publish import give_name, is_still, private_folder, staging_directory
 
 
 UNFINISHED = "and another run is {} it, or an earlier one was stopped"
@@ -39,7 +38,7 @@ def check_names(new, report=None, *, allow_failed=False):
             raise Unusable(f"{other} is there already, {why}; remove it or choose another name")
     try:
         # The longest name and the last step, tried where the file will be.
-        with TemporaryDirectory(dir=os.path.dirname(new) or ".") as folder:
+        with private_folder(os.path.dirname(new) or ".") as folder:
             first = os.path.join(folder, os.path.basename(f"{waiting}.part"))
             open(first, "x").close()
             give_name(first, os.path.join(folder, os.path.basename(new)))
@@ -53,7 +52,7 @@ def report_path(path, new):
         raise Unusable(f"{path} is there already. Choose another name.")
     parent = os.path.dirname(path) or "."
     try:
-        with TemporaryDirectory(dir=parent) as folder:
+        with private_folder(parent) as folder:
             # Let this filesystem decide whether two spellings name the same file.
             with open(os.path.join(folder, os.path.basename(path)), "x"):
                 if os.path.samefile(parent, os.path.dirname(new) or "."):

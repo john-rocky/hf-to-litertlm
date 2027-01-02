@@ -6,7 +6,6 @@ import math
 import os
 import platform
 import re
-import secrets
 import shlex
 import shutil
 import signal
@@ -27,12 +26,15 @@ from .asking import DIFFERENT
 from .check import _own_process
 from .errors import Unusable
 from .names import failed_name, waiting_name
-from .publish import CannotReserve, give_name, is_still, staging_directory
+from .own_folder import MARKER, identity, is_mark, is_ours, leave, mark, marker, sync_folder
+from .publish import CannotReserve, give_name, is_still, remove_folder, staging_directory
 from .report import tool
 
 FAST = Path(__file__).resolve().parents[1] / "fast.py"
 NO_SPACE = re.compile(rf"no space left|\bENOSPC\b|\[Errno {errno.ENOSPC}\]|disk is full|not enough room in", re.I)
-MARKER = re.compile(r"\.choose-[0-9a-f]{32}")
+# A run that one of these versions began goes on with this one: both write the same files.
+GOES_ON = {"fe7800103dcfcd6f9dceba113ffe1a08c8aa8b2980680d9c916a458422fe4c3d",  # sha256 of report.tool(), January 2, 2027
+           "bccb1f1259893e7dbf150d1f59044e8cf280f60014cee8dbc820b5225ab670e1"}  # January 3
 LITTLE = 1 << 26  # with fewer bytes free, a child that failed most likely found no room to write
 OUTSIDE = {end for number in (1, 2, 15) for end in (-number, 128 + number)}  # hang-up, Ctrl-C and terminate; a crash has other signals
 
@@ -118,18 +120,8 @@ def benchmark_log(kind, out, step):
                 log.seek(0)
                 sys.stderr.write(b"".join(deque(log, 20)).decode("utf-8", "replace"))
             if "outputs" in step:
-                info = os.fstat(log.fileno())
                 log.seek(0)
-                step["outputs"][str(path)] = {"id": [info.st_dev, info.st_ino], "sha256": hashlib.file_digest(log, "sha256").hexdigest()}
-
-
-def identity(path):
-    s = path.lstat()
-    return [s.st_dev, s.st_ino]
-
-
-def journal_id(record):
-    return [identity(record.parent), identity(record)]
+                step["outputs"][str(path)] = {"sha256": hashlib.file_digest(log, "sha256").hexdigest()}
 
 
 def read_json(path):
@@ -184,22 +176,13 @@ def complete(report, words, inputs, runtime, day):
     return all(data[k] == v for k, v in expected.items())
 
 
+def is_empty_file(path):
+    return path.is_file() and not path.is_symlink() and not path.stat().st_size
+
+
 def flush(stream):
     stream.flush()
     os.fsync(stream.fileno())
-
-
-def sync_folder(folder):
-    if os.name == "posix":
-        fd = os.open(folder, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-
-
-def marker():
-    return ".choose-" + secrets.token_hex(16)
 
 
 def clear_claim(path, claim):
@@ -284,15 +267,18 @@ class Work:
                 raise Unusable(f"The record is missing in {folder}, so use another work folder.")
             self.data = {"run": header, "steps": [], "dropped": {}, "published": {}}
             if fresh:
-                self.data["lock_id"] = [lock.st_dev, lock.st_ino]
+                self.data["lock_id"] = claim or [lock.st_dev, lock.st_ino]
             self.save()
         self.day = self.data.setdefault("day", date.today().isoformat())
         source = tool()["sha256"]
-        if self.data.setdefault("tool_sha256", source) != source:
+        if self.data.setdefault("tool_sha256", source) in GOES_ON:
+            self.data["tool_sha256"] = source
+        if self.data["tool_sha256"] != source:
             left = f" Its folder {self.data['phone_folder'][0]} is still on the phone, and only that version removes it." if "phone_folder" in self.data else ""
             raise Unusable("The tool changed, so use its previous version or start in another work folder." + left)
         self.steps = self.data["steps"]
         self.latest = {s["key"]: s for s in self.steps}
+        self.adopt()
         if self.automatic and "careful" in self.latest:
             from .best_form import check_saved
 
@@ -307,11 +293,46 @@ class Work:
                 del self.latest[key]
                 self.data["dropped"].pop(key, None)
 
+    def adopt(self):
+        """A record of an earlier version names each folder by its numbers, which can change by themselves. Give these folders a mark.
+        A folder that has lost its mark gets a new one if it holds files of this run."""
+        rows = [(Path(step["folder"]), step, "folder_id") for step in self.steps]
+        rows += [(self.folder / name, cache, "id") for name, cache in self.data.get("original", {}).items()]
+        changed = False
+        for folder, row, field in rows:
+            if not row.get(field) or folder.parent != self.folder or folder.is_symlink() or not folder.is_dir():
+                continue
+            if isinstance(row[field], str):
+                if is_ours(folder, row[field]) or not self.holds_our_files(folder, row):
+                    continue
+                print(f"look at   {folder} has lost its mark. It holds files of this run, so the run goes on.", flush=True)
+            elif not is_ours(folder, row[field]):
+                if not self.holds_our_files(folder, row):
+                    print(f"look at   {folder} is not the folder in the record by its number, and nothing in it shows that this run made it. It stays as it is.", flush=True)
+                    continue
+                print(f"look at   {folder} has another number than in the record, as happens in a container. It holds files of this run, so the run goes on.", flush=True)
+            row[field], changed = mark(folder), True
+        if changed:
+            self.save()
+
+    def holds_our_files(self, folder, row):
+        from .tune_round import round_id
+
+        if row.get("round") and round_id(folder / "file.litertlm.learn") == row["round"]:
+            return True
+        if row.get("log") and original_side.key_of(folder) == row["log"]:
+            return True
+        paths = [(folder / Path(name).name, record) for name, record in row.get("outputs", {}).items() if Path(name).parent == folder]
+        return any(not path.is_symlink() and path.is_file() and self.digest(path) == record["sha256"] for path, record in paths)
+
     def clear_journals(self):
         for folder in self.folder.glob(self.journal + "*"):
             if not re.fullmatch("[a-z0-9_]{8}", folder.name.removeprefix(self.journal)) or folder.is_symlink() or not folder.is_dir():
                 continue
             record = folder / "record"
+            if folder.name.startswith(".journal-.choose-") and (not any(folder.iterdir()) or is_empty_file(record) and list(folder.iterdir()) == [record]):
+                remove_folder(folder)  # the name holds the random word of this run, and the stop came before the first byte
+                continue
             if list(folder.iterdir()) == [record] and not record.is_symlink() and record.is_file():
                 before = record.lstat()
                 try:
@@ -319,7 +340,7 @@ class Work:
                 except (OSError, ValueError, RecursionError):
                     saved = None
                 if (isinstance(saved, dict) and saved.get("run") == self.data["run"]
-                        and saved.get("journal_id") == journal_id(record) and is_still(before, record)):
+                        and saved.get("journal_id") in (folder.name, [identity(folder), identity(record)]) and is_still(before, record)):
                     record.unlink()
                     folder.rmdir()
                     continue
@@ -331,7 +352,7 @@ class Work:
         with staging_directory(self.path, prefix=self.journal) as (folder, install):
             temporary = Path(folder) / "record"
             with temporary.open("x", encoding="utf-8") as out:
-                self.data["journal_id"] = journal_id(temporary)
+                self.data["journal_id"] = temporary.parent.name
                 out.write(json.dumps(self.data, indent=1))
                 flush(out)
             if self.record is None:
@@ -388,7 +409,7 @@ class Work:
         return self.sums(p for p in paths if p not in missing) | {str(p): None for p in missing}
 
     def check(self, path, record):
-        if path.is_symlink() or identity(path) != record["id"] or self.digest(path) != record["sha256"]:
+        if path.is_symlink() or path.is_dir() or self.digest(path) != record["sha256"]:
             raise Unusable(f"{path} has changed since choose wrote it, so it stays in place and this run stops.")
 
     def outputs(self, step, starting=False):
@@ -424,11 +445,11 @@ class Work:
 
     def cleanup(self):
         """Discard recorded outputs while the lock still belongs to this run."""
-        lock = self.folder / ".choose.lock"
+        lock, left = self.folder / ".choose.lock", []
         try:
             for step in self.steps:
                 folder = Path(step["folder"])
-                if folder.parent != self.folder or not folder.is_dir() or folder.is_symlink() or identity(folder) != step.get("folder_id"):
+                if folder.parent != self.folder or not is_ours(folder, step.get("folder_id")):
                     continue
                 if "round" in step:
                     from .learn_again import finish_round
@@ -445,21 +466,23 @@ class Work:
                     except Unusable:
                         continue
                     path.unlink()
-                if not any(folder.iterdir()):
-                    folder.rmdir()
+                if not leave(folder):
+                    left.append(folder / step["folder_id"])
             for name, cache in self.data.get("original", {}).items():
                 folder = self.folder / name
-                if folder.parent != self.folder or not folder.is_dir() or folder.is_symlink() or identity(folder) != cache["id"]:
+                if folder.parent != self.folder or not is_ours(folder, cache["id"]):
                     continue
                 original_side.discard(folder, cache.get("log"))
                 for file, stamp in cache["files"].items():
                     path = folder / file
                     if path.parent == folder and path.is_file() and not path.is_symlink():
-                        s = path.lstat()
-                        if [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns] == stamp:
+                        if original_side.stamp(path) == stamp[-2:]:
                             path.unlink()
-                if not any(folder.iterdir()):
-                    folder.rmdir()
+                if not leave(folder):
+                    left.append(folder / cache["id"])
+            for folder in list(self.folder.iterdir()):  # a stop can come between the mark and the folder, and before the record names it
+                if self.names(folder.name) and not folder.is_symlink() and folder.is_dir():
+                    leave(folder)
             if self.automatic:
                 (self.folder / PLAIN_FILE).unlink(missing_ok=True)
             if self.automatic and any(path not in (lock, self.path) for path in self.folder.iterdir()):
@@ -467,11 +490,20 @@ class Work:
             if not is_still(self.record, self.path):
                 raise OSError
             self.path.unlink()
-            if self.data.get("lock_id") == [self.lock.st_dev, self.lock.st_ino] and is_still(self.lock, lock):
+            for path in left:  # other files stay in these folders, and no later run asks for the mark
+                path.unlink()
+            made = self.data.get("lock_id")
+            if made and (made[-1] == self.lock.st_ino if isinstance(made, list) else made == self.claim) and is_still(self.lock, lock):
                 lock.unlink()
             self.folder.rmdir()
         except OSError:
             print(f"Files left in {self.folder} could not be removed safely.", flush=True)
+
+    def names(self, name):
+        """Whether a folder has a name that this run gives: the key of a step and eight letters, or the cache of what the original answers."""
+        keys = {step["key"] for step in self.steps}
+        return bool(re.fullmatch("original-[0-9a-f]{64}", name)) or any(
+            word[:-9] in keys and re.fullmatch("-[a-z0-9_]{8}", word[-9:]) for word in (name, name.removeprefix("original-")))
 
     def check_target(self, target):
         record = self.data["published"].get(str(target), {})
@@ -484,7 +516,7 @@ class Work:
             if record and stat.S_ISREG(saved.st_mode) and not saved.st_size:
                 raise Unusable(f"The empty file at {target} may be left from the stop and the same command can continue once it is moved away.")
             source = record.get("pending")
-            if record and (not source or identity(target) == record["id"]):
+            if record and (not source or stat.S_ISREG(saved.st_mode) and self.digest(target) == record["sha256"]):
                 return self.check(target, record)
             if source or self.steps and new:
                 where = f" The finished file is at {source}." if source and Path(source).is_file() else ""
@@ -520,7 +552,8 @@ class Work:
             return
 
         claim = marker()
-        if self.automatic and source and source.stat().st_dev == target.parent.stat().st_dev:
+        # An overlay can give a plain file another device than its folder.
+        if self.automatic and source and source.parent.stat().st_dev == target.parent.stat().st_dev:
             # Work is beside NEW. A checked move also fits when the disk has room for only one file.
             step = next(s for s in self.steps if s.get("model") == str(source))
             record = step["outputs"][str(source)]
@@ -539,7 +572,7 @@ class Work:
         with staging_directory(target, prefix=prefix or ".choose-") as (folder, install):
             temporary = Path(folder) / (claim if prefix else "copy")
             if prefix:
-                self.data["stage"] = [Path(folder).name, identity(Path(folder)), claim]
+                self.data["stage"] = [Path(folder).name, claim]
                 self.save()
             with temporary.open("xb") as out:
                 if source:
@@ -551,7 +584,7 @@ class Work:
             digest = self.digest(temporary)
             if source and (digest != expected or self.digest(source) != expected):
                 raise Unusable(f"The copy of {source} changed before it was complete. Check the file and repeat the command.")
-            self.data["published"][str(target)] = {"id": identity(temporary), "sha256": digest, "claim": claim}
+            self.data["published"][str(target)] = {"sha256": digest, "claim": claim}
 
             def finish():
                 install(temporary, claim)
@@ -588,7 +621,7 @@ class Work:
     def recover_report(self, step, words, output):
         folder = Path(step["folder"])
         report = folder / output
-        if folder.parent != self.folder or folder.is_symlink() or not folder.is_dir() or identity(folder) != step["folder_id"]:
+        if folder.parent != self.folder or not is_ours(folder, step["folder_id"]):
             return
         if str(report) != step["report"] or report.is_symlink() or not report.is_file():
             return
@@ -604,7 +637,7 @@ class Work:
             raise Unusable(f"{report} changed during recovery.")
         sync_folder(folder)
         if not record:
-            step["outputs"][str(report)] = {"id": identity(report), "sha256": self.digest(report), "recovered": True}
+            step["outputs"][str(report)] = {"sha256": self.digest(report), "recovered": True}
         step.update(done=True, exit=0, seconds=None)
         step.pop("interrupted", None)
         self.save()
@@ -723,7 +756,7 @@ class Work:
         """The child can finish its report before the parent sees the exit."""
         report = Path(step["report"])
         folder = Path(step["folder"])
-        if folder.parent != self.folder or folder.is_symlink() or not folder.is_dir() or identity(folder) != step["folder_id"]:
+        if folder.parent != self.folder or not is_ours(folder, step["folder_id"]):
             return
         if report != folder / "report.json" or report.is_symlink() or not report.is_file():
             return
@@ -776,25 +809,24 @@ class Work:
         cache = caches.get(name)
         if cache is None or folder.is_symlink() or not folder.is_dir():
             raise Unusable(f"Move {folder} aside and repeat the command to create the cache.")
-        if cache["id"] is None and not any(folder.iterdir()):
-            cache["id"] = identity(folder)
+        if cache["id"] is None and all(map(is_mark, folder.iterdir())):
+            cache["id"] = mark(folder)
             self.save()
-        if identity(folder) != cache["id"]:
-            raise Unusable(f"Check the changed cache at {folder} and use a new work folder.")
+        if not is_ours(folder, cache["id"]):
+            raise Unusable(f"{folder} is not the cache that this run made. Move it aside and repeat the command. The finished steps stay.")
         if "log" not in cache:
             log = folder / ".written"
-            files = list(folder.iterdir())
+            files = [path for path in folder.iterdir() if path.name != cache["id"]]
             if not files:
                 cache["log"] = original_side.start_log(folder)
             elif files == [log] and not log.is_symlink() and log.is_file():
                 with log.open("r+b") as stream:
                     saved = os.fstat(stream.fileno())
-                    key = [saved.st_dev, saved.st_ino]
-                    header = json.dumps(key).encode() + b"\n"
-                    if saved.st_nlink != 1 or not is_still(saved, log) or saved.st_size and stream.read() != header:
+                    key = original_side.read_key(stream)
+                    if saved.st_nlink != 1 or not is_still(saved, log) or saved.st_size and (not key or stream.read()):
                         raise Unusable(f"Move {log} aside and repeat the command to create the cache log.")
                     if not saved.st_size:
-                        stream.write(header)
+                        key = original_side.write_key(stream)
                 cache["log"] = key
             else:
                 raise Unusable(f"Check the unexpected files in {folder} and use a new work folder.")
@@ -804,9 +836,14 @@ class Work:
     def prepare(self, job, partner, live_new):
         spec, output, last, words = job.spec, job.output, job.last, job.words
         folder = Path(tempfile.mkdtemp(dir=self.folder, prefix=spec["key"] + "-"))
+        folder_id = mark(folder)
         paths = {"OUTPUT": folder / output, "MODEL": folder / "file.litertlm", "ORIGINAL": self.folder / "original"}
         if words[0] == "model" and "--original-side" in words:
-            paths["ORIGINAL"] = self.originals(spec["inputs"], folder)
+            try:
+                paths["ORIGINAL"] = self.originals(spec["inputs"], folder)
+            except BaseException:
+                leave(folder)  # no record names it yet
+                raise
         prefix = program(words[0])
         child = words.copy()
         if words[0] == "model":
@@ -825,7 +862,7 @@ class Work:
         if cwd != Path.cwd():
             line = f"cd {shlex.quote(str(cwd))} && {line}"
         entry = spec | self.versions | {
-            "tool_sha256": self.data["tool_sha256"], "command": line, "folder": str(folder), "folder_id": identity(folder), "report": str(paths["OUTPUT"]),
+            "tool_sha256": self.data["tool_sha256"], "command": line, "folder": str(folder), "folder_id": folder_id, "report": str(paths["OUTPUT"]),
             "attempt": last["attempt"] + (not last.get("interrupted") and not last.get("different")) if last else 1,
             "done": False, "exit": None, "seconds": 0, "outputs": {},
         }
@@ -952,7 +989,7 @@ class Work:
             if p.is_file() and not p.is_symlink():
                 with p.open("r+b") as stream:
                     os.fsync(stream.fileno())
-                entry["outputs"][str(p)] = {"sha256": self.digest(p), "id": identity(p)}
+                entry["outputs"][str(p)] = {"sha256": self.digest(p)}
                 if p.suffix == ".litertlm":
                     if "model" in entry:
                         raise Unusable(f"More than one model is in {p.parent}, so all stay in place.")

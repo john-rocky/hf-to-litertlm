@@ -22,6 +22,10 @@ class TemplateError(Exception):
     """The author's template refuses this conversation or has a syntax error."""
 
 
+class Refusal(TemplateError):
+    """The template itself calls raise_exception."""
+
+
 class Differs(Refused):
     """A graph that computes other numbers than the plain decoder; `difference` says how far they are apart."""
 

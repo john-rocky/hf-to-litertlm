@@ -361,7 +361,7 @@ class Restart(unittest.TestCase):
         log.touch()
         with choose_steps.working(self.work, {}) as work:
             self.assertEqual(work.originals(inputs, self.root), folder.resolve())
-            self.assertEqual(json.loads(log.read_bytes()), choose_steps.identity(log))
+            self.assertEqual(json.loads(log.read_bytes()), work.data["original"][folder.name]["log"])
             work.cleanup()
         self.assertFalse(folder.exists())
 
@@ -373,17 +373,22 @@ class Restart(unittest.TestCase):
                 folder.mkdir()
                 (folder / "record").write_text("{")
             (other / "notes").touch()
+            empty = [self.work / (work.journal + letters) for letters in ("a_______", "b_______")]  # stopped before the first byte
+            for folder in empty:
+                folder.mkdir()
+            (empty[1] / "record").touch()
             foreign = self.work / (work.journal + "12345678")
             foreign.mkdir()
             record = foreign / "record"
             record.touch()
-            record.write_text(json.dumps(dict(run={}, journal_id=choose_steps.journal_id(record))))
+            record.write_text(json.dumps(dict(run={}, journal_id=foreign.name)))
         with redirect_stdout(StringIO()) as lines, choose_steps.working(self.work, {}):
             self.assertEqual((stage / "record").read_text(), "{")
             for folder in (stage, other, foreign):
                 self.assertEqual(lines.getvalue().count(str(folder.resolve())), 1)
             self.assertTrue(record.is_file())
             self.assertEqual((other / "record").read_text(), "{")
+            self.assertEqual([folder.exists() for folder in empty], [False, False])
 
     def test_regular_claim(self):
         from fast import publish

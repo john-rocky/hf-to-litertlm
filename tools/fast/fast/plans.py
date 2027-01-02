@@ -8,7 +8,7 @@ The tokenizer or the stop list can also be mended by itself, without running the
 A graph test gives None when it did not get to its end. `needs_gpu` says that a CPU can not show what the plan changes.
 """
 from . import contract, lift, precision, progress, gate, stop_list
-from .arguments import OUTSIDE, STOPS, TEXT, THOUGHTS, picture_forms
+from .arguments import MESSAGES, OUTSIDE, STOPS, TEXT, THOUGHTS, picture_forms
 from .check_stopped import NotFinished
 from .container import Container, Table
 from .errors import Refused, Unusable
@@ -49,7 +49,7 @@ def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=Fa
         raise why
     if lengths and STOPS in switches:
         raise BadLengths(f"--prompt-lengths needs a decoder rewrite, so omit --form {STOPS}.")
-    if lengths and (in_place or TEXT in switches or FORM in switches or THOUGHTS in switches):
+    if lengths and (in_place or TEXT in switches or FORM in switches or THOUGHTS in switches or MESSAGES in switches):
         raise BadLengths("--prompt-lengths needs a decoder rewrite, so omit --in-place and tokenizer-only forms.")
     if TEXT in switches:
         if len(switches) != 1 or head or in_place or path or runtime:
@@ -71,17 +71,17 @@ def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=Fa
         from .outside_weights import Moved
 
         return Moved(for_edit(where))
-    for form in (FORM, STOPS, THOUGHTS):
+    for form in (FORM, STOPS, THOUGHTS, MESSAGES):
         if form in switches:
-            if form == THOUGHTS and (runtime or in_place or path or open_context or original or template):
+            if form in (THOUGHTS, MESSAGES) and (runtime or in_place or path or open_context or original or template):
                 raise Unusable(f"Give --form {form} alone, without --runtime, --path or --in-place.")
             if len(switches) != 1 or head:
                 raise Unusable(f"Give --form {form} alone to keep the graph as it is.")
             container = for_edit(where)
             if form != FORM:
-                reason = "Only the stop list was requested." if form == STOPS else "Only the thought marks were requested."
+                reason = {STOPS: "Only the stop list was requested.", THOUGHTS: "Only the thought marks were requested.", MESSAGES: "Only the chat template was requested."}[form]
                 return Mended(container, [form], stops=stop_list.StopList(container, only=form), reason=reason)
-            return Mended(container, [form], lines=LineEnds(container, explicit=True), reason="Only the tokenizer was requested.")
+            return Mended(container, [form], lines=LineEnds(container, explicit=True), stops=stop_list.StopList(container, only=()), reason="Only the tokenizer was requested.")
     if any(name.rpartition(":")[2] == "gates.joined" for name in switches):
         raise Refused("Use gates.joined with model because rounding b and a needs the original weights.")
     try:
@@ -115,8 +115,10 @@ def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=Fa
             refusal.front = ""
             raise refusal from None
         stops = stop_list.StopList(container, only=None, lines=lines)
-        if notice and not stops.section:
-            refusal = Refused(f"{why}{notice}")
+        template = stops.report().get("message_text")
+        template = f" {template['what']} {template['command']}" if template else ""
+        if (notice or template) and not stops.section:
+            refusal = Refused(f"{why}{notice}{template}")
             refusal.way_out = getattr(why, "way_out", None)
             raise refusal from None
         if not lines.section and not stops.section:
@@ -134,7 +136,7 @@ def plan_for(where, switches=(), path=None, runtime=None, head=False, preview=Fa
             advice += " " + marks
         if "stop_list" in stops.report():
             advice += f" {stops.report()['stop_list']['what']} {stop_list.HOW}"
-        raise Refused(f"{why}{advice}") from None
+        raise Refused(f"{why}{advice}{template}") from None
     if isinstance(plan, Whole) and plan.stays and not head and (plan.lines.section or plan.stops.section):
         return Mended(plan.old.container, switches, lines=plan.lines, stops=plan.stops, reason="The reconstructed graph is already in this form.", route="whole", whole=plan)
     return plan
@@ -259,8 +261,8 @@ class Whole(Rewrite):
     def report(self):
         report = describe(self) | self.lines.report() | self.stops.report()
         if not self.can_edit:
-            for key in ("tokenizer", "stop_list"):
-                if mend := report.get(key):
+            for key in ("tokenizer", "stop_list", "message_text"):
+                if (mend := report.get(key)) and mend.get("mended", True):
                     del mend["command"], mend["form"]
         return report
 
@@ -361,7 +363,7 @@ class Mended(CopySections):
             yield from self.whole.words(self.whole.report(), why)
         if report["why_not"]:
             yield "what      " + report["why_not"]
-        elif self.token or report.get("stop_list"):
+        elif self.token or self.stops and self.stops.section:
             yield "what      The graph and weights stay as they are."
         else:
             yield "what      Only the tokenizer changes. The graph and weights stay as they are."
@@ -445,7 +447,7 @@ class InPlace:
 
     def output_bytes(self):
         """Allow for a longer tokenizer and a fresh page for each section."""
-        if self.plan.lifts or self.lines.section or self.stops.token:
+        if self.plan.lifts or self.lines.section or self.stops.token or self.stops.taken:
             size = lambda s: self.plan.lifts.size if self.plan.lifts and s is self.plan.section else s.end - s.begin
             return PAGE + self.lines.growth + sum(PAGE + size(s) for s in self.container.sections)
         return self.container.source.size + PAGE + 1024 * sum(max(0, c["after"] - c["before"]) for c in self.plan.operators.values())

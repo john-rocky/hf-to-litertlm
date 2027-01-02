@@ -4,7 +4,6 @@ import json
 import os
 from contextlib import contextmanager
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from zipfile import BadZipFile
 
 import numpy as np
@@ -13,7 +12,7 @@ from .optional_torch import torch
 from . import by_inputs
 from .errors import Unusable
 from .original_side import remember, stamp
-from .publish import exclusive_move, is_still, staging_directory
+from .publish import exclusive_move, is_still, private_folder, staging_directory
 
 
 def identity(a, original, pieces, head_only):
@@ -41,7 +40,7 @@ class Saved:
         mark = self.path / "source"
         self.file = self.path / "state"
         if not self.path.exists():
-            with TemporaryDirectory(dir=self.path.parent) as folder:
+            with private_folder(self.path.parent) as folder:
                 ready = Path(folder) / "layers"
                 ready.mkdir(mode=0o700)
                 with (ready / "source").open("x") as stream:
@@ -69,9 +68,11 @@ class Saved:
         if self.previous:
             try:
                 record = json.loads(self.record.read_text())
-                if record["source"] != self.source or not isinstance(record["files"], dict):
+                if not isinstance(record["files"], dict):
                     raise ValueError
-                self.files = record["files"]
+                self.files = {name: [saved[-2:] for saved in found] for name, found in record["files"].items()}
+                if record["source"][-2:] != self.source:
+                    self.start_again(record["source"][-2])
             except (ValueError, KeyError, TypeError):
                 raise Unusable(f"The record of saved layers changed in {self.path}.") from None
         if self.file.exists():
@@ -91,6 +92,20 @@ class Saved:
             except (ValueError, KeyError, OSError, EOFError, BadZipFile) as why:
                 raise Unusable(f"Cannot resume from {self.path} ({why}).") from None
             print(f"resume    {self.start} visits already finished in {self.path}", flush=True)
+
+    def start_again(self, size):
+        """A copied work folder can have lost the times of its files. In the cache of a run, whose folder has a name of this run, the files of the
+        recorded names and sizes go, and they are made again."""
+        paths = [path for name in self.files if os.path.lexists(path := self.path / name)]
+        known = all(path.parent == self.path and not path.is_symlink() and path.is_file() and path.stat().st_size in {size for size, _ in self.files[path.name]}
+                    for path in paths)
+        if not self.shared or size != self.source[0] or not known:
+            raise ValueError
+        for path in [*paths, self.record]:
+            path.unlink()
+        self.previous, self.files = None, {}
+        remember(self.shared, self.path / "source", self.path / "source")
+        print(f"look at   The files in {self.path} have other times than in their record, as in a copy of the folder. They are made again.", flush=True)
 
     def check(self, path):
         current = stamp(path)

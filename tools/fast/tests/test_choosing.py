@@ -900,17 +900,16 @@ class Tests(ChoiceTest):
     def test_sync_before_journal(self):
         synced = []
         save = choose_steps.Work.save
+        number = lambda s: (s.st_dev, s.st_ino)
 
         def sync(fd):
-            stat = os.fstat(fd)
-            synced.append([stat.st_dev, stat.st_ino])
+            synced.append(number(os.fstat(fd)))
 
         def check(work):
             if work.data["steps"] and (step := work.data["steps"][-1])["done"]:
-                folder = choose_steps.identity(Path(step["folder"]))
-                self.assertIn(folder, synced)
-                for record in step["outputs"].values():
-                    self.assertIn(record["id"], synced[:synced.index(folder)])
+                folder = synced[::-1].index(number(os.stat(step["folder"])))
+                for path in step["outputs"]:
+                    self.assertIn(number(os.stat(path)), synced[:-folder - 1])
             save(work)
 
         with patch("os.fsync", sync), patch.object(choose_steps.Work, "save", check):

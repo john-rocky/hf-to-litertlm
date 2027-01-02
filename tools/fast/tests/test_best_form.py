@@ -570,6 +570,8 @@ class Best(unittest.TestCase):
         return next(self.folder.rglob("*.learn"))
 
     def test_gpu_in_tune_report(self):
+        from fast.tune_round import made
+
         learn = self.tune_child("good")
         (self.folder / "case").write_text("none")
         self.recorded("a")
@@ -581,6 +583,8 @@ class Best(unittest.TestCase):
             report = json.loads(path.read_text())
             report["test"] = {"checks": [{"name": "opens", "adapter": {"name": "Laptop", "software": False}}]}
             path.write_text(json.dumps(report))
+            with patch.dict(os.environ, FAST_TUNE_ROUND=str(folder)):
+                made(path, finished=True)
             return step
 
         with patch.object(learn, "train", switch):
@@ -1133,7 +1137,8 @@ class Best(unittest.TestCase):
         with patch.object(best_form.Best, "choose", finish):
             self.assertEqual(self.run_model(), 0)
         self.assertEqual((work / "notes").read_text(), "mine")
-        self.assertEqual({p.name for p in work.rglob("*") if p.is_file()}, {"notes", "other", "steps.json", ".choose.lock"})
+        folder = self.a.selection.latest["careful"]  # the record stays, and the mark of the folder that it names with it
+        self.assertEqual({p.name for p in work.rglob("*") if p.is_file()}, {"notes", "other", "steps.json", ".choose.lock", folder["folder_id"]})
         self.assertEqual(self.run_model(), 0)
         self.assertIn(str(work), self.said.getvalue())
 

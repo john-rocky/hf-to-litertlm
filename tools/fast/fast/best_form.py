@@ -10,16 +10,18 @@ import shutil
 from argparse import Namespace
 from contextlib import nullcontext
 from pathlib import Path
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryFile
 
 from . import choosing, device_choice, progress
 from .check_advice import retry_options
-from .choose_steps import NoComparison, identity, too_large_to_check, working
+from .choose_steps import NoComparison, too_large_to_check, working
 from .errors import Unusable
 from .find_model import find_model
 from .names import failed_name, waiting_name
 from .new_file import check_names
 from .next_steps import beside_eight, quoted, try_it
+from .own_folder import is_ours
+from .publish import private_folder
 
 # What the file is for, or how the command runs. Every other option of `model` is a decision about the form.
 PURPOSE = "--context", "--template", "--type", "--past", "--passes", "--example", "--one-question"
@@ -145,7 +147,7 @@ def check_step(work, step):
     if str(path) not in step["outputs"]:
         # The child may have finished writing before the parent saw its exit.
         folder = Path(step["folder"])
-        if step["done"] or path.parent != folder or folder.parent != work.folder or folder.is_symlink() or identity(folder) != step["folder_id"]:
+        if step["done"] or path.parent != folder or folder.parent != work.folder or not is_ours(folder, step["folder_id"]):
             return
     check_report(work, kind, path)
 
@@ -307,6 +309,14 @@ class Best(choosing.Choice):
         if not self.loss:
             super().check_original()
 
+    def holds_round(self, step):
+        """Whether the folder of a stopped tuning is still there, with the round that the record names."""
+        from .tune_round import round_id
+
+        folder = Path(step["folder"])
+        return (folder.parent == self.work.folder and is_ours(folder, step["folder_id"])
+                and ("round" not in step or round_id(folder / "file.litertlm.learn") == step["round"]))
+
     def tuning(self):
         work = self.work
         job = work.plan("learned", ["tune", self.base, "OUTPUT", "--original", self.model, "--device", "cuda"],
@@ -316,13 +326,18 @@ class Best(choosing.Choice):
             if os.path.lexists(out) and not os.path.lexists(str(out) + ".learn"):
                 print(f"Left {out} in place.", flush=True)
                 job.last = None
+        if job.last and not job.done and not self.holds_round(job.last):
+            folder = job.last["folder"]
+            words = "is not the folder of the stopped tuning any more" if os.path.lexists(folder) else "is gone"
+            print(f"look at   {folder} {words}. Tuning starts again in a new folder.", flush=True)
+            job.last = None
         if not job.last:
             work.prepare(job, None, False)
         step = job.last
         if not job.done:
             folder = Path(step["folder"])
             out = folder / "file.litertlm"
-            if folder.parent != work.folder or folder.is_symlink() or identity(folder) != step["folder_id"]:
+            if folder.parent != work.folder or not is_ours(folder, step["folder_id"]):
                 raise Unusable(f"The folder at {folder} changed during tuning.")
             from .learn_again import learned
 
@@ -338,7 +353,7 @@ class Best(choosing.Choice):
                 if result.path != out or out.is_symlink() or not out.is_file():
                     raise Unusable(f"Tuning did not leave its file at {out}.")
                 step["model"] = str(out)
-                step["outputs"][str(out)] = dict(id=identity(out), sha256=work.digest(out))
+                step["outputs"][str(out)] = dict(sha256=work.digest(out))
             step.update(done=True, exit=int("model" not in step), seconds=sum(s.get("seconds", 0) for s in step["steps"]))
             work.save()
             if "round" in step:
@@ -473,7 +488,7 @@ def moved(value, old, new):
 def aliases(out, target):
     """Try both spellings on the destination filesystem."""
     if out and out.parent.samefile(target.parent):
-        with TemporaryDirectory(dir=target.parent) as folder:
+        with private_folder(target.parent) as folder:
             (Path(folder) / out.name).touch(exist_ok=False)
             return os.path.lexists(Path(folder) / target.name)
     return False

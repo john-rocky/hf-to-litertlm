@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+import re
+import secrets
 from contextvars import ContextVar
 from pathlib import Path
 
@@ -13,16 +15,40 @@ folder = ContextVar("original_side", default=None)
 
 
 def stamp(path):
+    """The size and the time of the last change. An earlier version wrote the device and inode numbers in front, which can change by themselves."""
     s = path.lstat()
-    return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns]
+    return [s.st_size, s.st_mtime_ns]
+
+
+def write_key(stream):
+    """The first line of a log is a random word, and the record of the run holds it too."""
+    key = secrets.token_hex(16)
+    stream.write(json.dumps(key).encode() + b"\n")
+    return key
+
+
+def read_key(stream):
+    """None where this is no log. An earlier version wrote the numbers of the log itself."""
+    try:
+        key = json.loads(stream.readline())
+    except ValueError:
+        return None
+    if isinstance(key, list):
+        return key if len(key) == 2 and key[1] == os.fstat(stream.fileno()).st_ino else None
+    return key if isinstance(key, str) and re.fullmatch("[0-9a-f]{32}", key) else None
+
+
+def key_of(place):
+    log = place / ".written"
+    if log.is_symlink() or not log.is_file():
+        return None
+    with log.open("rb") as stream:
+        return read_key(stream)
 
 
 def start_log(place):
-    log = place / ".written"
-    with log.open("xb") as stream:
-        key = stamp(log)[:2]
-        stream.write(json.dumps(key).encode() + b"\n")
-    return key
+    with (place / ".written").open("xb") as stream:
+        return write_key(stream)
 
 
 def remember(place, path, temporary):
@@ -33,45 +59,51 @@ def remember(place, path, temporary):
     log = place / ".written"
     if log.is_file() and not log.is_symlink():
         with log.open("r+b") as stream:
-            s = os.fstat(stream.fileno())
-            if stream.readline() == json.dumps([s.st_dev, s.st_ino]).encode() + b"\n":
-                entry = [str(path.relative_to(place)), stamp(path.parent)[:2], saved]
+            if read_key(stream):
+                entry = [str(path.relative_to(place)), saved]
                 stream.seek(0, os.SEEK_END)
                 stream.write(b"\n" + json.dumps(entry).encode())
     return saved
 
 
 def discard(place, key):
+    """The caller knows that `place` is a folder of this run."""
     log = place / ".written"
-    if log.is_symlink() or not log.is_file() or stamp(log)[:2] != key:
+    if not key or key_of(place) != key:
         return
     before = log.lstat()
-    layers = {}
+    layers, sources = {}, []
     with log.open("rb") as stream:
-        if stream.readline() != json.dumps(key).encode() + b"\n":
-            return
+        stream.readline()
         for line in stream:
             try:
-                name, parent, saved = json.loads(line)
+                name, *_, saved = json.loads(line)  # an earlier version wrote the number of the folder in between
             except (TypeError, ValueError):
                 continue  # a stop may have cut a line short
             if not isinstance(name, str) or Path(name).is_absolute() or ".." in Path(name).parts:
                 continue
             path = place / name
             folder = path.parent
-            if folder != place and (folder.parent != place or folder.suffix != ".layers"):
+            if folder != place and not layers.setdefault(folder, folder.parent == place and holds_layers(folder)):
                 continue
-            if folder.is_symlink() or not folder.is_dir() or stamp(folder)[:2] != parent:
-                continue
-            if folder != place and path.name == "source":
-                layers[folder] = parent
-            if not path.is_symlink() and path.is_file() and stamp(path) == saved:
-                path.unlink()
+            if not path.is_symlink() and path.is_file() and stamp(path) == saved[-2:]:
+                if folder != place and path.name == "source":
+                    sources.append(path)  # it tells whose folder this is
+                else:
+                    path.unlink()
     if is_still(before, log):
         log.unlink()
-    for folder, parent in layers.items():
-        if stamp(folder)[:2] == parent and not any(folder.iterdir()):
-            folder.rmdir()
+    for path in sources:
+        path.unlink(missing_ok=True)
+        if path.parent.is_dir() and not any(path.parent.iterdir()):
+            path.parent.rmdir()
+
+
+def holds_layers(folder):
+    """The file `source` in a folder of saved layers holds the name of the folder (saved_layers.py)."""
+    source = folder / "source"
+    return (folder.suffix == ".layers" and not folder.is_symlink() and folder.is_dir() and not source.is_symlink() and source.is_file()
+            and source.read_bytes() == folder.stem.encode())
 
 
 def answered(read, texts, spans):

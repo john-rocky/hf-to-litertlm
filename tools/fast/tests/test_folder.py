@@ -4,7 +4,6 @@ import hashlib
 import json
 import re
 import shlex
-import tempfile
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -29,12 +28,11 @@ class Folder(test_choosing.ChoiceTest):
                 self.assertEqual(parse([*self.options, short, "row"]), parse([*self.options, full, "row"]))
 
     def test_cut_during_copy(self):
-        original, flush = publish.TemporaryDirectory, choose_steps.flush
+        remove, flush = publish.remove_folder, choose_steps.flush
 
-        def leave_stage(dir, prefix):
-            if Path(dir) == self.saved:
-                return SimpleNamespace(name=tempfile.mkdtemp(dir=dir, prefix=prefix), cleanup=lambda: None)
-            return original(dir=dir, prefix=prefix)
+        def leave_stage(folder):
+            if Path(folder).parent != self.saved:
+                remove(folder)
 
         def stop(stream):
             if Path(stream.name).parent.parent == self.saved and (stream.tell() > 100 if size is None else stream.tell() == size):
@@ -44,7 +42,7 @@ class Folder(test_choosing.ChoiceTest):
         for size in (100, 95, None):
             with self.subTest(size=size):
                 self.start()
-                with patch.object(publish, "TemporaryDirectory", leave_stage), patch.object(choose_steps, "flush", stop):
+                with patch.object(publish, "remove_folder", leave_stage), patch.object(choose_steps, "flush", stop):
                     with self.assertRaises(KeyboardInterrupt):
                         self.save_forms("row")
                 before = self.calls()

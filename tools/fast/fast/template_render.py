@@ -8,7 +8,7 @@ import jinja2
 import jinja2.ext
 import jinja2.sandbox
 
-from .errors import TemplateError, Unusable
+from .errors import Refusal, TemplateError, Unusable
 from .internlm_words import add_bos
 
 SPARK_TOOL = r"{{- '\n' + (tool.function | tojson(separators=(',', ':'))) }}"
@@ -26,7 +26,7 @@ def compiled(template):
     from .inkling_chat import has_headers
 
     def stop(message):
-        raise TemplateError(message)
+        raise Refusal(message)
 
     env = jinja2.sandbox.ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[jinja2.ext.loopcontrols])
     if has_headers(template) or spark_tools(template):

@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import bias_proof, precision
+from .arguments import MESSAGES, STOPS
 from .container import Container
 from .errors import Refused
 from .expert_bias import FORM
@@ -59,7 +60,7 @@ class BiasPlan(CopySections):
         self.patches = bias_proof.translations(model, target)
         replacements = {s: Pieces(container.source, s, self.patches) for s in container.sections
                         if any(s.begin <= at < s.end for at, _ in self.patches)}
-        self.stops = StopList(container)
+        self.stops = StopList(container, only=(STOPS, MESSAGES))
         if self.stops.section:
             replacements[self.stops.section] = self.stops.packed
         super().__init__(container, replacements)

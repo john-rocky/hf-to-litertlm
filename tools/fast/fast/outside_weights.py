@@ -19,6 +19,7 @@ import numpy as np
 from litert_lm_builder import tflite_schema_py_generated as tfl
 
 from . import pack
+from .arguments import MESSAGES, STOPS
 from .arguments import OUTSIDE as FORM
 from .check_inplace import digest, same_bytes
 from .container import Container, Source
@@ -510,7 +511,7 @@ class Moved:
             else:
                 self.reasons.append(f"The {what} has no matrix that this form can move. It takes those of {LEAST:,} bytes or more that only products and convolutions read, "
                                     "and leaves a matrix of 16 bits in the graph.")
-        self.stops = StopList(container)
+        self.stops = StopList(container, only=(STOPS, MESSAGES))
         self.version = max(tuple(container.version), pack.VERSION) if self.parts else container.version
 
     def output_bytes(self):

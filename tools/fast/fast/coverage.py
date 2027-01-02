@@ -165,7 +165,7 @@ def summarize(test, *, status, no_test=False, no_sums=False, scope=None, writer=
     if scope == "tokenizer":
         skip("model answers", "thought marks" if writer.get("thought_marks_checked") else "tokenizer and stop list only" if "stop_list" in writer else "tokenizer change only")
     if scope == "metadata":
-        skip("model answers", "stop list change only")
+        skip("model answers", "chat template change only" if (writer.get("message_text") or {}).get("mended") else "stop list change only")
     if scope == "replace":
         skip("model answers", "download layout only")
     if scope == "order" and not no_test:

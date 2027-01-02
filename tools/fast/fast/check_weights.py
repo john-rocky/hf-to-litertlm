@@ -329,7 +329,46 @@ def _gates(graph, signature):
             part.identity = matrix.identity, at, end, bias.tobytes()
             parts.append(part)
             at = end
+    for matrix, bias in _added_behind(graph, sub):
+        if matrix not in found:
+            part = copy.copy(matrix)
+            part.bias, part.identity = bias.reshape(-1, 1), (matrix.identity, bias.tobytes())
+            found[matrix] = [part]
     return found
+
+
+def _added_behind(graph, sub):
+    """[(matrix, bias)] of the products that get a bias from operators of their own, by itself or after the padding has gone out of the result.
+    An exporter writes prompt graphs with the mask in between, and the graph for one token with the bias in the product or right behind it.
+    Everything that is added counts, also what the product adds itself. A matrix that gets different vectors, or a vector in one product only, is left as it is."""
+    plain = lambda op: not getattr(op.builtinOptions, "fusedActivationFunction", 0)
+    readers, found = {}, {}
+    for op in sub.operators:
+        for i in op.inputs if op.inputs is not None else []:
+            readers.setdefault(i, []).append(op)
+    for op in sub.operators:
+        if graph.name(op) != "FULLY_CONNECTED":
+            continue
+        matrix, before, added, mask = graph.matrix(sub, op), op, [], ["MUL", "ADD"]
+        while True:
+            here = before.outputs[0]
+            after = readers.get(here, [])
+            if not plain(before) or here in sub.outputs or len(after) != 1 or len(after[0].inputs) != 2:
+                break
+            before, = after
+            kind, other = graph.name(before), sub.tensors[next((i for i in before.inputs if i != here), here)]
+            if other.shape is None or not len(other.shape):
+                break
+            if graph.stored(other) is not None:
+                if kind != "ADD" or other.type != TYPE.FLOAT32 or not int(np.prod(other.shape)) == other.shape[-1] == matrix.rows:
+                    break
+                added.append(graph.constant(other).reshape(-1))
+            elif added or not mask or kind != mask.pop(0) or other.shape[-1] != 1:
+                break
+        if added and matrix.bias is not None:
+            added.insert(0, matrix.bias.reshape(-1))
+        found.setdefault(matrix, []).append(sum(added[1:], added[0]) if added else None)
+    return [(matrix, first) for matrix, (first, *rest) in found.items() if first is not None and all(x is not None and np.array_equal(x, first) for x in rest)]
 
 
 def _words(place, reference):
@@ -604,6 +643,17 @@ def _layer_constants(graph, name, short=False):
     return gains, factors
 
 
+def _only_message_text(data, new):
+    """The settings with the template that takes the parts of a message, where the new file has exactly that one."""
+    from .message_text import mended
+
+    settings = LlmMetadata.FromString(data)
+    if settings.jinja_prompt_template != new.jinja_prompt_template and mended(settings.jinja_prompt_template) == new.jinja_prompt_template:
+        settings.jinja_prompt_template = new.jinja_prompt_template
+        return settings.SerializeToString(deterministic=True)
+    return data
+
+
 def _only_stop_list(old, before, after, new):
     """Allow just the predicted order and, as for any graph change, a later runtime."""
     from .stop_list import change
@@ -626,6 +676,9 @@ def _changed_settings(old, new):
     notes = lambda file: [data.tobytes() for (kind, _), data in file.others().items() if kind == "LlmMetadataProto"]
     before, after = notes(old), notes(new)
     a, b = (LlmMetadata.FromString(b"".join(parts)) for parts in (before, after))
+    if len(before) == 1:
+        before = [_only_message_text(before[0], b)]
+        a = LlmMetadata.FromString(before[0])
     names = sorted({field.name for settings in (a, b) for field, _ in settings.ListFields()})
     changed = [name for name in names if getattr(a, name) != getattr(b, name)]
     if OLDEST in changed and _version(b) < _version(a):

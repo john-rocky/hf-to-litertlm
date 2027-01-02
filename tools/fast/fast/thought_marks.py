@@ -4,6 +4,7 @@ from copy import deepcopy
 
 from . import line_ends, stop_list
 from .errors import Unusable
+from .message_text import FORM as MESSAGES
 
 FORM = "tokenizer.thought_marks"
 EFFORTS = "none", "minimal", "low", "medium", "high", "xhigh", "max"
@@ -135,7 +136,8 @@ def matches(old, new, runtime="", *, lines=True):
         before, after = (notes_about_model(stop_list.KIND, data) for data in (a, b))
         if before.channels == after.channels:
             return False
-        plan = stop_list.StopList(old, only=FORM if before.stop_tokens == after.stop_tokens else None)
+        both = [stop_list.FORM] * (before.stop_tokens != after.stop_tokens) + [MESSAGES] * (before.jinja_prompt_template != after.jinja_prompt_template)
+        plan = stop_list.StopList(old, only=(FORM, *both))
         if not plan.token or not (plan.packed == b or runtime and only_later(plan.packed, b, stop_list.KIND, runtime)):
             return False
         token, = (s for s in new.sections if "Tokenizer" in s.kind)

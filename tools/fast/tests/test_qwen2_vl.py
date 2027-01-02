@@ -9,8 +9,10 @@ from unittest.mock import patch
 import numpy as np
 
 from fast import check_pictures, check_qwen_eye, decoder, pictures, places, qwen_eye, qwen_graph, read_hf
+from fast.container import Source
 from fast.errors import Refused, Unusable
 from fast.model_command import add_model_command
+from fast.old_graph import Model
 from tests import picture_model
 from tests.test_original import Folder
 from tests.test_qwen_pictures import TEMPLATE, WORDS
@@ -250,6 +252,17 @@ class Proof(Folder):
             graph = decoder.write_graph(config, dict(prompt=dict(end="logits")), [8, 1])
             with self.assertRaises(Refused):
                 prove_graph(graph, config, random_weights(config))
+
+    def test_order_of_a_subtraction(self):
+        """A GPU exchanges the sides of a list of whole numbers minus a computed one of the same shape, and a CPU does not show it."""
+        for kind in KINDS:
+            with self.subTest(kind=kind):
+                c, weights, _ = small(self.folder, kind, kind == "qwen2_5_vl")
+                model = Model(Source(self.graph(c, weights)))
+                graphs = [model.signature(name).graph for name, _ in c.graphs()]
+                whole = [op for graph in graphs for op in graph.operators if op.kind == "SUB" and op.outputs[0].type in ("INT32", "INT64")]
+                self.assertEqual([op.outputs[0].shape for op in whole if op.inputs[0].place and op.inputs[1].shape == op.outputs[0].shape], [])
+                self.assertTrue(any(op.kind == "FLOOR_DIV" for graph in graphs for op in graph.operators) or kind == "qwen2_vl")
 
     def test_encoder_faults(self):
         c, weights, _ = small(self.folder, "qwen2_5_vl", True)

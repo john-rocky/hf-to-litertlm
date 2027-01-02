@@ -181,7 +181,7 @@ class Commands(Folder):
         from fast.new_file import named_by_result, waiting_name
         from fast.plans import test_written
 
-        file = SimpleNamespace(mamba_fault=lambda: None, activation_note="fp32", half_products=True, casts_in_place=False, only_on_a_gpu=True, passes=None,
+        file = SimpleNamespace(sections=(), mamba_fault=lambda: None, activation_note="fp32", half_products=True, casts_in_place=False, only_on_a_gpu=True, passes=None,
                                decoder=SimpleNamespace(signatures={}))
         new, output, report = self.folder / "out.litertlm", {}, {}
         waiting = Path(waiting_name(new))
@@ -200,7 +200,7 @@ class Commands(Folder):
         from fast.check_file import Line
         from fast.check_opens import Probe, _line
 
-        file = SimpleNamespace(path="file", decoder=SimpleNamespace(slots=lambda: 256, signatures={}), mamba_fault=lambda: None,
+        file = SimpleNamespace(sections=(), path="file", decoder=SimpleNamespace(slots=lambda: 256, signatures={}), mamba_fault=lambda: None,
                                activation_note="fp32", half_products=True, only_on_a_gpu=True, passes=None)
         for software in (False, True):
             opened = _line(Probe(True, "answered", {"software": software}), None, True)

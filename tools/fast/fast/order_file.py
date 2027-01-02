@@ -261,6 +261,7 @@ def write(a, report):
     from .check_answers import answers
     from .order_check import files
     from .origin import graph_words, of_a_file
+    from .message_text import told
     from .stop_list import StopList, returned
 
     container = for_edit(a.old)
@@ -277,6 +278,8 @@ def write(a, report):
         print(f"thoughts  {marks}")
     if stops.section:
         ready = stops.parts(ready)
+    for line in told(report):
+        print(line)
     if "stop_list" in report:
         print(f"stops     {report['stop_list']['what']}")
     waiting = waiting_name(a.new)

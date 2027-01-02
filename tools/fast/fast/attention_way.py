@@ -17,6 +17,7 @@ from . import __version__, beside, choosing, interrupted, reading
 from .check import _own_process, run_lines
 from .choose_steps import FAST, OUTSIDE, benchmark_log, flush, program, read_json
 from .errors import Refused, Unusable
+from .own_folder import is_ours, mark
 from .pack import digest_of
 from .publish import exclusive_move
 
@@ -288,7 +289,7 @@ def run(a):
             if target and (os.path.lexists(target) or target.parent.stat().st_dev != new.parent.stat().st_dev):
                 raise Unusable(f"Give an unused name on the same drive as NEW for {target}.")
         folder = Path(tempfile.mkdtemp(prefix=PREFIX, dir=new.parent))
-        mine = folder.stat()
+        mine = mark(folder)
         pending = None
         try:
             report = dict(exit=0, backend="gpu", tool=__version__, runtime=version("litert-lm-api"))
@@ -310,7 +311,7 @@ def run(a):
         finally:
             if pending and temp.exists() and new.exists() and os.path.samestat(pending, new.lstat()) and not os.path.lexists(a.json):
                 print(f"{new} was written. Its report stays at {temp}.", file=sys.stderr)
-            elif os.path.samestat(mine, folder.lstat()):
+            elif is_ours(folder, mine):
                 shutil.rmtree(folder)
     except PackageNotFoundError:
         raise Unusable("Install the released runtime to time and test the files.") from None

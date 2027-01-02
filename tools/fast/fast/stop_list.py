@@ -1,5 +1,5 @@
 """Keep the last mark of a reply when two stop sequences end at the same token."""
-from . import line_ends
+from . import line_ends, message_text
 
 KIND = "LlmMetadataProto"
 FORM = "metadata.stop_list"
@@ -135,19 +135,20 @@ def returned(old, new):
     from .container import Container
 
     a, b = (StopList(Container(path)) for path in (old, new))
-    lost = set(a.lost) if a.section and not b.section else set()
+    lost = set(a.lost) if a.sorted and not b.sorted else set()
     same = lambda x, y: x == y or y.startswith(x) and y[len(x):] in lost
     same.lost = lost
     return same
 
 
 class StopList:
-    """The new reply settings, with the tokenizer if the thought marks change too."""
+    """The new chat settings, with the tokenizer if the thought marks change too. `only` names the changes to take, None all of them."""
     token = tokenizer = thoughts = None
+    sorted = taken = False
 
     def __init__(self, container, data=None, *, only=FORM, lines=None):
         self.container, self.section, self.packed = container, None, None
-        self.lost, self.reason = "", KEPT
+        self.lost, self.reason, self.message = "", KEPT, message_text.Mend()
         notes = [s for s in container.sections if s.kind == KIND]
         tokens = [s for s in container.sections if "Tokenizer" in s.kind]
         if len(notes) != 1 or len(tokens) != 1:
@@ -156,28 +157,42 @@ class StopList:
         if data is None:
             data = container.data(notes[0])
         token = tokens[0]
-        if only in (None, FORM):
+        from .thought_marks import FORM as THOUGHTS
+
+        wanted = (FORM, THOUGHTS, message_text.FORM) if only is None else (only,) if isinstance(only, str) else only
+        self.message = message_text.change(data, token.kind, lambda: container.data(token))
+        if message_text.FORM in wanted:
+            self.reason = None if self.message.packed else message_text.OTHER + "." if self.message.lost else message_text.KEPT
+            if self.message.packed:
+                if lines:
+                    lines.growth += len(self.message.packed) - len(data)
+                self.taken, data = True, self.message.packed
+        if FORM in wanted:
             self.packed, self.lost, self.reason = change(data, token.kind, lambda: container.data(token))
-        else:
+            self.sorted = bool(self.packed)
+        elif THOUGHTS in wanted:
             self.reason = "The template needs no other thought marks."
-        if only != FORM and token.kind == line_ends.KIND:
+        if THOUGHTS in wanted and token.kind == line_ends.KIND:
             from .oldest import notes_about_model
             from .thought_marks import change as thought_marks
 
             meta = notes_about_model(KIND, self.packed or data)
             self.tokenizer, self.thoughts = thought_marks(meta.jinja_prompt_template, lambda: (lines or container).data(token), meta)
-            if only and self.thoughts and not self.tokenizer:
+            if only == THOUGHTS and self.thoughts and not self.tokenizer:
                 self.reason = self.thoughts
             if self.tokenizer:
                 self.token, self.packed = token, meta.SerializeToString(deterministic=True)
                 if lines:
                     lines.growth += len(self.packed) - len(data) + max(0, len(self.tokenizer) - (token.end - token.begin))
+        if self.taken:
+            self.packed = self.packed or data
         if self.packed:
             self.section = notes[0]
 
     def report(self):
         note = {"thought_marks": self.thoughts, "thought_marks_checked": bool(self.token)} if self.thoughts else {}
-        if self.reason or not self.section:
+        note |= self.message.report(self.taken)
+        if not self.sorted:
             return note
         marks = " ".join("a space" if m == " " else m for m in MARKS if m in "".join(self.lost))
         what = f"Putting the end tokens last in the stop list keeps {marks} at the end of a reply."
